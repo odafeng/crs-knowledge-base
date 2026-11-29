@@ -2,9 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AiChip } from "@/components/reading";
 import {
-  isUnreviewed,
   paperLead,
   paperPath,
   SOURCE_LABELS,
@@ -196,7 +194,6 @@ export function UpdatesFilter({
                       {paper.journal} {paper.year}
                     </span>
                     <span>來源：{SOURCE_LABELS[paper.source]}</span>
-                    {isUnreviewed(paper) && <AiChip label="AI 未審" />}
                   </p>
                 ) : (
                   <p className="eyebrow">

@@ -865,8 +865,8 @@ paths:
               schema: {$ref: '#/components/schemas/DailyPick'}
         '422': {$ref: '#/components/responses/InvalidRequest'}
         '503': {$ref: '#/components/responses/Unavailable'}
-      description: 'Public; Cache-Control: public, max-age=300. Order: coverage or approval changes, news, papers;
-        reviewed before unreviewed. The conclusion is an existing bottom line, never new wording.'
+      description: 'Public; Cache-Control: public, max-age=300. Order: coverage or approval changes, news, papers.
+        The conclusion is an existing bottom line, never new wording.'
   /daily-brief:
     get:
       operationId: getDailyBrief
@@ -2051,14 +2051,13 @@ components:
           - type: 'null'
           - type: object
             additionalProperties: false
-            required: [kind, title, conclusion, url, date, unreviewed]
+            required: [kind, title, conclusion, url, date]
             properties:
               kind: {type: string, enum: [regulatory, news, paper]}
               title: {type: string}
               conclusion: {type: string, description: An entry's existing bottom line.}
               url: {type: string, description: Path on the site.}
               date: {type: string, format: date}
-              unreviewed: {type: boolean, description: True for AI-written entries not yet reviewed.}
     DailyBrief:
       type: object
       additionalProperties: false

@@ -1,6 +1,6 @@
 # 0013. Gated Auto-Publish Replaces Issue-Only Review
 
-**Status**: Accepted (supersedes ADR-0003)
+**Status**: Accepted (supersedes ADR-0003); human review and the "AI 未審" label superseded by ADR-0033
 
 ## Context
 

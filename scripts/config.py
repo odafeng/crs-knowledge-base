@@ -50,8 +50,8 @@ LINE_USER_ID = os.environ.get("LINE_USER_ID", "")
 # Search window
 PUBMED_RELDATE = 14  # days
 
-# AI classification threshold: score ≥3 auto-publishes through the provenance gate as "AI 未審" (ADR-0013,
-# ADR-0029, ADR-0032 / K14 #308). Automatic news keeps its own higher bar (news_writer.NEWS_SCORE_THRESHOLD).
+# AI classification threshold: score ≥3 auto-publishes through the provenance gate as review.status "auto" (ADR-0013,
+# ADR-0029, ADR-0032 / K14 #308; no human review, ADR-0033). Automatic news keeps its own higher bar (news_writer.NEWS_SCORE_THRESHOLD).
 RELEVANCE_THRESHOLD = 3
 
 

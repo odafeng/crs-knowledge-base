@@ -228,7 +228,7 @@ function SignedInDashboard({
         {account.isAdmin && (
           <nav className="profile-hero__admin" aria-label="維護者捷徑">
             <span className="profile-hero__admin-label">管理工具</span>
-            <Link href="/admin/review/">待審內容</Link>
+            <Link href="/admin/review/">Newsroom 事件</Link>
             <Link href="/admin/comments/">留言審核</Link>
             <Link href="/admin/forum/">論壇審核</Link>
             <Link href="/admin/surgeons/">醫師審核</Link>

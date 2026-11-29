@@ -16,7 +16,6 @@ import { getNews, listNews, listPapers, listTopics } from "@/lib/content";
 import {
   doiUrl,
   headline,
-  isUnreviewed,
   NEWS,
   newsPath,
   otherNews,
@@ -36,7 +35,6 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const item = await getNews((await params).id);
   return item
     ? pageMetadata(headline(item), item.dek, newsPath(item), {
-        indexable: !isUnreviewed(item),
         type: "article",
       })
     : {};
@@ -55,7 +53,6 @@ export default async function NewsPage({ params }: Props) {
     topics.find((t) => t.key === papers.find((p) => p.id === paperId)?.topic);
   const topic = topicOf(item.paperId);
   const others = otherNews(news, item, papers);
-  const unreviewed = isUnreviewed(item);
   const crumbs = [...NEWS, [headline(item), newsPath(item)] as const];
 
   return (
@@ -79,11 +76,9 @@ export default async function NewsPage({ params }: Props) {
             <p className="story__dek">{item.dek}</p>
             <p className="story__byline">
               <AiChip label="AI 新聞稿" />
-              <span>
-                依本站的文獻條目撰寫{unreviewed && "，尚未經人工審核"}
-              </span>
+              <span>依本站的文獻條目撰寫</span>
             </p>
-            {unreviewed && <ReviewActions kind="news" target={item.id} />}
+            <ReviewActions kind="news" target={item.id} />
           </header>
           {item.figures.length > 0 && <NewsFigure item={item} />}
           <div className="story__body">
@@ -127,15 +122,10 @@ export default async function NewsPage({ params }: Props) {
               </div>
             </section>
           )}
-          {unreviewed && (
-            <div className="callout callout--ai" role="note">
-              <Icon name="info" />
-              <p>
-                這則新聞稿由 AI
-                撰寫，尚未經人工審核。內容可能有誤，臨床判斷請以原文為準。
-              </p>
-            </div>
-          )}
+          <div className="callout callout--ai" role="note">
+            <Icon name="info" />
+            <p>這則新聞稿由 AI 撰寫，內容可能有誤，臨床判斷請以原文為準。</p>
+          </div>
         </aside>
       </div>
       {others.length > 0 && (

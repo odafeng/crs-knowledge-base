@@ -146,7 +146,7 @@ describe("indexing", () => {
     expect(robots(false)).toEqual({ index: false, follow: true });
   });
 
-  it("leaves AI-unreviewed papers, news, and events out of the sitemap while indexing reviewed events", () => {
+  it("lists auto-published papers, news, and events in the sitemap (ADR-0033)", () => {
     const reviewedEvent: NewsEvent = {
       id: "tfda-reviewed",
       category: "regulatory",
@@ -181,10 +181,10 @@ describe("indexing", () => {
       [reviewedEvent, autoEvent],
     ).map(([path]) => path);
     expect(pages).toContain("/papers/b/");
-    expect(pages).not.toContain("/papers/a/");
-    expect(pages).not.toContain("/news/keynote/");
+    expect(pages).toContain("/papers/a/");
+    expect(pages).toContain("/news/keynote/");
     expect(pages).toContain("/news/events/tfda-reviewed/");
-    expect(pages).not.toContain("/news/events/auto-draft-event/");
+    expect(pages).toContain("/news/events/auto-draft-event/");
     expect(pages).toContain("/specialties/colorectal-oncology/");
     expect(pages).toContain("/specialties/endoscopy/");
     expect(pages.slice(0, 3)).toEqual(["/", "/news/", "/updates/"]);

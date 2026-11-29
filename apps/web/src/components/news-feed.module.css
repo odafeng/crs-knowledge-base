@@ -90,12 +90,6 @@
   white-space: nowrap;
 }
 
-.badgeReviewed {
-  border-color: var(--good);
-  background: var(--good-bg);
-  color: var(--good);
-}
-
 .badgeRevised {
   border-color: var(--warn);
   background: var(--warn-bg);

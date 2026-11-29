@@ -4,7 +4,6 @@
 // or user toggle, and respects prefers-reduced-motion (WCAG 2.2.2).
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { AiChip } from "@/components/reading";
 import { shortDate, type TickerItem } from "@/lib/daily";
 import styles from "./recent-news-ticker.module.css";
 
@@ -80,7 +79,6 @@ export function RecentNewsTicker({ items }: { items: readonly TickerItem[] }) {
                 <span className={styles.topic}>{active.topicLabel}</span>
               )}
               <Link href={active.url}>{active.title}</Link>
-              {active.unreviewed && <AiChip label="AI 未審" />}
             </p>
             {active.summary && (
               <p className={styles.conclusion}>{active.summary}</p>

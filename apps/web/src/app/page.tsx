@@ -39,7 +39,6 @@ import {
   byTopic,
   domainsOfPaper,
   formatWeekSummary,
-  isUnreviewed,
   latestCoverage,
   newsPath,
   paperPath,
@@ -168,7 +167,6 @@ export default async function Home() {
                     <Icon name="arrow" />
                   </Link>
                   <AiChip label="AI 新聞稿" />
-                  {isUnreviewed(lead) && <AiChip label="AI 未審" />}
                 </div>
               </div>
               {lead.figures.length > 0 ? (
@@ -274,7 +272,7 @@ export default async function Home() {
                   <p className={insightStyles.takeaway}>{insight.takeaway}</p>
                   <p className={insightStyles.note}>{insight.clinicalNote}</p>
                   <p className={insightStyles.meta}>
-                    知識回顧輪播自既有已審實證，不計入當日新事件 · 審閱日期{" "}
+                    知識回顧輪播自本站既有實證，不計入當日新事件 · 收錄日期{" "}
                     <time dateTime={insight.reviewedAt}>
                       {insight.reviewedAt}
                     </time>

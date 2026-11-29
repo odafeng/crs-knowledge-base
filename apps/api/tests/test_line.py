@@ -111,7 +111,6 @@ def test_message_is_the_daily_pick_text_under_a_heading() -> None:
         "術前雙免疫後 5 年存活 58.7%",
         "/news/x/",
         date(2026, 11, 17),
-        False,
         "長期追蹤結果支持術前免疫策略。",
     )
     assert message(pick, ORIGIN) == (

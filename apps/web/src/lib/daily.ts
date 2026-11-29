@@ -3,8 +3,6 @@ import type { components } from "./api.generated";
 import {
   domainBySlug,
   headline,
-  isUnreviewed,
-  isUnreviewedEvent,
   newsEventPath,
   newsPath,
   paperPath,
@@ -19,7 +17,6 @@ export type TickerItem = {
   title: string;
   summary: string;
   url: string;
-  unreviewed: boolean;
   topicLabel?: string;
 };
 
@@ -65,9 +62,6 @@ export function buildRecentTicker(
         title: summaryTitle || pick.title,
         summary: summaryTakeaway || pick.conclusion,
         url: pick.url,
-        unreviewed:
-          pick.unreviewed ||
-          Boolean(summaryTitle && matchedPaper?.summary?.reviewedAt === null),
         topicLabel: topic?.label,
       });
       seenUrls.add(pick.url);
@@ -86,7 +80,6 @@ export function buildRecentTicker(
       title: event.headline,
       summary: event.whatHappened,
       url,
-      unreviewed: isUnreviewedEvent(event),
       topicLabel: domain?.labelZh,
     });
     seenUrls.add(url);
@@ -103,7 +96,6 @@ export function buildRecentTicker(
       title: headline(story),
       summary: story.dek || paper?.bottomLine || "",
       url,
-      unreviewed: isUnreviewed(story),
       topicLabel: topic?.label,
     });
     seenUrls.add(url);

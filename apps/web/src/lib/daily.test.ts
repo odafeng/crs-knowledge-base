@@ -70,7 +70,6 @@ describe("recent news ticker builder", () => {
         conclusion: "p1 bottom line",
         url: "/papers/p1/",
         date: "2026-11-21",
-        unreviewed: false,
       },
     };
     const items = buildRecentTicker(
@@ -97,7 +96,6 @@ describe("recent news ticker builder", () => {
         conclusion: "n1 白話摘要",
         url: "/news/n1/",
         date: "2026-11-13",
-        unreviewed: true,
       },
     };
     const items = buildRecentTicker(
@@ -118,7 +116,6 @@ describe("recent news ticker builder", () => {
         conclusion: "ANCHOR technical bottom line",
         url: "/papers/anchor/",
         date: "2026-11-21",
-        unreviewed: false,
       },
     };
     const items = buildRecentTicker(

@@ -60,8 +60,8 @@ export default async function DrugPage({ params }: Props) {
         <p className="page-head__lead">{lead}</p>
         {mine.some((p) => p.summary) && (
           <p className={drugEvidenceStyles.note}>
-            速覽由 AI 依 PubMed 摘要整理，數字都已對過原文；標「AI
-            未審」的還沒經過人工審核，解讀請以原文為準。
+            速覽由 AI 依 PubMed
+            摘要整理，數字都已對過原文；解讀可能有誤，請以原文為準。
           </p>
         )}
       </header>

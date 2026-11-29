@@ -1,7 +1,7 @@
 # ADR-0032: Auto-publish score-3 papers without maintainer review
 
 ## Status
-Accepted (2026-11-28). Amends ADR-0029: score-3/5 papers are no longer only tracked and logged. Tracked in K14 (#308).
+Accepted (2026-11-28). Amends ADR-0029: score-3/5 papers are no longer only tracked and logged. Tracked in K14 (#308). The "AI 未審" label and review-status filtering it mentions were removed by ADR-0033.
 
 ## Context
 ADR-0029 made scheduled Paper Watch runs fully autonomous for score ≥4/5 papers and dropped score-3/5 papers after recording them. On production, the runs from 2026-11-24 to 2026-11-28 classified 66 candidates across the seven active colorectal topics. None scored ≥4. Ten scored 3 (Moderate: early Phase 1/2 data, pooled analyses). Nothing new had reached the site since 2026-11-21.

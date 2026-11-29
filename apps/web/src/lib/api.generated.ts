@@ -659,7 +659,7 @@ export interface paths {
         };
         /**
          * The one item to show or send for a day; null when nothing new was added that day.
-         * @description Public; Cache-Control: public, max-age=300. Order: coverage or approval changes, news, papers; reviewed before unreviewed. The conclusion is an existing bottom line, never new wording.
+         * @description Public; Cache-Control: public, max-age=300. Order: coverage or approval changes, news, papers. The conclusion is an existing bottom line, never new wording.
          */
         get: operations["getDailyPick"];
         put?: never;
@@ -1456,8 +1456,6 @@ export interface components {
                 url: string;
                 /** Format: date */
                 date: string;
-                /** @description True for AI-written entries not yet reviewed. */
-                unreviewed: boolean;
             };
         };
         DailyBrief: {
