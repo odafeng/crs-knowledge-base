@@ -16,7 +16,7 @@ The maintainer decided on 2026-11-29 that automated checks are the review: the p
 - Treat all published papers alike in selections. The daily clinical-insight card and the daily pick no longer prefer or exclude content by review status, and AI summaries show whether or not anyone reviewed them.
 - Drop `unreviewed` from the `DailyPick` API response.
 - Keep `review_status`, `reviewed_at` and the summary `reviewedAt` columns as they are. No migration: the data stays, nothing reads it for display.
-- Newsroom events: the risk-tier rule in ADR-0031 still sends medium- and high-risk events to an admin during the pilot, so `/admin/review/` stays as the Newsroom event queue only. Moving Newsroom to AI-only approval is part of N8.
+- Newsroom events: the risk-tier rule in ADR-0031 still sends medium- and high-risk events to an admin during the pilot, so `/admin/review/` stays as the Newsroom event queue only. (Superseded the same day by ADR-0034: Newsroom is AI-approved too and the queue is gone.)
 
 ## Consequences
 - Every auto-published page becomes indexable. Search engines now see the AI-written medical content, mistakes included. Google weighs medical pages (YMYL) strictly, and a large share of AI pages could hurt how the whole domain ranks.

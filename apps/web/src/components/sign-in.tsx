@@ -363,8 +363,6 @@ export function AccountSettings({
       {googleEnabled && <GoogleLink />}
       {!embedded && account.isAdmin && (
         <p>
-          <Link href="/admin/review/">Newsroom 事件</Link>
-          {"　"}
           <Link href="/admin/comments/">留言審核</Link>
           {"　"}
           <Link href="/admin/stats/">每週活動</Link>

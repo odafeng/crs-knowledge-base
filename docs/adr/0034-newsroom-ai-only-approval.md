@@ -1,0 +1,23 @@
+# ADR-0034: Newsroom events are approved by the event gate, not a person
+
+## Status
+Accepted (2026-11-29). Amends ADR-0031 (risk-tier routing, pilot human review, admin review queue) and completes ADR-0033 for Newsroom. Tracked in N10 (#320).
+
+## Context
+ADR-0033 removed human review for papers and stories but left the Newsroom pilot rule from ADR-0031 in place: every event during the pilot, and every medium- or high-risk event afterwards, went to an admin queue at `/admin/review/`. The maintainer decided on 2026-11-29 that Newsroom follows the same rule as the rest of the site. Nobody has time to approve events, so a human step would only stall the pipeline.
+
+The Newsroom pipeline is not wired up in production yet. `evaluate_event_gate` is called only from tests, and the intake adapter (N1 #286) is open. This decision sets the rule the pipeline will run under once it is connected.
+
+## Decision
+- An event that passes every event-gate check (traceability, numbers, arm integrity, jurisdiction, evidence ceiling, dates, security) routes to `allow_auto_candidate` whatever its risk tier. The `human_review` route and the `pilot_mode` parameter are removed.
+- An event that fails a check is held, or rejected when security is flagged, as before. Held events wait for nobody: they are not published.
+- `NEWSROOM_AUTO_PUBLISH_ENABLED` stays, and now acts only as the kill switch. While it is off, passing events route to `hold`.
+- The publisher's `auto_publish` action accepts any risk tier. The tier is still computed and stored on the event.
+- The `/admin/review/` page and its links are removed. Event pages get the same admin "撤下" button as papers and stories, which sends a `withdraw` through the existing content-request path.
+
+## Consequences
+- High-risk events (regulatory, safety, anything about Taiwan) can reach readers with no person in the loop. The gate checks that every claim quotes a verified primary source and that numbers, dates and jurisdiction match. It cannot judge whether an event matters, or catch a misreading that keeps the numbers right.
+- An approval budget is no longer needed. ADR-0031's target of 30 minutes of human review a week no longer applies.
+- Mistakes are corrected after publication, through "撤下" or a `revise` revision. Nothing prompts anyone to look.
+- The API still exposes `GET /admin/news-events` and accepts `approve` and `reject` for `news_event`, though nothing in the site calls them. They can be removed later if they stay unused.
+- N8 (#293) no longer needs a human-approval shadow period. Its remaining work is wiring the pipeline, the shadow run and the kill-switch drill.

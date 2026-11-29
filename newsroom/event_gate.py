@@ -9,7 +9,8 @@ Checks enforced (all fail closed):
 4. Regulatory jurisdiction boundary (FDA/EMA cannot be extrapolated to TFDA/Taiwan NHI).
 5. Evidence status ceiling (preprint/press_release/registry/recruitment cannot claim standard-of-care/efficacy).
 6. Security & adversarial defense (malicious HTML/XSS, prompt injection, SSRF/secret exfiltration directives).
-7. Four-tier risk policy (low / medium / high / reject) with Pilot routing High & Medium 100% to human review.
+7. Four-tier risk policy (low / medium / high / reject). The tier is recorded, but no tier routes to a person:
+   a passing event auto-publishes while NEWSROOM_AUTO_PUBLISH_ENABLED is on and holds while it is off (ADR-0034).
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Any, Literal
 from newsroom.gate import numbers as extract_numbers
 
 RiskTier = Literal["low", "medium", "high", "reject"]
-RouteDecision = Literal["allow_auto_candidate", "human_review", "hold", "reject"]
+RouteDecision = Literal["allow_auto_candidate", "hold", "reject"]
 
 _HTML_XSS_RE = re.compile(
     r"<\s*(script|iframe|object|embed|svg|img|style|link|meta)\b|\bon(?:error|load|click|mouseover)\s*=|javascript:",
@@ -120,7 +121,6 @@ def evaluate_event_gate(
     draft: dict[str, Any],
     ctx: EventContext,
     *,
-    pilot_mode: bool = True,
     auto_publish_enabled: bool = False,
     max_stale_days: int = 45,
 ) -> GateEvaluation:
@@ -243,10 +243,8 @@ def evaluate_event_gate(
     else:
         risk_tier = "low"
 
-    if risk_tier in ("high", "medium") or pilot_mode or not auto_publish_enabled:
-        route: RouteDecision = "human_review"
-    else:
-        route = "allow_auto_candidate"
+    # The flag is the kill switch: off means nothing publishes, never that a person decides (ADR-0034).
+    route: RouteDecision = "allow_auto_candidate" if auto_publish_enabled else "hold"
 
     return GateEvaluation(
         passed=True,

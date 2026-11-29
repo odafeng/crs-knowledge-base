@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AiChip, Breadcrumb, Icon, JsonLd } from "@/components/reading";
+import { ReviewActions } from "@/components/review-actions";
 import styles from "@/components/news-feed.module.css";
 import { getNewsEvent } from "@/lib/content";
 import { newsEventJsonLd, pageMetadata } from "@/lib/seo";
@@ -82,6 +83,7 @@ export default async function NewsEventPage({ params }: Props) {
               </span>
               <span>修訂版本 v{event.revisionNumber}</span>
             </p>
+            <ReviewActions kind="news_event" target={event.id} />
           </header>
 
           {event.correctionNote && (
