@@ -16,6 +16,7 @@ from taxonomy_backfill import (
     apply_manifest,
     build_manifest,
     classify_paper,
+    fill_missing,
     load_papers_from_db,
     load_papers_from_json,
     validate_manifest_for_apply,
@@ -43,14 +44,14 @@ def test_dry_run_manifest_from_local_json_is_deterministic_and_flags_generic_crs
     assert by_id["beacon-2019"]["proposed_subtopic_id"] == "mcrc-braf-v600e"
     assert by_id["beacon-2019"]["needs_review"] is False
 
-    # Every generic-CRS entry must require explicit maintainer sign-off (ADR-0030).
+    # A generic-CRS entry a rule places needs no sign-off (ADR-0033).
     generic_entries = [e for e in first["entries"] if e["legacy_topic_key"] == "generic-CRS"]
     assert len(generic_entries) == 11
-    assert all(e["needs_review"] is True for e in generic_entries)
+    assert all(e["needs_review"] is False for e in generic_entries)
     assert all(e["proposed_primary_domain"] == "colorectal-oncology" for e in generic_entries)
 
 
-def test_robotic_ai_and_ambiguous_generic_papers_are_flagged_for_review() -> None:
+def test_only_a_paper_no_rule_places_is_flagged_for_review() -> None:
     registry = load_registry()
     ai_robotic = classify_paper(
         {
@@ -64,7 +65,7 @@ def test_robotic_ai_and_ambiguous_generic_papers_are_flagged_for_review() -> Non
     assert ai_robotic["proposed_primary_domain"] == "minimally-invasive-surgery"
     assert "surgical-intelligence" in ai_robotic["proposed_secondary_domains"]
     assert "perioperative-care-nutrition" in ai_robotic["proposed_secondary_domains"]
-    assert ai_robotic["needs_review"] is True
+    assert ai_robotic["needs_review"] is False
 
     ambiguous = classify_paper(
         {
@@ -82,8 +83,8 @@ def test_robotic_ai_and_ambiguous_generic_papers_are_flagged_for_review() -> Non
 
 def test_validate_manifest_fails_closed_on_unreviewed_or_ambiguous_entries() -> None:
     registry = load_registry()
-    manifest_doc = build_manifest(load_papers_from_json(), registry)
-    # Local JSON contains generic-CRS entries with needs_review=True and reviewed=False.
+    unclear = {"id": "misc-crs-2026", "topic_key": "generic-CRS", "regimen": "Outpatient bowel preparation"}
+    manifest_doc = build_manifest([*load_papers_from_json(), unclear], registry)
     with pytest.raises(BackfillError, match="needs_review is true"):
         validate_manifest_for_apply(manifest_doc, registry)
 
@@ -91,8 +92,13 @@ def test_validate_manifest_fails_closed_on_unreviewed_or_ambiguous_entries() -> 
     for entry in approved["entries"]:
         if entry["needs_review"]:
             entry["reviewed"] = True
-    validated = validate_manifest_for_apply(approved, registry)
-    assert len(validated) == len(manifest_doc["entries"])
+    # Marking it reviewed is not enough: it still has no primary domain to apply.
+    with pytest.raises(BackfillError, match="missing proposed_primary_domain"):
+        validate_manifest_for_apply(approved, registry)
+
+    placed = {**approved, "entries": [e for e in approved["entries"] if e["proposed_primary_domain"]]}
+    validated = validate_manifest_for_apply(placed, registry)
+    assert len(validated) == len(manifest_doc["entries"]) - 1
 
     bad_version = {**approved, "taxonomy_version": "9.9"}
     with pytest.raises(BackfillError, match="unsupported taxonomy_version"):
@@ -166,3 +172,41 @@ def test_backfill_apply_is_idempotent_verifies_and_survives_content_session(tmp_
             session.record(f"publish {entry['id']}")
         preserved = conn.execute("select count(*) from app.paper_domains where is_primary = true").fetchone()
         assert preserved is not None and preserved[0] == len(db_papers)
+
+
+@pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
+def test_fill_assigns_only_papers_without_a_primary_domain() -> None:
+    if not DB_URL:
+        pytest.fail("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    import psycopg
+
+    registry = load_registry()
+    with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
+        conn.execute(
+            "truncate app.topics, app.papers, app.paper_relations, app.research_commentary, app.news,"
+            " app.comments, app.comment_reports, app.moderation_events cascade"
+        )
+        conn.execute("truncate app.publish_events, app.paper_watch_state")
+        apply(conn, build_rows(ROOT))
+        total = len(load_papers_from_db(conn))
+
+        # A hand-set primary must survive: fill only looks at papers with none.
+        conn.execute(
+            "insert into app.paper_domains (paper_id, domain_slug, is_primary, taxonomy_version, assigned_by)"
+            " values ('beacon-2019', 'surgical-intelligence', true, %s, 'test')",
+            (registry.version,),
+        )
+        dry = fill_missing(conn, registry, dry_run=True)
+        assert dry["pending"] == total - 1 and dry["unplaced"] == []
+        assert conn.execute("select count(*) from app.paper_domains").fetchone() == (1,)
+
+        first = fill_missing(conn, registry)
+        assert first["assigned"] == total - 1 and first["inserted"] == total - 1
+        kept = conn.execute(
+            "select domain_slug from app.paper_domains where paper_id = 'beacon-2019' and is_primary"
+        ).fetchone()
+        assert kept == ("surgical-intelligence",)
+        assert verify_backfill(conn, registry)["missing_primary"] == []
+
+        again = fill_missing(conn, registry)
+        assert again["pending"] == 0 and again["inserted"] == 0

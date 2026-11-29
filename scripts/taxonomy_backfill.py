@@ -5,11 +5,14 @@ Usage:
   python scripts/taxonomy_backfill.py dry-run --database-url URL --out manifest.json
   python scripts/taxonomy_backfill.py apply   --database-url URL --manifest approved.json [--dry-run]
   python scripts/taxonomy_backfill.py verify  --database-url URL
+  python scripts/taxonomy_backfill.py fill    --database-url URL [--dry-run]
 
 Follows ADR-0030 Expand -> Backfill -> Verify -> Switch -> Contract and ADR-0021 Single Content Writer:
 - Never mutates app.papers, app.topics, app.news, app.topic_subscriptions, or app.forum_posts.
 - Acquires pg_advisory_xact_lock(hashtext('guthub-content-writer')) during apply.
 - Fails closed if any manifest entry still needs_review without reviewed=true or has no primary domain.
+- No person signs off a mapping (ADR-0033): a rule match is applied as is; only a paper no rule can place
+  (no proposed primary domain) needs review, and `fill` leaves it unassigned rather than guessing.
 """
 
 from __future__ import annotations
@@ -93,8 +96,8 @@ def classify_paper(paper: dict[str, Any], registry: TaxonomyRegistry) -> dict[st
             if _AI_PATTERNS.search(text):
                 secondaries.append("surgical-intelligence")
                 confidence = "medium"
-                needs_review = True
-                reason = "robotic-surgery with AI/surgical-intelligence signal; review primary vs secondary"
+                needs_review = False
+                reason = "robotic-surgery with AI/surgical-intelligence signal; surgical-intelligence as secondary"
             else:
                 confidence = "high"
                 needs_review = False
@@ -102,24 +105,26 @@ def classify_paper(paper: dict[str, Any], registry: TaxonomyRegistry) -> dict[st
             if _PERIO_PATTERNS.search(text) and "perioperative-care-nutrition" not in secondaries:
                 secondaries.append("perioperative-care-nutrition")
         elif alias.policy == "manual_review_required":
-            # Every generic-CRS paper requires explicit maintainer sign-off (ADR-0030).
-            needs_review = True
+            # A generic-CRS paper a rule places is applied without sign-off (ADR-0033); one no rule places stays
+            # unassigned for review instead of falling back to a guess.
+            needs_review = False
             if _LATER_LINE_PATTERNS.search(text):
                 primary = "colorectal-oncology"
                 subtopic = "mcrc-later-line"
                 confidence = "high"
-                reason = "generic-CRS refractory/later-line mCRC trial; requires maintainer sign-off"
+                reason = "generic-CRS refractory/later-line mCRC trial"
             elif _TNT_PATTERNS.search(text):
                 primary = "colorectal-oncology"
                 subtopic = "colorectal-tnt-organ-preservation"
                 confidence = "high"
-                reason = "generic-CRS rectal cancer TNT/organ-preservation study; requires maintainer sign-off"
+                reason = "generic-CRS rectal cancer TNT/organ-preservation study"
             elif _CTDNA_PATTERNS.search(text):
                 primary = "colorectal-oncology"
                 subtopic = "colorectal-ctdna-adjuvant"
                 confidence = "high"
-                reason = "generic-CRS ctDNA/adjuvant oncology study; requires maintainer sign-off"
+                reason = "generic-CRS ctDNA/adjuvant oncology study"
             else:
+                needs_review = True
                 primary = None
                 subtopic = None
                 confidence = "ambiguous"
@@ -323,6 +328,21 @@ def apply_manifest(
     return stats
 
 
+def fill_missing(conn: Any, registry: TaxonomyRegistry, *, dry_run: bool = False) -> dict[str, Any]:
+    """Assign domains to papers that have no primary domain yet; never touches a paper that already has one.
+
+    Paper Watch adds papers without domains, so this runs on every deploy (staging first). A paper no rule can
+    place is reported and left unassigned, so one unclear paper never blocks the deploy or gets a guessed domain.
+    """
+    assigned = {row[0] for row in conn.execute("select paper_id from app.paper_domains where is_primary").fetchall()}
+    pending = [p for p in load_papers_from_db(conn) if str(p["id"]) not in assigned]
+    manifest_doc = build_manifest(pending, registry)
+    placeable = [e for e in manifest_doc["entries"] if e["proposed_primary_domain"] and not e["needs_review"]]
+    unplaced = [e["paper_id"] for e in manifest_doc["entries"] if e not in placeable]
+    stats = apply_manifest(conn, {**manifest_doc, "entries": placeable}, registry, dry_run=dry_run)
+    return {"dry_run": dry_run, "pending": len(pending), "assigned": len(placeable), "unplaced": unplaced, **stats}
+
+
 def verify_backfill(conn: Any, registry: TaxonomyRegistry) -> dict[str, Any]:
     """Verify every active public paper has exactly one primary domain and valid registry version."""
     active_ids = [row[0] for row in conn.execute("select id from app.public_papers order by id").fetchall()]
@@ -372,6 +392,10 @@ def main(argv: list[str] | None = None) -> int:
     p_verify = sub.add_parser("verify", help="verify backfill integrity in PostgreSQL")
     p_verify.add_argument("--database-url", default=os.environ.get(DATABASE_ENV))
 
+    p_fill = sub.add_parser("fill", help="assign domains to papers that have no primary domain yet")
+    p_fill.add_argument("--database-url", default=os.environ.get(DATABASE_ENV))
+    p_fill.add_argument("--dry-run", action="store_true", help="run inside a transaction and roll back")
+
     args = parser.parse_args(argv)
     registry = load_registry()
 
@@ -406,6 +430,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(str(exc), file=sys.stderr)
                 return 1
             print(json.dumps({"dry_run": args.dry_run, **stats}, indent=2))
+            return 0
+        if args.command == "fill":
+            try:
+                result = fill_missing(conn, registry, dry_run=args.dry_run)
+            except BackfillError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            if result["unplaced"]:
+                print(
+                    f"[Taxonomy] {len(result['unplaced'])} paper(s) no rule could place; left unassigned",
+                    file=sys.stderr,
+                )
             return 0
         report = verify_backfill(conn, registry)
         print(json.dumps(report, indent=2, ensure_ascii=False))

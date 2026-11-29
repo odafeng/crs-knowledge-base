@@ -93,6 +93,18 @@ jobs:
             "$IMAGES/worker:$GITHUB_SHA" \
             /app/import_content.py --sanitize-existing
 
+      # Give every paper without a specialty domain one (T2 #283, ADR-0030). It never changes a paper that already
+      # has a primary domain, and a paper no rule can place is reported and left as it is, so the step cannot fail
+      # the deploy over one unclear paper. Staging runs it on every change on main, before production does.
+      - name: Assign specialty domains to new papers
+        run: |
+          PASSWORD=$(gcloud secrets versions access latest --secret=supabase-db-password --project="$PROJECT")
+          echo "::add-mask::$PASSWORD"
+          docker run --rm --entrypoint python \
+            -e GUTHUB_CONTENT_DATABASE_URL="postgresql://postgres.${SUPABASE_REF}:${PASSWORD}@${SUPABASE_POOLER}:5432/postgres?sslmode=require" \
+            "$IMAGES/worker:$GITHUB_SHA" \
+            /app/scripts/taxonomy_backfill.py fill
+
       # Public read API; writes need a Supabase session. Small instance limits keep each project inside its budget.
       - name: Deploy the API
         env:

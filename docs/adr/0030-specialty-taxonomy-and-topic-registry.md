@@ -62,6 +62,7 @@ GutHub 既有的 7 個分類（`mCRC-BRAF-V600E`、`mCRC-KRAS-G12C`、`mCRC-MSI-
 - **遷移流程（Expand → Backfill → Verify → Switch → Contract）**：
   1. **Expand（T1）**：新增 registry、新表與 additive API，先經 `deploy-staging.yml` 演練（ADR-0024）。
   2. **Backfill（T2）**：唯讀掃描 live PostgreSQL 全量 `app.papers` 產出 `mapping-manifest.json`。5 個 `mCRC-*` 對應 `colorectal-oncology` 各自 subtopic；`robotic-surgery` 預設候選 `minimally-invasive-surgery`（含 AI／影像預測標記人工覆核）；`generic-CRS` 逐筆分類並由維護者人工覆核歧義條目。經核可後在單一交易由 content-owner role 套用，驗證 100% active papers 恰有一個 primary domain 且既有資料零遺失。
+     - **2026-11-29 修訂（[ADR-0033](0033-ai-only-review-and-site-wide-disclosure.md)）**：不再由維護者核可 manifest。規則能歸類的條目直接套用：`generic-CRS` 依後線、TNT、ctDNA 規則歸類，`robotic-surgery` 遇到 AI 訊號時以 `surgical-intelligence` 作為次要專科。只有規則歸不了類的條目會被標成 `needs_review`，並維持未分類，不會被硬塞一個分類。`taxonomy_backfill.py fill` 只處理還沒有 primary domain 的文獻，每次部署都會執行（staging 先跑），Paper Watch 新增的文獻也因此能補上分類。代價是規則若歸錯，不會有人事前看到。
   3. **Switch（T3）**：切換前端導覽、搜尋（`pg_trgm` + Voyage `search_index.py` + 離線 `search.json`）、論壇與訂閱介面。
   4. **Rollback**：因 Expand 與 Backfill 為純 additive 且不動既有欄位，可透過 feature flag 切回舊前端視圖而不刪資料，也不回寫已退役的靜態 JSON。
   5. **Contract**：本階段不刪除 legacy keys 或舊路由，日後另行授權。
