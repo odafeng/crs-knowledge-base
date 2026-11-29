@@ -10,7 +10,7 @@ import logging
 from typing import Annotated, Any, Literal
 
 import requests
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -29,13 +29,13 @@ METADATA_TOKEN = "http://metadata.google.internal/computeMetadata/v1/instance/se
 TIMEOUT = 10
 
 _LEGACY_ACTIONS = ("review", "unpublish")
-_NEWS_EVENT_ACTIONS = ("approve", "reject", "withdraw", "revise")
+_NEWS_EVENT_ACTIONS = ("withdraw", "revise")
 
 
 class ContentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["review", "unpublish", "approve", "reject", "withdraw", "revise"]
+    action: Literal["review", "unpublish", "withdraw", "revise"]
     kind: Literal["paper", "news", "news_event"]
     target: str = Field(min_length=1, max_length=200, pattern=r"^\S(.*\S)?$")
     reason: str | None = Field(default=None, min_length=1, max_length=500)
@@ -44,7 +44,7 @@ class ContentRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_kind_action_pair(self) -> "ContentRequest":
         if self.kind == "news_event" and self.action not in _NEWS_EVENT_ACTIONS:
-            raise ValueError("news_event only supports approve, reject, withdraw, or revise")
+            raise ValueError("news_event only supports withdraw or revise")
         if self.kind in ("paper", "news") and self.action not in _LEGACY_ACTIONS:
             raise ValueError("paper/news only support review or unpublish")
         return self
@@ -83,55 +83,3 @@ def request_change(body: ContentRequest, admin: Admin, db: Db, request: Request,
     assert row is not None
     started = start_job(request.app.state.settings.content_requests_job)
     return {"id": row["id"], "started": started}
-
-
-@router.get("/admin/news-events")
-def list_admin_news_events(
-    admin: Admin,
-    db: Db,
-    response: Response,
-    status: Annotated[Literal["draft", "pending_review", "published", "rejected", "withdrawn"] | None, Query()] = None,
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-) -> dict[str, Any]:
-    """Admin-only Newsroom review queue (N5 #290, ADR-0031). Reads view only; never writes content tables."""
-    del admin
-    response.headers.update(PRIVATE)
-    if status:
-        rows = db.execute(
-            "select * from app.admin_news_review_queue where status = %s order by updated_at desc, id limit %s",
-            (status, limit),
-        ).fetchall()
-    else:
-        rows = db.execute(
-            "select * from app.admin_news_review_queue"
-            " order by case status when 'pending_review' then 0 when 'draft' then 1 when 'published' then 2 else 3 end,"
-            " updated_at desc, id limit %s",
-            (limit,),
-        ).fetchall()
-    items = [
-        {
-            "id": r["id"],
-            "category": r["category"],
-            "geography": r["geography"],
-            "evidenceStatus": r["evidence_status"],
-            "riskTier": r["risk_tier"],
-            "status": r["status"],
-            "reviewStatus": r["review_status"],
-            "eventDate": r["event_date"].isoformat() if r["event_date"] else None,
-            "publishedAt": r["published_at"].isoformat(),
-            "effectiveDate": r["effective_date"].isoformat() if r["effective_date"] else None,
-            "revisionNumber": r["revision_number"],
-            "headline": r["headline"],
-            "whatHappened": r["what_happened"],
-            "whyItMatters": r["why_it_matters"],
-            "clinicalRelevance": r["clinical_relevance"],
-            "evidenceLimitations": r["evidence_limitations"],
-            "correctionNote": r["correction_note"],
-            "primaryDomain": r["primary_domain"],
-            "secondaryDomains": list(r["secondary_domains"] or []),
-            "sources": list(r["sources"] or []),
-            "claims": list(r["claims"] or []),
-        }
-        for r in rows
-    ]
-    return {"items": items}
