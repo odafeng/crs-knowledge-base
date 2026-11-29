@@ -135,9 +135,14 @@ def _connect():
 @needs_db
 def test_shadow_run_stores_a_gated_event_as_a_draft_and_publishes_nothing() -> None:
     issues = [
-        {"number": 3, "body": _body(ITEMS), "user": {"login": "radar"}},
-        {"number": 4, "body": "no json here", "user": {"login": "radar"}},
-        {"number": 5, "body": _body([], batch_id="radar-test", test_mode=True), "user": {"login": "radar"}},
+        {"number": 3, "body": _body(ITEMS), "user": {"login": "radar"}, "author_association": "OWNER"},
+        {"number": 4, "body": "no json here", "user": {"login": "radar"}, "author_association": "OWNER"},
+        {
+            "number": 5,
+            "body": _body([], batch_id="radar-test", test_mode=True),
+            "user": {"login": "radar"},
+            "author_association": "OWNER",
+        },
     ]
     factory, calls = _caller(_draft())
     with _connect() as conn, conn.transaction(force_rollback=True):
@@ -197,7 +202,9 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             conn,
             flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
             today=TODAY,
-            poll=lambda: [{"number": 7, "body": _body(ITEMS[:1]), "user": {"login": "radar"}}],
+            poll=lambda: [
+                {"number": 7, "body": _body(ITEMS[:1]), "user": {"login": "radar"}, "author_association": "OWNER"}
+            ],
             repo="o/inbox",
             fetcher=_fetcher,
             model_caller=factory,
@@ -219,6 +226,7 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
                     "number": 8,
                     "body": _body([{**ITEMS[0], "external_id": "periqxa-dup"}], batch_id="radar-2"),
                     "user": {"login": "radar"},
+                    "author_association": "OWNER",
                 }
             ],
             repo="o/inbox",
@@ -231,3 +239,50 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
         ).fetchone()
         assert reason is not None and reason[0] == "rejected" and "41" in reason[1]
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
+
+
+@needs_db
+def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import newsroom.pipeline as pipeline
+
+    def paid_factory():
+        def call(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+            return _draft(), 0.5
+
+        return call, "test-model"
+
+    def db_down(*args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("db down")
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        outsider = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True),
+            today=TODAY,
+            poll=lambda: [{"number": 9, "body": _body(ITEMS), "author_association": "NONE"}],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=paid_factory,
+        )
+        assert outsider["intake"]["candidates_inserted"] == 0
+        assert "untrusted author" in outsider["intake"]["invalid"][0]
+
+        # The model was paid, then storing the event failed: the run is still recorded with what it cost.
+        monkeypatch.setattr(pipeline, "store_event", db_down)
+        with pytest.raises(RuntimeError, match="db down"):
+            run(
+                conn,
+                flags=NewsroomFlags(collect_enabled=True, draft_enabled=True),
+                today=TODAY,
+                poll=lambda: [{"number": 10, "body": _body(ITEMS[:1]), "author_association": "OWNER"}],
+                repo="o/inbox",
+                fetcher=_fetcher,
+                model_caller=paid_factory,
+            )
+        failed = conn.execute(
+            "select estimated_cost_usd, drafts_created from app.news_runs where stage = 'draft' and status = 'failed'"
+        ).fetchone()
+        assert failed is not None and float(failed[0]) == 0.5 and failed[1] == 1
+        assert pipeline.budget_for_today(conn, TODAY).monthly_spent_usd == 0.5

@@ -49,6 +49,8 @@ DATABASE_ENV = "GUTHUB_CONTENT_DATABASE_URL"
 INBOX_REPO_ENV = "NEWSROOM_INBOX_REPO"
 INBOX_TOKEN_ENV = "NEWSROOM_INBOX_TOKEN"
 INBOX_LABEL = "news-candidate"
+# The inbox is private, but only people with write access may feed the pipeline, whoever else can open issues there.
+TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 ACTOR = "newsroom-gate"
 TAIPEI = ZoneInfo("Asia/Taipei")
 GEOGRAPHIES = frozenset({"taiwan", "us", "eu", "global"})
@@ -65,6 +67,9 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
     invalid: list[str] = []
     inserted = 0
     for issue in issues:
+        if issue.get("author_association") not in TRUSTED_AUTHORS:
+            invalid.append(f"#{issue.get('number')}: untrusted author ({issue.get('author_association')})")
+            continue
         try:
             batch = parse_intake_body(str(issue.get("body") or ""), registry)
         except IntakeValidationError as exc:
@@ -383,16 +388,37 @@ def run(
         out["draft"] = "disabled"
         return out
     caller, model_name = model_caller()
-    draft_summary = draft_and_gate(
-        conn,
-        today=today,
-        fetcher=fetcher,
-        model_caller=caller,
-        model_name=model_name,
-        flags=flags,
-        registry=reg,
-        revalidate_fn=revalidate_fn,
-    )
+    spent = {"usd": 0.0, "drafts": 0}
+
+    def tallying_caller(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        # Count every paid call as it happens, so a run that fails later still charges the budget for it.
+        result, cost = caller(prompt, schema)
+        spent["usd"] += max(0.0, cost)
+        spent["drafts"] += 1
+        return result, cost
+
+    try:
+        draft_summary = draft_and_gate(
+            conn,
+            today=today,
+            fetcher=fetcher,
+            model_caller=tallying_caller,
+            model_name=model_name,
+            flags=flags,
+            registry=reg,
+            revalidate_fn=revalidate_fn,
+        )
+    except Exception as exc:
+        record_run(
+            conn,
+            "draft",
+            "failed",
+            {"spent_before_failure_usd": round(spent["usd"], 6)},
+            drafts=spent["drafts"],
+            cost=round(spent["usd"], 6),
+            error=f"{type(exc).__name__}: {exc}"[:2000],
+        )
+        raise
     record_run(
         conn,
         "draft",
