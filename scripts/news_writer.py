@@ -33,7 +33,7 @@ from newsroom.gate import unsupported
 MAX_STORIES_PER_RUN = 2
 # Only high-impact papers get a story, even though score-3 papers auto-publish (ADR-0032 / K14 #308).
 NEWS_SCORE_THRESHOLD = 4
-MAJOR_STUDY_TYPES = ("Phase 3", "Phase 2", "Meta-analysis", "Guideline", "Pooled analysis")
+MAJOR_STUDY_TYPES = ("Phase 3", "Phase 2", "RCT", "Meta-analysis", "Guideline", "Pooled analysis")
 NEWS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TAG_RE = re.compile(r"<[A-Za-z/!]")
