@@ -134,7 +134,7 @@ def site_request(row: dict[str, Any], conn: Any = None) -> tuple[bool, str]:
     action, kind, target = row["action"], row["kind"], row["target"]
     if kind == "news_event":
         payload = row.get("payload") or {}
-        reason = str(payload.get("reason") or f"admin {action} via /admin/review").strip()
+        reason = str(payload.get("reason") or f"admin {action} via the site").strip()
         try:
             res = apply_review_action(
                 conn,

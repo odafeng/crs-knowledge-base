@@ -82,15 +82,12 @@ def apply_review_action(
             return {"ok": True, "idempotent_replay": True, "summary": prior[0]}
 
         row = cur.execute(
-            "select id, status, risk_tier, current_revision_id from app.news_events where id = %s for update",
+            "select id, status, current_revision_id from app.news_events where id = %s for update",
             (event_id,),
         ).fetchone()
         if row is None:
             raise PublisherError(f"unknown news event: {event_id}")
-        _, current_status, risk_tier, current_rev_id = row
-
-        if action == "auto_publish" and risk_tier != "low":
-            raise PublisherError(f"auto_publish refused for risk_tier={risk_tier!r}; only low-risk eligible")
+        _, current_status, current_rev_id = row
 
         new_rev_id = current_rev_id
 

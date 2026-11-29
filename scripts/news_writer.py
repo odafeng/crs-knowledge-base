@@ -5,7 +5,7 @@ python scripts/news_writer.py [--database-url URL] [--only ID ...] [--dry-run] [
 After Paper Watch auto-publishes high-impact papers, this generates structured Traditional Chinese news stories
 (matching contracts/openapi.yaml `News`), verifies every number against the source paper entry via `newsroom/gate.py`
 and checks schema/figure bounds, then writes kept stories through `content_session` with `review.status = "auto"`.
-Auto-published stories appear in `/admin/review` where the maintainer can mark them reviewed or unpublish them, and
+Auto-published stories are not reviewed by hand (ADR-0033); an admin can unpublish one from its page. They
 automatically feed the home ticker, LINE morning briefing, and Web Push.
 """
 

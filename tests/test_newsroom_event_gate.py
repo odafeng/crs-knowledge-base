@@ -63,11 +63,14 @@ def test_legacy_newsroom_gate_remains_intact() -> None:
     assert legacy_unsupported({"headline": ["99.9"], "dek": "", "body": []}, paper) == ["99.9"]
 
 
-def test_valid_high_and_medium_risk_events_route_to_human_review_in_pilot() -> None:
-    high_res = evaluate_event_gate(_base_draft(), _base_ctx(category="regulatory", geography="us"))
+def test_valid_events_of_every_risk_tier_auto_publish_when_the_flag_is_on() -> None:
+    # ADR-0034: no human approval. The risk tier is recorded but does not route to a person.
+    high_res = evaluate_event_gate(
+        _base_draft(), _base_ctx(category="regulatory", geography="us"), auto_publish_enabled=True
+    )
     assert high_res.passed is True
     assert high_res.risk_tier == "high"
-    assert high_res.route == "human_review"
+    assert high_res.route == "allow_auto_candidate"
 
     med_res = evaluate_event_gate(
         _base_draft(
@@ -76,10 +79,17 @@ def test_valid_high_and_medium_risk_events_route_to_human_review_in_pilot() -> N
             why_it_matters="初步追蹤結果具臨床參考價值，仍待全文同儕審查確認。",
         ),
         _base_ctx(category="clinical", geography="global", evidence_status="conference"),
+        auto_publish_enabled=True,
     )
     assert med_res.passed is True
     assert med_res.risk_tier == "medium"
-    assert med_res.route == "human_review"
+    assert med_res.route == "allow_auto_candidate"
+
+
+def test_the_auto_publish_flag_is_a_kill_switch() -> None:
+    held = evaluate_event_gate(_base_draft(), _base_ctx(category="regulatory", geography="us"))
+    assert held.passed is True
+    assert held.route == "hold"
 
 
 def test_clinical_adversarial_arm_swap_unsupported_number_and_source_conflict() -> None:

@@ -1,8 +1,6 @@
 // What an admin sees after pressing the unpublish button (E6 #159). The API only records the request; the
 // content-requests job applies it about a minute later, and pages follow within the 5-minute ISR window.
 
-export type ReviewAction = "unpublish";
-
 export function reviewMessage(
   status: number | null,
   started: boolean,

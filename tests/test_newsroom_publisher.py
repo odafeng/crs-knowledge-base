@@ -76,42 +76,33 @@ def test_controlled_publisher_lifecycle_revisions_idempotency_and_revalidation()
             (r1[0],),
         )
 
-        # High-risk event cannot auto-publish even if flag is enabled.
-        with pytest.raises(PublisherError, match="only low-risk"):
-            apply_review_action(
-                conn,
-                event_id="n5-evt",
-                action="auto_publish",
-                actor_label="system",
-                reason="try auto",
-                idempotency_key="n5-auto-fail",
-                flags=NewsroomFlags(auto_publish_enabled=True),
-            )
-
-        # Approve publishes to app.public_news_events and triggers revalidation.
+        # A high-risk event that passed the event gate auto-publishes: there is no human approval (ADR-0034).
+        # It lands in app.public_news_events as review_status 'auto' and triggers revalidation.
         approved = apply_review_action(
             conn,
             event_id="n5-evt",
-            action="approve",
-            actor_label="maintainer",
-            reason="verified against NHI PDF",
-            idempotency_key="n5-approve-1",
+            action="auto_publish",
+            actor_label="system",
+            reason="passed event gate",
+            idempotency_key="n5-auto-1",
+            flags=NewsroomFlags(auto_publish_enabled=True),
             revalidate_fn=on_revalidate,
         )
         assert approved["idempotent_replay"] is False
         assert revalidations == 1
-        assert conn.execute("select headline from app.public_news_events where id = 'n5-evt'").fetchone() == (
-            "Initial headline",
-        )
+        assert conn.execute(
+            "select headline, review_status from app.public_news_events where id = 'n5-evt'"
+        ).fetchone() == ("Initial headline", "auto")
 
         # Replay with same idempotency_key is a clean no-op (no duplicate audit row or revalidation).
         replay = apply_review_action(
             conn,
             event_id="n5-evt",
-            action="approve",
-            actor_label="maintainer",
-            reason="verified against NHI PDF",
-            idempotency_key="n5-approve-1",
+            action="auto_publish",
+            actor_label="system",
+            reason="passed event gate",
+            idempotency_key="n5-auto-1",
+            flags=NewsroomFlags(auto_publish_enabled=True),
             revalidate_fn=on_revalidate,
         )
         assert replay["idempotent_replay"] is True

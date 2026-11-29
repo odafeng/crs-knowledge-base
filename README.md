@@ -32,7 +32,7 @@ Cloud Run 服務與排程 jobs 皆由 GitHub environment 變數控制（`PAPER_W
 
 - `guthub-api`：公開讀取與認證互動 API（`guthub_api` 角色無內容表寫入權）。
 - `paper-watch`：每日 16:00（Asia/Taipei）直接讀取 PostgreSQL 執行完整掃描並寫入新文獻與自動新聞稿。
-- `content-requests`：處理 `/admin/review/` 審核／撤下按鈕與 GitHub Issue 人工請求（Single Content Writer，ADR-0021）。
+- `content-requests`：處理文獻、新聞與 Newsroom 事件頁的管理員撤下按鈕與 GitHub Issue 人工請求（Single Content Writer，ADR-0021）。
 - `search-index`：每日 01:30 更新 Voyage AI 語意向量索引。
 - `purge-deleted-authors`：每日 03:30 清除已刪除超過 90 天之留言／論壇作者對應與帳號。
 - `line-daily`（07:00）、`comment-digest`（07:30）、`announce-news`（每 30 分鐘，視 `PUSH_ENABLED`）、`regulatory-watch`（每週一 09:00，視 `REGULATORY_WATCH_ENABLED`）。
@@ -164,6 +164,7 @@ Feed GUID 固定使用 `tag:odafeng.github.io,2026:` 前綴，不會隨網域更
 | [0030](docs/adr/0030-specialty-taxonomy-and-topic-registry.md) | 八大專科共用分類架構、Central Topic Registry 與向後相容遷移 |
 | [0031](docs/adr/0031-event-centric-newsroom-and-intake-security.md) | 事件導向 Newsroom 架構、ChatGPT News Radar 安全邊界與發布治理 |
 | [0033](docs/adr/0033-ai-only-review-and-site-wide-disclosure.md) | 取消人工審核與「AI 未審」標示，改為全站 AI 聲明 |
+| [0034](docs/adr/0034-newsroom-ai-only-approval.md) | Newsroom 事件改由 event gate 自動核准，拿掉人工核准佇列 |
 
 早期靜態站階段之歷史 ADR（`0001`–`0012`、`0014`）保留於 [`docs/adr/`](docs/adr/) 供查考。
 

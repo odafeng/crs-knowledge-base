@@ -1,11 +1,11 @@
 "use client";
 
-// An admin's unpublish button on a paper or story (E6 #159; review buttons removed in ADR-0033). The API decides
+// An admin's unpublish button on a paper, story or Newsroom event (E6 #159; no review buttons, ADR-0033/0034). The API decides
 // who may use it (app.accounts.is_admin); everyone else never sees it. Unpublishing asks once more before sending.
 import { useState } from "react";
 import { useAccount } from "@/components/account";
 import { apiFetch, authEnabled } from "@/lib/auth";
-import { reviewMessage, type ReviewAction } from "@/lib/review";
+import { reviewMessage } from "@/lib/review";
 
 type State =
   | { kind: "idle" | "confirm" | "sending" }
@@ -15,7 +15,7 @@ export function ReviewActions({
   kind,
   target,
 }: {
-  kind: "paper" | "news";
+  kind: "paper" | "news" | "news_event";
   target: string;
 }) {
   const account = useAccount();
@@ -24,7 +24,9 @@ export function ReviewActions({
     return null;
   const token = account.token;
 
-  async function send(action: ReviewAction) {
+  async function send() {
+    // Newsroom events are withdrawn through the publisher (ADR-0031); papers and stories are unpublished.
+    const action = kind === "news_event" ? "withdraw" : "unpublish";
     setState({ kind: "sending" });
     const response = await apiFetch("/admin/content-requests", token, {
       method: "POST",
@@ -60,7 +62,7 @@ export function ReviewActions({
         <button
           className="btn btn--secondary"
           type="button"
-          onClick={() => send("unpublish")}
+          onClick={() => send()}
         >
           確定撤下
         </button>
