@@ -329,3 +329,43 @@ jobs:
           # The API starts it for an admin's button on the site (E6 #159).
           gcloud run jobs add-iam-policy-binding content-requests --project="$PROJECT" --region="$REGION" \
             --member="serviceAccount:$API_RUNTIME" --role=roles/run.invoker --format=none
+
+      # Newsroom pipeline (N1 #286, ADR-0031, ADR-0034): 30 minutes after each ChatGPT News Radar delivery it reads the
+      # inbox repo, re-fetches and drafts new candidates, runs the event gate and stores the events. Off until
+      # NEWSROOM_ENABLED=true and the maintainer stores news-inbox-github-token (fine-grained, Issues: read on the inbox
+      # repo only). Each stage has its own switch, all off by default: NEWSROOM_COLLECT_ENABLED reads the inbox,
+      # NEWSROOM_DRAFT_ENABLED calls the paid model (capped in newsroom/editorial.py), NEWSROOM_AUTO_PUBLISH_ENABLED
+      # publishes what passes the gate. With the last one off it is a shadow run: events are stored, none go public.
+      - name: Deploy the Newsroom pipeline job
+        if: vars.NEWSROOM_ENABLED == 'true'
+        env:
+          INBOX_REPO: ${{ vars.NEWSROOM_INBOX_REPO || 'odafeng/guthub-news-inbox' }}
+          COLLECT: ${{ vars.NEWSROOM_COLLECT_ENABLED || 'false' }}
+          DRAFT: ${{ vars.NEWSROOM_DRAFT_ENABLED || 'false' }}
+          AUTO_PUBLISH: ${{ vars.NEWSROOM_AUTO_PUBLISH_ENABLED || 'false' }}
+          REVALIDATE: ${{ vars.REVALIDATE_ENABLED }}
+          SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
+        run: |
+          SECRETS=GUTHUB_CONTENT_DATABASE_URL=guthub-content-database-url:latest,NEWSROOM_INBOX_TOKEN=news-inbox-github-token:latest
+          [ "$DRAFT" = true ] && SECRETS="$SECRETS,ANTHROPIC_API_KEY=anthropic-api-key:latest"
+          ENV="NEWSROOM_INBOX_REPO=${INBOX_REPO},NEWSROOM_COLLECT_ENABLED=${COLLECT},NEWSROOM_DRAFT_ENABLED=${DRAFT}"
+          ENV="$ENV,NEWSROOM_AUTO_PUBLISH_ENABLED=${AUTO_PUBLISH},NEWSROOM_NOTIFY_ENABLED=false"
+          if [ "$REVALIDATE" = true ]; then
+            SECRETS="$SECRETS,GUTHUB_REVALIDATE_SECRET=revalidate-secret:latest"
+            ENV="$ENV,GUTHUB_REVALIDATE_URL=${SITE_ORIGIN%/}/api/revalidate/"
+          fi
+          gcloud run jobs deploy newsroom-pipeline --project="$PROJECT" --region="$REGION" \
+            --image="$IMAGES/worker:$GITHUB_SHA" --service-account="$WORKER_RUNTIME" \
+            --command=python --args=-m,newsroom.pipeline \
+            --set-secrets="$SECRETS" --set-env-vars="$ENV" \
+            --max-retries=0 --task-timeout=900 --parallelism=1
+          gcloud run jobs add-iam-policy-binding newsroom-pipeline --project="$PROJECT" --region="$REGION" \
+            --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none
+          ARGS=(--project="$PROJECT" --location="$REGION" --schedule="30 7,12,18 * * *" --time-zone="Asia/Taipei"
+            --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/newsroom-pipeline:run"
+            --http-method=POST --oauth-service-account-email="$WORKER_RUNTIME")
+          if gcloud scheduler jobs describe newsroom-pipeline-3x-daily --project="$PROJECT" --location="$REGION" >/dev/null 2>&1; then
+            gcloud scheduler jobs update http newsroom-pipeline-3x-daily "${ARGS[@]}"
+          else
+            gcloud scheduler jobs create http newsroom-pipeline-3x-daily "${ARGS[@]}"
+          fi

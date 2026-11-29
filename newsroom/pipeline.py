@@ -1,0 +1,447 @@
+"""Newsroom pipeline job: inbox intake -> source re-fetch and draft -> event gate -> event rows -> auto-publish (N1 #286).
+
+Runs as the Cloud Run job `newsroom-pipeline` (python -m newsroom.pipeline), a little after each ChatGPT News Radar
+delivery. Every stage sits behind its own flag (ADR-0031), all off by default:
+
+- NEWSROOM_COLLECT_ENABLED: read the inbox repo and ingest its batches. Read only; issues are never edited.
+- NEWSROOM_DRAFT_ENABLED: re-fetch each new candidate's primary URL, draft with the paid model (capped by
+  editorial.BudgetGuard), run the event gate and store the event.
+- NEWSROOM_AUTO_PUBLISH_ENABLED: publish events that pass the gate. Off, they stay as drafts (ADR-0034 kill switch).
+
+No person approves anything (ADR-0034). A candidate the gate rejects or holds is recorded with its reasons and never
+becomes public.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import urllib.parse
+from collections.abc import Callable
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from newsroom.editorial import (  # noqa: E402
+    MAX_DAILY_CANDIDATES,
+    MAX_DAILY_DRAFTS,
+    BudgetGuard,
+    ModelCaller,
+    anthropic_draft_caller,
+    extract_plain_source_text,
+    run_editorial_batch,
+)
+from newsroom.event_gate import EventContext, evaluate_event_gate  # noqa: E402
+from newsroom.intake import IntakeValidationError, ingest_batch, parse_intake_body, poll_inbox_issues  # noqa: E402
+from newsroom.publisher import NewsroomFlags, apply_review_action  # noqa: E402
+from newsroom.sources import safe_fetch  # noqa: E402
+from taxonomy_registry import TaxonomyRegistry, load_registry  # noqa: E402
+
+DATABASE_ENV = "GUTHUB_CONTENT_DATABASE_URL"
+INBOX_REPO_ENV = "NEWSROOM_INBOX_REPO"
+INBOX_TOKEN_ENV = "NEWSROOM_INBOX_TOKEN"
+INBOX_LABEL = "news-candidate"
+ACTOR = "newsroom-gate"
+TAIPEI = ZoneInfo("Asia/Taipei")
+GEOGRAPHIES = frozenset({"taiwan", "us", "eu", "global"})
+EVIDENCE_STATUSES = frozenset(
+    {"approved", "guideline", "peer_reviewed", "conference", "preprint", "registry", "press_release"}
+)
+
+type Fetcher = Callable[[str], bytes]
+
+
+def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry) -> dict[str, Any]:
+    """Ingest every inbox issue; a malformed one is counted and skipped, never fatal."""
+    outcomes: dict[str, int] = {}
+    invalid: list[str] = []
+    inserted = 0
+    for issue in issues:
+        try:
+            batch = parse_intake_body(str(issue.get("body") or ""), registry)
+        except IntakeValidationError as exc:
+            invalid.append(f"#{issue.get('number')}: {exc}")
+            continue
+        result = ingest_batch(
+            conn,
+            batch,
+            source_repo=repo,
+            source_issue_number=issue.get("number"),
+            source_author=(issue.get("user") or {}).get("login"),
+        )
+        outcomes[result["outcome"]] = outcomes.get(result["outcome"], 0) + 1
+        inserted += result["candidates_inserted"]
+    return {"issues": len(issues), "outcomes": outcomes, "candidates_inserted": inserted, "invalid": invalid}
+
+
+def budget_for_today(conn: Any, today: date) -> BudgetGuard:
+    """Seed the caps with what earlier runs this month and today already spent."""
+    month_start = today.replace(day=1)
+    row = conn.execute(
+        "select coalesce(sum(estimated_cost_usd), 0),"
+        " coalesce(sum(candidates_processed) filter (where (started_at at time zone 'Asia/Taipei')::date = %s), 0),"
+        " coalesce(sum(drafts_created) filter (where (started_at at time zone 'Asia/Taipei')::date = %s), 0)"
+        " from app.news_runs where stage = 'draft' and (started_at at time zone 'Asia/Taipei')::date >= %s",
+        (today, today, month_start),
+    ).fetchone()
+    spent, candidates, drafts = row if row else (0, 0, 0)
+    return BudgetGuard(
+        monthly_spent_usd=float(spent),
+        daily_candidates_processed=int(candidates),
+        max_daily_candidates=MAX_DAILY_CANDIDATES,
+        daily_drafts_created=int(drafts),
+        max_daily_drafts=MAX_DAILY_DRAFTS,
+    )
+
+
+def _choice(meta: dict[str, Any], key: str, allowed: frozenset[str], default: str) -> str:
+    value = str(meta.get(key) or "").strip().lower()
+    return value if value in allowed else default
+
+
+def event_context(candidate: dict[str, Any], verified_text: str, today: date, *, needs_manual: bool) -> EventContext:
+    """Build the gate context. Unknown evidence status falls back to press_release, the strictest ceiling."""
+    meta = candidate.get("raw_metadata") or {}
+    return EventContext(
+        category=candidate["event_type"],
+        geography=_choice(meta, "geography", GEOGRAPHIES, "global"),
+        evidence_status=_choice(meta, "evidence_status", EVIDENCE_STATUSES, "press_release"),
+        verified_source_urls=(candidate["canonical_url"],),
+        verified_source_text=verified_text,
+        today=today,
+        event_date=_iso(candidate.get("event_date")),
+        published_at=_iso(candidate.get("published_at")),
+        effective_date=_iso(candidate.get("effective_date")),
+        needs_manual_classification=needs_manual,
+        untrusted_inputs=(str(candidate.get("title") or ""), json.dumps(meta, ensure_ascii=False, default=str)),
+    )
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if isinstance(value, date) else (str(value) if value else None)
+
+
+def event_id_for(candidate: dict[str, Any], today: date) -> str:
+    digest = hashlib.sha256(candidate["dedup_key"].encode("utf-8")).hexdigest()[:10]
+    return f"{today.isoformat()}-{digest}"
+
+
+def store_event(
+    conn: Any,
+    candidate: dict[str, Any],
+    draft: dict[str, Any],
+    ctx: EventContext,
+    risk_tier: str,
+    today: date,
+    registry: TaxonomyRegistry,
+    model_name: str,
+) -> str:
+    """Insert the event, its first revision, claims, domains and source in one transaction, as a draft."""
+    event_id = event_id_for(candidate, today)
+    published_at = ctx.published_at or today.isoformat()
+    host = urllib.parse.urlparse(candidate["canonical_url"]).hostname or "unknown"
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
+            " event_date, published_at, effective_date) values (%s, %s, %s, %s, %s, %s, 'draft', %s, %s, %s)",
+            (
+                event_id,
+                candidate["dedup_key"],
+                ctx.category,
+                ctx.geography,
+                ctx.evidence_status,
+                risk_tier,
+                ctx.event_date,
+                published_at,
+                ctx.effective_date,
+            ),
+        )
+        row = cur.execute(
+            "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
+            " clinical_relevance, evidence_limitations, model_name, created_by) values (%s, 1, %s, %s, %s, %s, %s, %s, %s)"
+            " returning id",
+            (
+                event_id,
+                draft["headline"].strip(),
+                draft["what_happened"].strip(),
+                draft["why_it_matters"].strip(),
+                draft["clinical_relevance"].strip(),
+                draft["evidence_limitations"].strip(),
+                model_name,
+                ACTOR,
+            ),
+        ).fetchone()
+        assert row is not None
+        revision_id = row[0]
+        cur.execute("update app.news_events set current_revision_id = %s where id = %s", (revision_id, event_id))
+        for claim in draft["claims"]:
+            # The gate found every quote verbatim in the re-fetched source, so each claim is verified.
+            cur.execute(
+                "insert into app.news_claims (revision_id, claim_text, evidence_quote, source_url, verified)"
+                " values (%s, %s, %s, %s, true)",
+                (revision_id, claim["claim_text"], claim["evidence_quote"], claim["source_url"]),
+            )
+        primary = draft["primary_domain"]
+        for slug in [primary, *[s for s in draft.get("secondary_domains") or [] if s != primary]]:
+            cur.execute(
+                "insert into app.news_event_domains (event_id, domain_slug, is_primary, taxonomy_version)"
+                " values (%s, %s, %s, %s)",
+                (event_id, slug, slug == primary, registry.version),
+            )
+        cur.execute(
+            "insert into app.news_event_sources (event_id, url, title, publisher, source_kind, published_at)"
+            " values (%s, %s, %s, %s, 'primary', %s)",
+            (event_id, candidate["canonical_url"], candidate["title"], host, ctx.published_at),
+        )
+        cur.execute(
+            "update app.news_candidates set status = 'drafted', updated_at = now() where dedup_key = %s",
+            (candidate["dedup_key"],),
+        )
+    return event_id
+
+
+def mark_candidate(conn: Any, dedup_key: str, status: str, reason: str | None) -> None:
+    conn.execute(
+        "update app.news_candidates set status = %s, rejection_reason = %s, updated_at = now() where dedup_key = %s",
+        (status, reason, dedup_key),
+    )
+
+
+def load_new_candidates(conn: Any, limit: int) -> list[dict[str, Any]]:
+    from psycopg.rows import dict_row
+
+    with conn.cursor(row_factory=dict_row) as cur:
+        return list(
+            cur.execute(
+                "select dedup_key, canonical_url, title, event_type, published_at, event_date, effective_date,"
+                " primary_domain_hint, secondary_domain_hints, raw_metadata from app.news_candidates"
+                " where status = 'new' order by created_at limit %s",
+                (limit,),
+            ).fetchall()
+        )
+
+
+def draft_and_gate(
+    conn: Any,
+    *,
+    today: date,
+    fetcher: Fetcher,
+    model_caller: ModelCaller,
+    model_name: str,
+    flags: NewsroomFlags,
+    registry: TaxonomyRegistry,
+    revalidate_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Draft new candidates within budget, gate each draft, store passing events and publish them if allowed."""
+    budget = budget_for_today(conn, today)
+    candidates = load_new_candidates(conn, MAX_DAILY_CANDIDATES * 3)
+    for cand in candidates:
+        cand["geography"] = _choice(cand.get("raw_metadata") or {}, "geography", GEOGRAPHIES, "global")
+        for key in ("published_at", "event_date", "effective_date"):
+            cand[key] = _iso(cand.get(key))
+    by_key = {c["dedup_key"]: c for c in candidates}
+    fetched: dict[str, bytes] = {}
+
+    def recording_fetcher(url: str) -> bytes:
+        # Keep what editorial verified, so the gate checks the draft against the very same text.
+        fetched[url] = fetcher(url)
+        return fetched[url]
+
+    report = run_editorial_batch(
+        candidates,
+        today=today,
+        fetcher=recording_fetcher,
+        model_caller=model_caller,
+        budget=budget,
+        registry=registry,
+    )
+    counts: dict[str, int] = {}
+    events: list[dict[str, Any]] = []
+    cost = 0.0
+    for result in report.drafts:
+        cost += result.estimated_cost_usd
+        cand = by_key.get(result.candidate_key)
+        if cand is None:
+            continue
+        if result.status == "budget_stopped":
+            counts["budget_stopped"] = counts.get("budget_stopped", 0) + 1
+            continue
+        if result.status == "rejected" or result.draft is None:
+            mark_candidate(conn, cand["dedup_key"], "rejected", result.reason)
+            counts["rejected"] = counts.get("rejected", 0) + 1
+            continue
+        if result.status == "held_classification":
+            mark_candidate(conn, cand["dedup_key"], "held", result.reason)
+            counts["held_classification"] = counts.get("held_classification", 0) + 1
+            continue
+        verified_text = extract_plain_source_text(fetched[cand["canonical_url"]])
+        ctx = event_context(cand, verified_text, today, needs_manual=False)
+        gate = evaluate_event_gate(result.draft, ctx, auto_publish_enabled=flags.auto_publish_enabled)
+        if not gate.passed:
+            mark_candidate(conn, cand["dedup_key"], "rejected", "; ".join(gate.violations)[:2000])
+            counts[f"gate_{gate.route}"] = counts.get(f"gate_{gate.route}", 0) + 1
+            continue
+        event_id = store_event(conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name)
+        published = False
+        if gate.route == "allow_auto_candidate":
+            apply_review_action(
+                conn,
+                event_id=event_id,
+                action="auto_publish",
+                actor_label=ACTOR,
+                reason=f"passed the event gate ({gate.risk_tier} risk)",
+                idempotency_key=f"newsroom-auto-publish:{event_id}",
+                flags=flags,
+                revalidate_fn=revalidate_fn,
+            )
+            published = True
+        counts["published" if published else "stored_draft"] = (
+            counts.get("published" if published else "stored_draft", 0) + 1
+        )
+        events.append({"id": event_id, "risk_tier": gate.risk_tier, "published": published})
+
+    if report.status != "budget_stopped":
+        # Verified but not picked by the ranking (not colorectal, or past the per-run caps): close them, so they are
+        # not fetched again on every run.
+        seen = {d.candidate_key for d in report.drafts}
+        for key in by_key.keys() - seen:
+            mark_candidate(conn, key, "rejected", "not selected by editorial ranking")
+            counts["not_selected"] = counts.get("not_selected", 0) + 1
+
+    return {
+        "status": report.status,
+        "stopped_reason": report.stopped_reason,
+        "candidates": len(candidates),
+        "drafted": sum(1 for d in report.drafts if d.draft is not None),
+        "counts": counts,
+        "events": events,
+        "estimated_cost_usd": round(cost, 6),
+    }
+
+
+def record_run(
+    conn: Any,
+    stage: str,
+    status: str,
+    summary: dict[str, Any],
+    *,
+    processed: int = 0,
+    drafts: int = 0,
+    cost: float = 0.0,
+    error: str | None = None,
+) -> None:
+    from psycopg.types.json import Jsonb
+
+    conn.execute(
+        "insert into app.news_runs (stage, finished_at, status, candidates_processed, drafts_created,"
+        " estimated_cost_usd, summary, error_detail) values (%s, now(), %s, %s, %s, %s, %s, %s)",
+        (stage, status, processed, drafts, cost, Jsonb(summary), error),
+    )
+
+
+def default_fetcher(url: str) -> bytes:
+    return safe_fetch(url).body
+
+
+def run(
+    conn: Any,
+    *,
+    flags: NewsroomFlags,
+    today: date,
+    poll: Callable[[], list[dict[str, Any]]],
+    repo: str,
+    fetcher: Fetcher,
+    model_caller: Callable[[], tuple[ModelCaller, str]],
+    revalidate_fn: Callable[[], Any] | None = None,
+    registry: TaxonomyRegistry | None = None,
+) -> dict[str, Any]:
+    reg = registry or load_registry()
+    out: dict[str, Any] = {"job": "newsroom-pipeline", "today": today.isoformat()}
+    if not flags.collect_enabled:
+        record_run(conn, "intake", "disabled", {"reason": "NEWSROOM_COLLECT_ENABLED is off"})
+        out["intake"] = "disabled"
+        return out
+    intake_summary = intake(conn, poll(), repo, reg)
+    record_run(
+        conn,
+        "intake",
+        "partial" if intake_summary["invalid"] else "ok",
+        intake_summary,
+        processed=intake_summary["candidates_inserted"],
+    )
+    out["intake"] = intake_summary
+    if not flags.draft_enabled:
+        record_run(conn, "draft", "disabled", {"reason": "NEWSROOM_DRAFT_ENABLED is off"})
+        out["draft"] = "disabled"
+        return out
+    caller, model_name = model_caller()
+    draft_summary = draft_and_gate(
+        conn,
+        today=today,
+        fetcher=fetcher,
+        model_caller=caller,
+        model_name=model_name,
+        flags=flags,
+        registry=reg,
+        revalidate_fn=revalidate_fn,
+    )
+    record_run(
+        conn,
+        "draft",
+        "budget_stopped" if draft_summary["status"] == "budget_stopped" else "ok",
+        draft_summary,
+        processed=draft_summary["candidates"],
+        drafts=draft_summary["drafted"],
+        cost=draft_summary["estimated_cost_usd"],
+    )
+    out["draft"] = draft_summary
+    return out
+
+
+def main() -> int:
+    url = os.environ.get(DATABASE_ENV)
+    repo = os.environ.get(INBOX_REPO_ENV, "")
+    if not url or "/" not in repo:
+        print(f"{DATABASE_ENV} and {INBOX_REPO_ENV} (owner/name) are required", file=sys.stderr)
+        return 2
+    token = os.environ.get(INBOX_TOKEN_ENV) or None
+
+    def anthropic_caller() -> tuple[ModelCaller, str]:
+        from anthropic import Anthropic
+
+        from newsroom.editorial import DEFAULT_DRAFT_MODEL
+
+        return anthropic_draft_caller(Anthropic(), model=DEFAULT_DRAFT_MODEL), DEFAULT_DRAFT_MODEL
+
+    def revalidate() -> None:
+        from revalidate_site import revalidate_site
+
+        revalidate_site()
+
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as conn:
+        summary = run(
+            conn,
+            flags=NewsroomFlags.from_env(),
+            today=datetime.now(TAIPEI).date(),
+            poll=lambda: poll_inbox_issues(repo, token=token, label=INBOX_LABEL),
+            repo=repo,
+            fetcher=default_fetcher,
+            model_caller=anthropic_caller,
+            revalidate_fn=revalidate,
+        )
+    print(json.dumps(summary, ensure_ascii=False, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
