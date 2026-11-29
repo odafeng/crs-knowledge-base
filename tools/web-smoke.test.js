@@ -226,7 +226,7 @@ test('Next.js start: reading pages render from the read API', { timeout: 90000 }
       '/robotic/': ['機器手臂 TME', '證據演進有 1 個時間點'],
       '/updates/': ['共 2 則', '評論', '社論標題'],
       '/news/': ['二線存活延長', 'AI 新聞稿', 'RSS', 'TFDA 核准新適應症公告', '全部專科'],
-      '/news/events/smoke-event/': ['TFDA 核准新適應症公告', '發生了什麼', '為什麼重要', '臨床關聯', '證據狀態與限制', 'TFDA 官方核准公告', '人工已審', '2026-12-01'],
+      '/news/events/smoke-event/': ['TFDA 核准新適應症公告', '發生了什麼', '為什麼重要', '臨床關聯', '證據狀態與限制', 'TFDA 官方核准公告', 'AI 快訊', '2026-12-01'],
       '/about/': ['內容怎麼產生', 'AI 新聞稿'],
       '/subscribe/': ['/rss.xml', '/feed/news.xml', '/feed/smoke-braf.xml', '/atom.xml', '/feed.json'],
     };
@@ -255,8 +255,8 @@ test('Next.js start: reading pages render from the read API', { timeout: 90000 }
       const body = await response.text();
       for (const needle of needles) assert.ok(body.includes(needle), `${path} lacks ${needle}`);
     }
-    // AI-unreviewed pages stay out of the sitemap, like the current site.
-    assert.ok(!(await (await fetch(`${origin}/sitemap.xml`)).text()).includes('/papers/smoke-beacon/'));
+    // Auto-published pages are listed in the sitemap: there is no human review to wait for (ADR-0033).
+    assert.ok((await (await fetch(`${origin}/sitemap.xml`)).text()).includes('/papers/smoke-beacon/'));
     const paperHtml = await (await fetch(`${origin}/papers/smoke-beacon/`)).text();
     assert.ok(paperHtml.includes('<link rel="canonical" href="https://odafeng.github.io/crs-knowledge-base/papers/smoke-beacon/"/>'));
     assert.ok(paperHtml.includes('"@type":"MedicalWebPage"'));
