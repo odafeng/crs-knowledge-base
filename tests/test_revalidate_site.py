@@ -8,12 +8,14 @@ import pytest
 import revalidate_site
 
 
-def test_noop_when_env_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_noop_when_env_missing(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.delenv(revalidate_site.URL_ENV, raising=False)
     monkeypatch.delenv(revalidate_site.SECRET_ENV, raising=False)
     with patch("revalidate_site.urllib.request.urlopen") as urlopen:
         assert revalidate_site.revalidate_site() is False
         urlopen.assert_not_called()
+    # A silent skip once left prod serving hour-old pages with nothing in the job log.
+    assert "[Revalidate] skipped: not configured" in capsys.readouterr().err
 
 
 def test_posts_bearer_token_and_default_tag(monkeypatch: pytest.MonkeyPatch) -> None:

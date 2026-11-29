@@ -27,6 +27,7 @@ def revalidate_site(
     target = (url if url is not None else os.environ.get(URL_ENV, "")).strip()
     token = (secret if secret is not None else os.environ.get(SECRET_ENV, "")).strip()
     if not target or not token:
+        print(f"  [Revalidate] skipped: not configured ({URL_ENV} or {SECRET_ENV} unset)", file=sys.stderr)
         return False
     # Next.js sets trailingSlash: true and answers 308 on POST without a trailing slash, which urllib does not follow.
     if "?" not in target and not target.endswith("/"):

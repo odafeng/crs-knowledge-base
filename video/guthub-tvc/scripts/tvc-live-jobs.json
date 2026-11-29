@@ -1,0 +1,62 @@
+[
+  {
+    "prompt": "Cinematic television commercial live-action footage, shot on ARRI Alexa 35mm lens, shallow depth of field, single continuous unbroken shot with no scene cuts. Early morning cool blue daylight slanting through horizontal window blinds in a modern Taiwanese hospital doctor's office. The Taiwanese male surgeon shown in the three reference photos (exact facial likeness, neat short side-swept black hair, crisp white doctor's coat over deep navy V-neck scrubs, no glasses) sits at a wooden desk surrounded by stacked printed medical journal articles and two glowing monitors softly out of focus in the foreground. He flips through a thick binder of printed pages, pauses, exhales quietly, and gently rubs the bridge of his nose with a focused, tired expression. Camera performs a slow, subtle push-in. Mouth stays closed naturally, no speaking, no lip movement, no text overlays, no subtitles. Natural subtle ambient sound: soft paper page turns, faint quiet office air conditioning hum, no music, no dialogue.",
+    "image": [
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/01-front.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/02-screen-left.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/03-screen-right.png"
+    ],
+    "duration": 8,
+    "resolution": "1080p",
+    "aspect_ratio": "16:9",
+    "output": "/Users/huangshifeng/Desktop/Projects/crs-knowledge-base/video/guthub-tvc/assets/live/tvc-live-01.mp4"
+  },
+  {
+    "prompt": "Cinematic television commercial live-action footage, shot on ARRI Alexa 35mm lens, natural shallow depth of field, single continuous unbroken shot with no scene cuts. Warm golden morning sunlight softly brightens a modern hospital doctor's desk. Over-the-shoulder medium three-quarter shot of the Taiwanese male surgeon shown in the three reference photos (exact likeness visible in three-quarter profile, neat short side-swept black hair, white doctor's coat over deep navy scrubs, natural shoulders and arms clearly connected in frame). He calmly slides the cluttered paper binder aside with one hand, rests his fingers on a sleek silver laptop trackpad, and scrolls gently as a clean dark-navy-and-warm-paper webpage glows softly out of focus on the angled screen. A subtle, relieved expression settles across his face. Mouth closed naturally, no speaking, no readable text on screen, no subtitles. Subtle sound: crisp soft trackpad click, gentle paper slide on wood, quiet room tone, no music, no dialogue.",
+    "image": [
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/01-front.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/02-screen-left.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/03-screen-right.png"
+    ],
+    "duration": 7,
+    "resolution": "1080p",
+    "aspect_ratio": "16:9",
+    "output": "/Users/huangshifeng/Desktop/Projects/crs-knowledge-base/video/guthub-tvc/assets/live/tvc-live-02.mp4"
+  },
+  {
+    "prompt": "Cinematic television commercial live-action footage, shot on ARRI Alexa 50mm lens, warm sunlit modern Taiwanese medical center corridor with glass windows and soft architectural bokeh, single continuous unbroken gentle tracking shot with no scene cuts. The Taiwanese male surgeon shown in the three reference photos (exact facial likeness, neat short black hair, crisp white doctor's coat over deep navy scrubs, stethoscope draped naturally around his neck) walks calmly along the sunlit hallway and pauses beside a tall window. He looks down at a matte-black smartphone held naturally in both hands, swipes smoothly once with his thumb, and gives a brief composed nod of quiet confidence as daylight catches his face. Mouth closed naturally, no speaking, no lip movement, no text overlays, no subtitles. Subtle sound: gentle footsteps stopping on polished floor, faint distant quiet hospital ambience, no music, no dialogue.",
+    "image": [
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/01-front.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/02-screen-left.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/03-screen-right.png"
+    ],
+    "duration": 7,
+    "resolution": "1080p",
+    "aspect_ratio": "16:9",
+    "output": "/Users/huangshifeng/Desktop/Projects/crs-knowledge-base/video/guthub-tvc/assets/live/tvc-live-03.mp4"
+  },
+  {
+    "prompt": "Cinematic television commercial live-action footage, shot on ARRI Alexa 35mm lens, crisp natural daylight, single continuous unbroken smooth dolly shot with no scene cuts. Inside a sleek glass-walled modern hospital multidisciplinary Tumor Board conference room. The Taiwanese male surgeon shown in the three reference photos (exact facial likeness, neat short black hair, crisp white lab coat over deep navy scrubs) enters calmly carrying a clean printed single-page clinical summary sheet, sets it neatly onto a polished oak conference table beside three Taiwanese physician colleagues in white coats. The colleagues lean in slightly to look at the sheet and nod in quiet, confident agreement while a large wall display glows softly out of focus behind them. Everyone keeps mouths closed naturally (quiet nodding and listening, zero speaking or lip movement), no readable text, no subtitles. Subtle sound: soft glass door latch, crisp single paper sheet placed on wood table, calm room tone, no music, no dialogue.",
+    "image": [
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/01-front.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/02-screen-left.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/03-screen-right.png"
+    ],
+    "duration": 8,
+    "resolution": "1080p",
+    "aspect_ratio": "16:9",
+    "output": "/Users/huangshifeng/Desktop/Projects/crs-knowledge-base/video/guthub-tvc/assets/live/tvc-live-04.mp4"
+  },
+  {
+    "prompt": "Cinematic television commercial live-action footage, shot on ARRI Alexa 50mm lens, warm golden sunrise light streaming through a wide window overlooking a calm Taiwanese city skyline, single continuous unbroken slow dolly-in shot with no scene cuts. In a quiet modern hospital doctors' lounge, the Taiwanese male surgeon shown in the three reference photos (exact facial likeness, neat short black hair, crisp white coat over deep navy scrubs) sits comfortably beside a dark ceramic coffee mug on a timber table. He glances calmly down at his smartphone in his hand as a subtle message glow lights his fingers, smiles softly with quiet assurance, and looks up gently toward the sunlit window. Mouth closed naturally, no speaking, no lip movement, no text overlays, no subtitles. Subtle sound: quiet ceramic mug gently placed on wooden table, serene morning room ambience, no music, no dialogue.",
+    "image": [
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/01-front.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/02-screen-left.png",
+      "/Users/huangshifeng/Desktop/Projects/short-videos/crs-rap/mv/h3/input/identity/03-screen-right.png"
+    ],
+    "duration": 7,
+    "resolution": "1080p",
+    "aspect_ratio": "16:9",
+    "output": "/Users/huangshifeng/Desktop/Projects/crs-knowledge-base/video/guthub-tvc/assets/live/tvc-live-05.mp4"
+  }
+]
