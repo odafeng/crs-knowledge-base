@@ -1,0 +1,288 @@
+"""Tests for the Newsroom pipeline job (N1 #286): inbox intake -> draft -> event gate -> stored or published event."""
+
+import json
+import os
+from datetime import date
+from typing import Any
+
+import pytest
+from newsroom.pipeline import event_context, run
+from newsroom.publisher import NewsroomFlags
+
+DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
+TODAY = date(2026, 11, 29)
+TRIAL_URL = "https://journals.example.org/periqxa-2026"
+OTHER_URL = "https://journals.example.org/knee-2026"
+SOURCE = (
+    "<html><body><h1>PERIQxA trial</h1><p>In this multicentre randomised double-blind trial after perianal abscess "
+    "drainage, anal fistula developed in 12% of patients given amoxicillin/clavulanic acid and in 14% of patients "
+    "given placebo. The difference was not statistically significant.</p></body></html>"
+)
+OTHER_SOURCE = (
+    "<html><body><p>A cohort study of knee arthroplasty patients reported shorter hospital stay with a new pain "
+    "protocol across 200 patients in three orthopaedic centres.</p></body></html>"
+)
+
+
+def _body(items: list[dict[str, Any]], *, batch_id: str = "radar-2026-11-29-18", test_mode: bool = False) -> str:
+    payload = {
+        "schema_version": "1.1",
+        "taxonomy_version": "1.0",
+        "producer": "chatgpt-news-radar",
+        "batch_id": batch_id,
+        "test_mode": test_mode,
+        "publish_allowed": not test_mode,
+        "items": items,
+    }
+    return f"Batch.\n\n```json\n{json.dumps(payload)}\n```\n"
+
+
+ITEMS = [
+    {
+        "external_id": "periqxa-2026",
+        "title": "PERIQxA: antibiotics after perianal abscess drainage",
+        "canonical_url": TRIAL_URL,
+        "event_type": "trial",
+        "published_at": "2026-11-28",
+        "evidence_status": "peer_reviewed",
+        "primary_domain_hint": "anorectal-diseases",
+    },
+    {
+        "external_id": "knee-2026",
+        "title": "Knee arthroplasty pain protocol",
+        "canonical_url": OTHER_URL,
+        "event_type": "clinical",
+        "published_at": "2026-11-28",
+    },
+]
+
+
+def _draft(numbers: str = "12% 與 14%") -> dict[str, Any]:
+    return {
+        "headline": "PERIQxA 試驗：膿瘍引流後使用抗生素未顯著降低瘻管",
+        "what_happened": f"多中心隨機雙盲試驗中，瘻管發生率為 {numbers}，差異未達統計顯著。",
+        "why_it_matters": "肛門膿瘍引流後是否常規給抗生素，一直沒有定論，這項試驗提供了直接證據。",
+        "clinical_relevance": "目前資料不支持引流後常規給予 amoxicillin/clavulanic acid 預防瘻管。",
+        "evidence_limitations": "僅為早期結果，追蹤時間有限。",
+        "primary_domain": "anorectal-diseases",
+        "secondary_domains": [],
+        "classification_confidence": "high",
+        "claims": [
+            {
+                "claim_text": "瘻管發生率兩組相近",
+                "evidence_quote": "anal fistula developed in 12% of patients given amoxicillin/clavulanic acid",
+                "source_url": TRIAL_URL,
+            }
+        ],
+    }
+
+
+def _fetcher(url: str) -> bytes:
+    return {TRIAL_URL: SOURCE, OTHER_URL: OTHER_SOURCE}[url].encode()
+
+
+def _caller(draft: dict[str, Any]):
+    calls: list[str] = []
+
+    def factory():
+        def call(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+            calls.append(prompt)
+            return draft, 0.01
+
+        return call, "test-model"
+
+    return factory, calls
+
+
+def test_unknown_evidence_status_falls_back_to_the_strictest_ceiling() -> None:
+    cand = {"event_type": "trial", "canonical_url": TRIAL_URL, "title": "t", "raw_metadata": {"geography": "mars"}}
+    ctx = event_context(cand, "text", TODAY, needs_manual=False)
+    assert ctx.evidence_status == "press_release"
+    assert ctx.geography == "global"
+
+
+def test_collect_flag_off_reads_nothing() -> None:
+    class Conn:
+        def execute(self, *args: Any) -> None:
+            self.args = args
+
+    polled: list[bool] = []
+    factory, calls = _caller(_draft())
+    out = run(
+        Conn(),
+        flags=NewsroomFlags(),
+        today=TODAY,
+        poll=lambda: polled.append(True) or [],
+        repo="o/inbox",
+        fetcher=_fetcher,
+        model_caller=factory,
+    )
+    assert out["intake"] == "disabled"
+    assert polled == [] and calls == []
+
+
+needs_db = pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
+
+
+def _connect():
+    if not DB_URL:
+        pytest.fail("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    import psycopg
+
+    return psycopg.connect(DB_URL)
+
+
+@needs_db
+def test_shadow_run_stores_a_gated_event_as_a_draft_and_publishes_nothing() -> None:
+    issues = [
+        {"number": 3, "body": _body(ITEMS), "user": {"login": "radar"}, "author_association": "OWNER"},
+        {"number": 4, "body": "no json here", "user": {"login": "radar"}, "author_association": "OWNER"},
+        {
+            "number": 5,
+            "body": _body([], batch_id="radar-test", test_mode=True),
+            "user": {"login": "radar"},
+            "author_association": "OWNER",
+        },
+    ]
+    factory, calls = _caller(_draft())
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        out = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True),
+            today=TODAY,
+            poll=lambda: issues,
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=factory,
+        )
+        assert out["intake"]["candidates_inserted"] == 2
+        assert out["intake"]["outcomes"] == {"ingested": 1, "isolated_test": 1}
+        assert len(out["intake"]["invalid"]) == 1
+
+        # The knee study is not colorectal: it is closed without a paid draft.
+        assert len(calls) == 1
+        assert out["draft"]["counts"] == {"stored_draft": 1, "not_selected": 1}
+        event = out["draft"]["events"][0]
+        assert event["risk_tier"] == "low" and event["published"] is False
+
+        row = conn.execute(
+            "select status, category, evidence_status from app.news_events where id = %s", (event["id"],)
+        ).fetchone()
+        assert row == ("draft", "trial", "peer_reviewed")
+        assert conn.execute("select count(*) from app.public_news_events").fetchone() == (0,)
+        assert conn.execute("select verified from app.news_claims").fetchall() == [(True,)]
+        assert conn.execute(
+            "select domain_slug, is_primary from app.news_event_domains where event_id = %s", (event["id"],)
+        ).fetchall() == [("anorectal-diseases", True)]
+        statuses = dict(conn.execute("select canonical_url, status from app.news_candidates").fetchall())
+        assert statuses == {TRIAL_URL: "drafted", OTHER_URL: "rejected"}
+
+        # A second run of the same inbox is a no-op: nothing is drafted or paid for again.
+        again = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True),
+            today=TODAY,
+            poll=lambda: issues,
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=factory,
+        )
+        assert again["intake"]["outcomes"] == {"duplicate_noop": 2}
+        assert again["draft"]["candidates"] == 0 and len(calls) == 1
+        runs = conn.execute("select stage, status from app.news_runs order by started_at, stage").fetchall()
+        assert ("draft", "ok") in runs and ("intake", "partial") in runs
+
+
+@needs_db
+def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_invented_number() -> None:
+    published_revalidations: list[bool] = []
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        factory, _ = _caller(_draft())
+        out = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+            today=TODAY,
+            poll=lambda: [
+                {"number": 7, "body": _body(ITEMS[:1]), "user": {"login": "radar"}, "author_association": "OWNER"}
+            ],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=factory,
+            revalidate_fn=lambda: published_revalidations.append(True),
+        )
+        event = out["draft"]["events"][0]
+        assert event["published"] is True and published_revalidations == [True]
+        assert conn.execute("select id, review_status from app.public_news_events").fetchall() == [
+            (event["id"], "auto")
+        ]
+
+        bad, _ = _caller(_draft(numbers="12% 與 41%"))
+        blocked = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+            today=TODAY,
+            poll=lambda: [
+                {
+                    "number": 8,
+                    "body": _body([{**ITEMS[0], "external_id": "periqxa-dup"}], batch_id="radar-2"),
+                    "user": {"login": "radar"},
+                    "author_association": "OWNER",
+                }
+            ],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=bad,
+        )
+        assert blocked["draft"]["counts"] == {"gate_hold": 1}
+        reason = conn.execute(
+            "select status, rejection_reason from app.news_candidates where external_id = 'periqxa-dup'"
+        ).fetchone()
+        assert reason is not None and reason[0] == "rejected" and "41" in reason[1]
+        assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
+
+
+@needs_db
+def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import newsroom.pipeline as pipeline
+
+    def paid_factory():
+        def call(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+            return _draft(), 0.5
+
+        return call, "test-model"
+
+    def db_down(*args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("db down")
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        outsider = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True),
+            today=TODAY,
+            poll=lambda: [{"number": 9, "body": _body(ITEMS), "author_association": "NONE"}],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=paid_factory,
+        )
+        assert outsider["intake"]["candidates_inserted"] == 0
+        assert "untrusted author" in outsider["intake"]["invalid"][0]
+
+        # The model was paid, then storing the event failed: the run is still recorded with what it cost.
+        monkeypatch.setattr(pipeline, "store_event", db_down)
+        with pytest.raises(RuntimeError, match="db down"):
+            run(
+                conn,
+                flags=NewsroomFlags(collect_enabled=True, draft_enabled=True),
+                today=TODAY,
+                poll=lambda: [{"number": 10, "body": _body(ITEMS[:1]), "author_association": "OWNER"}],
+                repo="o/inbox",
+                fetcher=_fetcher,
+                model_caller=paid_factory,
+            )
+        failed = conn.execute(
+            "select estimated_cost_usd, drafts_created from app.news_runs where stage = 'draft' and status = 'failed'"
+        ).fetchone()
+        assert failed is not None and float(failed[0]) == 0.5 and failed[1] == 1
+        assert pipeline.budget_for_today(conn, TODAY).monthly_spent_usd == 0.5
