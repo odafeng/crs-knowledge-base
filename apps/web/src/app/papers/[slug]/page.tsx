@@ -5,11 +5,9 @@ import { DataFigure } from "@/components/news-figure";
 import { GlanceFinding, PaperGlance } from "@/components/paper-summary";
 import { ReviewActions } from "@/components/review-actions";
 import { extractPaperFigures } from "@/lib/paper-figures";
-import { needsReview } from "@/lib/review";
 import { ReaderComments } from "@/components/comments";
 import { notFound } from "next/navigation";
 import {
-  AiChip,
   Breadcrumb,
   Icon,
   PaperCard,
@@ -30,7 +28,7 @@ import {
   commentaryOf,
   doiUrl,
   extractPmid,
-  isUnreviewed,
+  isAutoPublished,
   MCRC,
   newsPath,
   paperPath,
@@ -52,7 +50,6 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const paper = await getPaperBySlug((await params).slug);
   return paper
     ? pageMetadata(paperTitle(paper), paper.bottomLine, paperPath(paper), {
-        indexable: !isUnreviewed(paper),
         type: "article",
       })
     : {};
@@ -80,7 +77,6 @@ export default async function PaperPage({ params }: Props) {
     : `依本頁條目數據繪製（來源：${paper.journal} ${paper.year}），完整數據與亞組分析請見原文。`;
   const commentary = commentaryOf(paper);
   const summary = paper.summary;
-  const summaryPending = summary?.reviewedAt === null;
   const detailHtml = paper.detailHtml
     ? cleanPaperDetailHtml(paper.detailHtml)
     : "";
@@ -110,20 +106,18 @@ export default async function PaperPage({ params }: Props) {
             <h1>{summary?.title ?? paper.regimen}</h1>
           </header>
           {summary && <GlanceFinding summary={summary} />}
-          {(isUnreviewed(paper) || summaryPending) && (
+          {(isAutoPublished(paper) || summary) && (
             <div className="callout callout--ai" role="note">
               <Icon name="info" />
               <p>
-                {isUnreviewed(paper)
-                  ? "這一頁由 AI 依摘要整理，尚未經人工審核。"
-                  : "上面的速覽由 AI 依摘要整理，尚未經人工審核。"}
+                {isAutoPublished(paper)
+                  ? "這一頁由 AI 依摘要整理。"
+                  : "上面的速覽由 AI 依摘要整理。"}
                 數字已逐一比對摘要原文，但解讀可能有誤，請以原文為準。
               </p>
             </div>
           )}
-          {needsReview(paper) && (
-            <ReviewActions kind="paper" target={paper.id} />
-          )}
+          <ReviewActions kind="paper" target={paper.id} />
           {summary ? (
             <>
               {paperFigures.length > 0 && (
@@ -185,7 +179,6 @@ export default async function PaperPage({ params }: Props) {
                       <span>
                         {c.journal} {c.year ?? ""}
                       </span>
-                      {isUnreviewed(c) && <AiChip label="AI 未審" />}
                     </p>
                     <h3 className="entry__title">
                       {c.doi ? (

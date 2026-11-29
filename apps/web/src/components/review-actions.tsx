@@ -1,7 +1,7 @@
 "use client";
 
-// An admin's buttons on an AI-unreviewed paper or story (E6 #159). The API decides who may use them
-// (app.accounts.is_admin); everyone else never sees them. Unpublishing asks once more before sending.
+// An admin's unpublish button on a paper or story (E6 #159; review buttons removed in ADR-0033). The API decides
+// who may use it (app.accounts.is_admin); everyone else never sees it. Unpublishing asks once more before sending.
 import { useState } from "react";
 import { useAccount } from "@/components/account";
 import { apiFetch, authEnabled } from "@/lib/auth";
@@ -40,7 +40,6 @@ export function ReviewActions({
     setState({
       kind: "done",
       ...reviewMessage(
-        action,
         response?.status ?? null,
         started,
         response?.headers.get("Retry-After") ?? null,
@@ -56,15 +55,7 @@ export function ReviewActions({
     );
   const busy = state.kind === "sending";
   return (
-    <div className="review-actions" role="group" aria-label="管理者審閱">
-      <button
-        className="btn btn--primary"
-        type="button"
-        disabled={busy}
-        onClick={() => send("review")}
-      >
-        標為已審
-      </button>
+    <div className="review-actions" role="group" aria-label="管理者操作">
       {state.kind === "confirm" ? (
         <button
           className="btn btn--secondary"

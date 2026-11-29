@@ -131,13 +131,10 @@ export const EVENT_GEOGRAPHY_LABELS: Record<NewsEvent["geography"], string> = {
 };
 
 export const EVENT_REVIEW_LABELS: Record<NewsEvent["reviewStatus"], string> = {
-  auto: "AI 未審",
+  auto: "AI 快訊",
   reviewed: "人工已審",
   revised: "已更正",
 };
-
-export const isUnreviewedEvent = (item: Pick<NewsEvent, "reviewStatus">) =>
-  item.reviewStatus === "auto";
 
 const LEGACY_TOPIC_TO_DOMAIN: Record<string, DomainSlug> = {
   "mCRC-BRAF-V600E": "colorectal-oncology",
@@ -207,7 +204,8 @@ export const FORUM_DOMAIN_TOPICS: ReadonlyArray<{
     d.slug !== "colorectal-oncology" && d.slug !== "minimally-invasive-surgery",
 ).map((d) => ({ key: d.slug, label: d.labelZh }));
 
-export const isUnreviewed = (item: { review?: { status: string } }) =>
+/** Published by Paper Watch without a human editor (ADR-0032); used only to say the page is AI-written. */
+export const isAutoPublished = (item: { review?: { status: string } }) =>
   item.review?.status === "auto";
 
 export const headline = (item: Pick<News, "headline">) =>

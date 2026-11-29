@@ -3,8 +3,6 @@
 // falls back to its entry's result and bottom line.
 import Link from "next/link";
 import { Marked } from "@/components/paper-summary";
-import { AiChip } from "@/components/reading";
-import { needsReview } from "@/lib/review";
 import type { Paper, Topic } from "@/lib/site";
 import { paperLead, paperPath, topicPath } from "@/lib/site";
 import styles from "./drug-evidence.module.css";
@@ -33,7 +31,6 @@ export function DrugEvidence({
             <div className={styles.body}>
               <h2 className={styles.title}>
                 <Link href={paperPath(paper)}>{paperLead(paper).title}</Link>
-                {needsReview(paper) && <AiChip label="AI 未審" />}
               </h2>
               <p className={styles.takeaway}>
                 <Marked text={paperLead(paper).result} />

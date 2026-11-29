@@ -56,9 +56,9 @@ export default function RootLayout({
           <div className="container site-footer__grid">
             <div>
               <p className="site-footer__disclaimer">
-                本站供醫療專業人員教育與臨床參考，不構成醫療建議。新聞稿由 AI
-                撰寫，部分文獻由 AI 整理；標示「尚未經人工審核」或「AI
-                未審」的內容可能有誤，臨床決策請以原始文獻與現行指引為準。
+                本站供醫療專業人員教育與臨床參考，不構成醫療建議。新聞稿與多數文獻條目由
+                AI
+                整理撰寫，數字經程式比對原文，但解讀仍可能有誤；臨床決策請以原始文獻與現行指引為準。
               </p>
               <nav aria-label="頁尾導覽">
                 <Link href="/about/">關於本站與 AI 使用說明</Link>

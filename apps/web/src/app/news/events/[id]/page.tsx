@@ -11,7 +11,6 @@ import {
   EVENT_EVIDENCE_LABELS,
   EVENT_GEOGRAPHY_LABELS,
   EVENT_REVIEW_LABELS,
-  isUnreviewedEvent,
   NEWS,
   newsEventPath,
   specialtyPath,
@@ -28,7 +27,6 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const event = await getNewsEvent((await params).id);
   return event
     ? pageMetadata(event.headline, event.whatHappened, newsEventPath(event), {
-        indexable: !isUnreviewedEvent(event),
         type: "article",
       })
     : {};
@@ -44,15 +42,7 @@ export default async function NewsEventPage({ params }: Props) {
   const secondaries = event.secondaryDomains
     .map((slug) => domainBySlug(slug))
     .filter((d): d is NonNullable<typeof d> => d !== undefined);
-  const unreviewed = isUnreviewedEvent(event);
   const crumbs = [...NEWS, [event.headline, newsEventPath(event)] as const];
-
-  const reviewBadgeClass =
-    event.reviewStatus === "reviewed"
-      ? `${styles.badge} ${styles.badgeReviewed}`
-      : event.reviewStatus === "revised"
-        ? `${styles.badge} ${styles.badgeRevised}`
-        : "";
 
   return (
     <article className="container page">
@@ -81,11 +71,10 @@ export default async function NewsEventPage({ params }: Props) {
             </p>
             <h1>{event.headline}</h1>
             <p className="story__byline">
-              {unreviewed ? (
-                <AiChip label={EVENT_REVIEW_LABELS.auto} />
-              ) : (
-                <span className={reviewBadgeClass}>
-                  {EVENT_REVIEW_LABELS[event.reviewStatus]}
+              <AiChip label="AI 快訊" />
+              {event.reviewStatus === "revised" && (
+                <span className={`${styles.badge} ${styles.badgeRevised}`}>
+                  {EVENT_REVIEW_LABELS.revised}
                 </span>
               )}
               <span className={styles.badge}>
@@ -151,8 +140,6 @@ export default async function NewsEventPage({ params }: Props) {
             )}
             <dt>證據狀態</dt>
             <dd>{EVENT_EVIDENCE_LABELS[event.evidenceStatus]}</dd>
-            <dt>審核狀態</dt>
-            <dd>{EVENT_REVIEW_LABELS[event.reviewStatus]}</dd>
             <dt>版本</dt>
             <dd>v{event.revisionNumber}</dd>
           </dl>
@@ -182,15 +169,13 @@ export default async function NewsEventPage({ params }: Props) {
             </section>
           )}
 
-          {unreviewed && (
-            <div className="callout callout--ai" role="note">
-              <Icon name="info" />
-              <p>
-                這則事件快訊由 AI
-                依原始來源草擬，尚未經人工審核。臨床判斷與法規適用請以原始公告或文獻為準。
-              </p>
-            </div>
-          )}
+          <div className="callout callout--ai" role="note">
+            <Icon name="info" />
+            <p>
+              這則事件快訊由 AI
+              依原始來源草擬，可能有誤。臨床判斷與法規適用請以原始公告或文獻為準。
+            </p>
+          </div>
         </aside>
       </div>
     </article>

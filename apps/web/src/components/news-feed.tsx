@@ -10,8 +10,6 @@ import {
   EVENT_EVIDENCE_LABELS,
   EVENT_GEOGRAPHY_LABELS,
   EVENT_REVIEW_LABELS,
-  isUnreviewed,
-  isUnreviewedEvent,
   newsEventPath,
   newsPath,
   specialtyPath,
@@ -291,12 +289,6 @@ export function NewsFeed({
               const primary = event.primaryDomain
                 ? domainBySlug(event.primaryDomain)
                 : undefined;
-              const reviewClass =
-                event.reviewStatus === "reviewed"
-                  ? `${styles.badge} ${styles.badgeReviewed}`
-                  : event.reviewStatus === "revised"
-                    ? `${styles.badge} ${styles.badgeRevised}`
-                    : "";
               return (
                 <li className={styles.eventRow} key={entry.key}>
                   <p className="eyebrow">
@@ -313,11 +305,11 @@ export function NewsFeed({
                     )}
                     <span>{EVENT_CATEGORY_LABELS[event.category]}</span>
                     <span>{EVENT_GEOGRAPHY_LABELS[event.geography]}</span>
-                    {isUnreviewedEvent(event) ? (
-                      <AiChip label={EVENT_REVIEW_LABELS.auto} />
-                    ) : (
-                      <span className={reviewClass}>
-                        {EVENT_REVIEW_LABELS[event.reviewStatus]}
+                    {event.reviewStatus === "revised" && (
+                      <span
+                        className={`${styles.badge} ${styles.badgeRevised}`}
+                      >
+                        {EVENT_REVIEW_LABELS.revised}
                       </span>
                     )}
                   </p>
@@ -355,7 +347,6 @@ export function NewsFeed({
                     </span>
                   )}
                   <AiChip label="AI 新聞稿" />
-                  {isUnreviewed(story) && <AiChip label="AI 未審" />}
                 </p>
                 <h2 className="phrased">
                   <Link href={newsPath(story)}>

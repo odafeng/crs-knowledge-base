@@ -11,10 +11,10 @@
 ## 目前功能
 
 - **實證文獻與治療卡片**：依分子標記、藥物與微創外科主題瀏覽文獻、詳細證據、繁中白話重點摘要（ADR-0025）、治療路徑、Tumor board 一頁摘要及台灣 TFDA／健保核准給付現況（保留來源與複查日期）。
-- **AI 新聞稿與每日精選**：Paper Watch 自動為高影響力新文獻產出結構化繁中新聞稿（經 `newsroom/gate.py` 數字查核後寫入 `app.news`），未經人工審核之條目標示「AI 未審」並設 `noindex`；首頁提供「今天的一件事」與每日 07:00 LINE 官方帳號推播（有新內容才推、一天最多一則）。
+- **AI 新聞稿與每日精選**：Paper Watch 自動為高影響力新文獻產出結構化繁中新聞稿（經 `newsroom/gate.py` 數字查核後寫入 `app.news`），不逐篇人工審核，全站以頁尾聲明標示 AI 撰寫（ADR-0033）；首頁提供「今天的一件事」與每日 07:00 LINE 官方帳號推播（有新內容才推、一天最多一則）。
 - **搜尋與離線閱讀**：支援 PostgreSQL `pg_trgm` 關鍵字搜尋、Voyage AI（`voyage-4`）自然語言語意搜尋，以及公開內容 Service Worker 離線閱讀與深色模式／字級調整。
 - **登入、留言與驗證會員論壇**：支援 Email 一次性連結與 Google 登入；署名／匿名文獻留言與按讚；經專科驗證之大腸直腸外科醫師會員專屬論壇（不公開、不進搜尋引擎與公開快取）。
-- **自動化文獻監測**：Cloud Run `paper-watch` 每日 16:00 掃描 PubMed 與期刊，通過 provenance gate（含最多 2 次有界 AI self-repair，ADR-0029）者自動發布並標為 `auto`；管理者可於 `/admin/review/` 標為已審或撤下。
+- **自動化文獻監測**：Cloud Run `paper-watch` 每日 16:00 掃描 PubMed 與期刊，通過 provenance gate（含最多 2 次有界 AI self-repair，ADR-0029）者自動發布並標為 `auto`；管理者發現錯誤時可在該頁撤下（ADR-0033）。
 - **Feed 與訂閱**：提供 RSS（`/rss.xml`、`/feed/*.xml`）、Atom（`/atom.xml`）、JSON Feed（`/feed.json`）、站內主題訂閱與追蹤文獻 Email 每日彙整通知。
 
 ## 部署架構
@@ -117,7 +117,7 @@ npm run smoke
 | --- | --- | --- |
 | `GUTHUB_API_URL` | FastAPI 位址（例如 `http://127.0.0.1:8000/api/v1`） | 執行時 |
 | `GUTHUB_SITE_ORIGIN` | canonical、feed 與 sitemap 使用的網址（正式站 `https://guthub.tw`） | build 與執行時 |
-| `GUTHUB_SITE_PUBLIC` | 設為 `1` 才允許搜尋引擎索引，並對 AI 未審頁面加 `noindex` | build 與執行時 |
+| `GUTHUB_SITE_PUBLIC` | 設為 `1` 才允許搜尋引擎索引 | build 與執行時 |
 | `GUTHUB_REVALIDATE_SECRET` | `POST /api/revalidate/` on-demand ISR 刷新密鑰（K3 #253） | 執行時 |
 | `NEXT_PUBLIC_SUPABASE_URL`、`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`、`NEXT_PUBLIC_GUTHUB_API_URL` | 瀏覽器端登入與 API 呼叫設定 | build 時 |
 | `NEXT_PUBLIC_AUTH_GOOGLE`、`NEXT_PUBLIC_PUSH_PUBLIC_KEY` | 選用：啟用 Google 登入或 Web Push 按鈕 | build 時 |
@@ -145,7 +145,7 @@ Feed GUID 固定使用 `tag:odafeng.github.io,2026:` 前綴，不會隨網域更
 
 | ADR | 內容 |
 | --- | --- |
-| [0013](docs/adr/0013-gated-auto-publish.md) | 有門檻的自動發布與人工審核 |
+| [0013](docs/adr/0013-gated-auto-publish.md) | 有門檻的自動發布與人工審核（人工審核已由 0033 取代） |
 | [0015](docs/adr/0015-guthub-nextjs-product-scope.md) | GutHub 名稱、Next.js／React 方向與遷移範圍 |
 | [0016](docs/adr/0016-api-data-cloud-boundaries.md) | API／worker、雲端服務分工、單一資料權威與切換 |
 | [0017](docs/adr/0017-comments-and-anonymous-identity.md) | 登入、匿名留言、公開資料與管理權限 |
@@ -163,6 +163,7 @@ Feed GUID 固定使用 `tag:odafeng.github.io,2026:` 前綴，不會隨網域更
 | [0029](docs/adr/0029-autonomous-paper-watch-self-repair.md) | Paper Watch 有界 AI self-repair 並停開常規審核 issues |
 | [0030](docs/adr/0030-specialty-taxonomy-and-topic-registry.md) | 八大專科共用分類架構、Central Topic Registry 與向後相容遷移 |
 | [0031](docs/adr/0031-event-centric-newsroom-and-intake-security.md) | 事件導向 Newsroom 架構、ChatGPT News Radar 安全邊界與發布治理 |
+| [0033](docs/adr/0033-ai-only-review-and-site-wide-disclosure.md) | 取消人工審核與「AI 未審」標示，改為全站 AI 聲明 |
 
 早期靜態站階段之歷史 ADR（`0001`–`0012`、`0014`）保留於 [`docs/adr/`](docs/adr/) 供查考。
 

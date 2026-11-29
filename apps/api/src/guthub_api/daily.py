@@ -1,9 +1,10 @@
 """The daily pick (G2 #113): one item from what was added on a given day, shared by LINE, push and the home page.
 
-Order: coverage or approval changes, then news, then papers; within a kind, reviewed entries before unreviewed ones.
+Order: coverage or approval changes, then news, then papers. Entries are not reviewed by hand (ADR-0033), so review
+status plays no part in the order or the copy.
 A day with nothing new has no pick, so nobody is sent an empty message. Plain-language copy is preferred when present
 (news `dek` + clinical significance section, or a paper's `summary` title/takeaway/meaning), falling back to the
-entry's bottom line so every number shown can still be traced directly to a reviewed or labelled entry.
+entry's bottom line so every number shown can still be traced directly to a published entry.
 """
 
 from dataclasses import dataclass
@@ -36,12 +37,11 @@ class Candidate:
     conclusion: str
     path: str
     date: date
-    unreviewed: bool
     meaning: str = ""
 
 
-def _rank(c: Candidate) -> tuple[int, bool, str]:
-    return (PRIORITY[c.kind], c.unreviewed, c.ident)
+def _rank(c: Candidate) -> tuple[int, str]:
+    return (PRIORITY[c.kind], c.ident)
 
 
 def choose(candidates: list[Candidate]) -> Candidate | None:
@@ -61,16 +61,15 @@ def pick_text(pick: Candidate, origin: str) -> str:
 
 
 def item_text(pick: Candidate, origin: str, *, detailed: bool = False) -> str:
-    """Plain-language summary of one candidate, preserving AI-unreviewed disclosure and direct link."""
-    label = "【AI 未審】" if pick.unreviewed else ""
+    """Plain-language summary of one candidate with a direct link."""
     url = f"{origin.rstrip('/')}{pick.path}"
     if detailed:
-        lines = [f"{label}{pick.title}", "", f"重點：{pick.conclusion}"]
+        lines = [pick.title, "", f"重點：{pick.conclusion}"]
         if pick.meaning:
             lines.extend(["", f"臨床意義：{pick.meaning}"])
         lines.extend(["", f"閱讀完整整理：\n{url}"])
         return "\n".join(lines)
-    lines = [f"▸ {label}{pick.title}", f"重點：{pick.conclusion}", url]
+    lines = [f"▸ {pick.title}", f"重點：{pick.conclusion}", url]
     return "\n".join(lines)
 
 
@@ -86,7 +85,7 @@ def _news_meaning(body: Any) -> str:
     return ""
 
 
-def _paper_copy(row: dict[str, Any]) -> tuple[str, str, str, bool]:
+def _paper_copy(row: dict[str, Any]) -> tuple[str, str, str]:
     """Prefers a paper's plain-Chinese summary when present, falling back to regimen + bottom_line."""
     summary = row.get("summary")
     if isinstance(summary, dict):
@@ -94,13 +93,11 @@ def _paper_copy(row: dict[str, Any]) -> tuple[str, str, str, bool]:
         takeaway = str(summary.get("takeaway") or "").strip()
         meaning = str(summary.get("meaning") or "").strip()
         if title and takeaway:
-            unreviewed = row["review_status"] == "auto" or summary.get("reviewedAt") is None
-            return title, takeaway, meaning, unreviewed
+            return title, takeaway, meaning
     return (
         f"{row['regimen']}（{row['journal']} {row['year']}）",
         row["bottom_line"],
         "",
-        row["review_status"] == "auto",
     )
 
 
@@ -108,17 +105,17 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
     """Published Newsroom events, legacy news, and papers for `day`, by the same dates the site lists them with."""
     cur = conn.cursor(row_factory=dict_row)  # the API pool and the job may hand over connections with any row factory
     events = cur.execute(
-        "select id, category, headline, what_happened, why_it_matters, review_status"
+        "select id, category, headline, what_happened, why_it_matters"
         " from app.public_news_events where published_at = %s order by id",
         (day,),
     ).fetchall()
     news = cur.execute(
-        "select n.id, n.headline, n.dek, n.body, n.review_status, p.bottom_line"
+        "select n.id, n.headline, n.dek, n.body, p.bottom_line"
         " from app.public_news n join app.public_papers p on p.id = n.paper_id where n.published_at = %s",
         (day,),
     ).fetchall()
     papers = cur.execute(
-        "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.review_status, p.summary"
+        "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.summary"
         " from app.public_papers p"
         " where coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %s",
         (day,),
@@ -131,14 +128,13 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
             r["what_happened"],
             f"/news/events/{r['id']}/",
             day,
-            r["review_status"] == "auto",
             r["why_it_matters"],
         )
         for r in events
     ]
     paper_candidates: list[Candidate] = []
     for r in papers:
-        title, conclusion, meaning, unreviewed = _paper_copy(r)
+        title, conclusion, meaning = _paper_copy(r)
         paper_candidates.append(
             Candidate(
                 "paper",
@@ -147,7 +143,6 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
                 conclusion,
                 f"/papers/{r['slug']}/",
                 day,
-                unreviewed,
                 meaning,
             )
         )
@@ -161,7 +156,6 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
                 str(r.get("dek") or "").strip() or r["bottom_line"],
                 f"/news/{r['id']}/",
                 day,
-                r["review_status"] == "auto",
                 _news_meaning(r.get("body")),
             )
             for r in news
@@ -249,6 +243,5 @@ def daily_pick(
             "conclusion": pick.conclusion,
             "url": pick.path,
             "date": pick.date.isoformat(),
-            "unreviewed": pick.unreviewed,
         },
     }

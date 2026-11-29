@@ -1,19 +1,15 @@
 "use client";
 
-// The admin's queue of AI-unreviewed papers and stories (E7 #188): every "AI 未審" item on one page, each with the
-// same buttons as its own page. The list is public content; only an admin sees the buttons and the queue.
-import Link from "next/link";
+// The admin's Newsroom event queue during the pilot (ADR-0031). Papers and stories are no longer reviewed by hand
+// (ADR-0033); an admin unpublishes those from their own page.
 import { useEffect, useState } from "react";
 import { useAccount } from "@/components/account";
-import { ReviewActions } from "@/components/review-actions";
 import type { components } from "@/lib/api.generated";
 import { apiFetch, authEnabled } from "@/lib/auth";
-import type { Pending } from "@/lib/review";
 
 type AdminNewsEvent = components["schemas"]["AdminNewsEvent"];
 type NewsEventAction = "approve" | "reject" | "withdraw";
 
-const KIND = { paper: "文獻", news: "消息" } as const;
 const RISK_LABEL: Record<string, string> = {
   low: "低風險",
   medium: "中風險",
@@ -154,7 +150,7 @@ function NewsEventReviewCard({
   );
 }
 
-export function ReviewQueue({ items }: { items: Pending[] }) {
+export function ReviewQueue() {
   const account = useAccount();
   const signedInAdmin =
     account.status === "signed-in" && account.isAdmin ? account : null;
@@ -180,30 +176,6 @@ export function ReviewQueue({ items }: { items: Pending[] }) {
   if (!signedInAdmin) return <p>只有管理者可以使用這一頁。</p>;
   return (
     <>
-      <section className="page__section" aria-labelledby="legacy-review-title">
-        <h2 id="legacy-review-title">AI 未審文獻與消息</h2>
-        {items.length === 0 ? (
-          <p>目前沒有待審的文獻或消息。</p>
-        ) : (
-          <>
-            <p>共 {items.length} 則待審。</p>
-            <ul className="entries">
-              {items.map((item) => (
-                <li className="entry" key={`${item.kind}:${item.target}`}>
-                  <p className="eyebrow">
-                    <span>{KIND[item.kind]}</span>
-                    <span>{item.date}</span>
-                  </p>
-                  <h3 className="entry__title">
-                    <Link href={item.href}>{item.title}</Link>
-                  </h3>
-                  <ReviewActions kind={item.kind} target={item.target} />
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </section>
       <section
         className="page__section"
         aria-labelledby="newsroom-review-title"

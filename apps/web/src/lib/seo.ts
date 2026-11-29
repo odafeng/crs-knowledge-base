@@ -5,8 +5,6 @@ import {
   byDomain,
   domainBySlug,
   EVENT_CATEGORY_LABELS,
-  isUnreviewed,
-  isUnreviewedEvent,
   NEWS_FEED,
   feedPath,
   newsEventPath,
@@ -49,7 +47,7 @@ export const absolute = (path: string) => `${siteOrigin()}${path}`;
 
 /**
  * Until GUTHUB_SITE_PUBLIC=1 the whole Next.js site stays out of search engines, so a preview never competes
- * with the live site. Once public, only AI-unreviewed pages carry noindex (as on the current site).
+ * with the live site. Once public, every page is indexable unless it opts out (account, admin, forum, tumor board).
  */
 export function robots(indexable = true): Metadata["robots"] {
   if (process.env.GUTHUB_SITE_PUBLIC !== "1")
@@ -480,7 +478,7 @@ export function toJsonFeed(feed: Feed, topics: readonly Topic[]): string {
 
 // --- sitemap and robots (sitegen/sitemap.py, render.build_site) ----------------------------------------------
 
-/** Indexable pages in the order the current site renders them; AI-unreviewed papers, news, and events are left out. */
+/** Indexable pages in the order the current site renders them. */
 export function sitemapPages(
   papers: readonly Paper[],
   news: readonly News[],
@@ -529,18 +527,12 @@ export function sitemapPages(
     ...topics
       .flatMap((t) => t.roboticSections)
       .map((s): [string, null] => [`/robotic/${s.slug}/`, null]),
-    ...papers
-      .filter((p) => !isUnreviewed(p))
-      .map((p): [string, string] => [paperPath(p), p.reviewedAt]),
-    ...news
-      .filter((n) => !isUnreviewed(n))
-      .map((n): [string, string] => [newsPath(n), n.publishedAt]),
-    ...events
-      .filter((e) => !isUnreviewedEvent(e))
-      .map((e): [string, string] => [
-        newsEventPath(e),
-        e.updatedAt.slice(0, 10) || e.publishedAt,
-      ]),
+    ...papers.map((p): [string, string] => [paperPath(p), p.reviewedAt]),
+    ...news.map((n): [string, string] => [newsPath(n), n.publishedAt]),
+    ...events.map((e): [string, string] => [
+      newsEventPath(e),
+      e.updatedAt.slice(0, 10) || e.publishedAt,
+    ]),
   ];
 }
 

@@ -6,7 +6,6 @@ import { pushEnabled } from "@/lib/push";
 import lineStyles from "./line-card.module.css";
 import {
   headline,
-  isUnreviewed,
   newsPath,
   paperLead,
   paperPath,
@@ -155,7 +154,6 @@ export function PaperMeta({
         {paper.journal} {paper.year}
       </span>
       <span>來源：{SOURCE_LABELS[paper.source]}</span>
-      {isUnreviewed(paper) && <AiChip label="AI 未審" />}
     </p>
   );
 }
@@ -207,7 +205,6 @@ export function NewsCard({ item, topic }: { item: News; topic?: Topic }) {
       <p className="eyebrow">
         {topic && <span className="eyebrow__topic">{topic.label}</span>}
         <time dateTime={item.publishedAt}>{item.publishedAt}</time>
-        {isUnreviewed(item) && <AiChip label="AI 未審" />}
       </p>
       <h3 className="news-card__title">
         <Link href={newsPath(item)} aria-label={headline(item)}>
