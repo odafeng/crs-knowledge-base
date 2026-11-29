@@ -20,6 +20,7 @@ from provenance import (
     unsourced_numbers,
 )
 from topic_agents import build_paper_prompt
+from validate import KNOWN_STUDY_TYPES
 
 # Shaped like issue #32 (NICHE-2, Lancet 2026), ending at a full sentence.
 NICHE2_ABSTRACT = (
@@ -339,6 +340,15 @@ class TestStudyDesign:
         [reason] = study_design_reasons("Retrospective cohort", source)
         assert "回溯性" in reason and "前瞻性" in reason
         assert study_design_reasons("Prospective cohort", source) == []
+
+    def test_a_randomised_trial_without_a_phase_has_a_valid_badge(self):
+        # PERIQxA (#316): "multicentre randomised double-blind trial", no phase. With only
+        # Phase N RCT and cohort badges on offer, self-repair emptied studyType and the paper was held.
+        source = "Early clinical outcomes of a multicentre randomised double-blind trial."
+        assert "RCT" in KNOWN_STUDY_TYPES
+        assert study_design_reasons("RCT", source) == []
+        [reason] = study_design_reasons("RCT", "A multicentre trial of 200 patients.")
+        assert "隨機分派" in reason
 
     def test_a_cohort_direction_must_be_written(self):
         assert study_design_reasons("Retrospective cohort", "We retrospectively reviewed 200 patients.") == []

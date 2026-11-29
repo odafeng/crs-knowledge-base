@@ -69,3 +69,12 @@ class TestPapersJson:
 
     def test_braf_contains_beacon(self):
         assert "beacon-2019" in _PAPERS_JS["mCRC-BRAF-V600E"]
+
+
+def test_classifier_and_repair_prompts_offer_a_phaseless_rct() -> None:
+    # #316: a randomised trial that states no phase must have a badge the prompts allow.
+    from classify import _build_repair_prompt
+
+    allowed = build_system_prompt("anorectal-diseases").split("studyType 只能用：", 1)[1].split("\n", 1)[0]
+    assert "RCT" in [v.strip() for v in allowed.split(",")]
+    assert "`RCT`" in _build_repair_prompt({"topic": "anorectal-diseases"}, ["x"])

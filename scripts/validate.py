@@ -41,6 +41,7 @@ KNOWN_STUDY_TYPES = {
     "Phase 3 RCT (final OS)",
     "Phase 3 (Cohort 3)",
     "Phase 2 RCT",
+    "RCT",
     "Phase 2",
     "Phase 2 (updated)",
     "Phase 2 (exploratory)",
