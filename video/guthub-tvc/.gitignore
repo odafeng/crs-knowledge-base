@@ -1,8 +1,0 @@
-.hyperframes/
-out/
-assets/live/
-assets/audio/*.wav
-assets/audio/*.mp3
-assets/audio/minimax-cache/
-*.mp4
-*.webm
