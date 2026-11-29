@@ -416,7 +416,7 @@ def _build_repair_prompt(paper: dict, reasons: list[str]) -> str:
 ## 修正規則
 1. `suggested_js` 的 `n`、`regimen`、`endpoint`、`result`、`bottomLine`（以及 `bottom_line`）中出現的**每一個數字**，都必須在上方「PubMed 摘要原文」找得到；禁止推算數字（例如把兩組相加）或引用外部網頁數字。若摘要未提供某數字（例如收案數），將 `n` 設為 `null` 或改寫為不帶該數字的敘述。
 2. `evidence` 中每筆都必須使用 `source: "abstract"`，且 `quote` 必須直接逐字複製「PubMed 摘要原文」的片段（不可改寫、不可翻譯），並涵蓋上述欄位中的每一個數字。
-3. `studyType` 必須嚴格符合標題與摘要寫明的設計（未寫隨機分派不得標 `RCT`、未寫期別不得標 `Phase`），且使用系統允許的 studyType 值（如 `Phase 3 RCT`、`Phase 2 RCT`、`Phase 2`、`Meta-analysis`、`Prospective cohort`、`Retrospective cohort`、`Guideline` 等）。
+3. `studyType` 必須嚴格符合標題與摘要寫明的設計（未寫隨機分派不得標 `RCT`、未寫期別不得標 `Phase`；寫了隨機分派但沒寫期別就用 `RCT`），且使用系統允許的 studyType 值（如 `Phase 3 RCT`、`Phase 2 RCT`、`RCT`、`Phase 2`、`Meta-analysis`、`Prospective cohort`、`Retrospective cohort`、`Guideline` 等）。
 4. 若失敗原因為 `Duplicate id` 或 `詳細頁已存在`，請更換不衝突的新 `id` 與 `suggested_filename`。
 5. 保持原本的 `relevance_score` 與 `contextual_analysis`（除非核對後認為不達門檻，可下調分數）。
 6. 請直接呼叫 `submit_classification` 提交修正結果，不要輸出純文字。"""
