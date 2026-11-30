@@ -266,3 +266,58 @@ def test_single_source_failure_does_not_block_other_sources() -> None:
     by_id = {r.source_id: r for r in reports}
     assert by_id["fda-oncology"].ok is False and "timed out" in (by_id["fda-oncology"].last_error or "")
     assert by_id["eras-esge"].ok is True and by_id["eras-esge"].last_success_at is not None
+
+
+def test_a_clinicaltrials_study_page_is_read_through_the_api_v2_url() -> None:
+    # #333: the study page is a JavaScript shell; only the API carries the trial text.
+    from newsroom.sources import ctgov_api_url
+
+    api = "https://clinicaltrials.gov/api/v2/studies/NCT04607421"
+    assert ctgov_api_url("https://clinicaltrials.gov/study/NCT04607421") == api
+    assert ctgov_api_url("https://www.clinicaltrials.gov/study/nct04607421?tab=results") == api
+    assert ctgov_api_url("https://clinicaltrials.gov/ct2/show/NCT04607421") == api
+    for other in (
+        "https://clinicaltrials.gov/search?cond=colorectal",
+        "https://clinicaltrials.gov/api/v2/studies/NCT04607421",
+        "https://example.org/study/NCT04607421",
+        "http://clinicaltrials.gov/study/NCT04607421",
+    ):
+        assert ctgov_api_url(other) is None
+
+
+def test_trial_text_is_flattened_key_modules_first_and_survives_tag_stripping() -> None:
+    from newsroom.editorial import extract_plain_source_text
+    from newsroom.sources import fetch_primary_source
+
+    study = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT04607421", "briefTitle": "BREAKWATER"},
+            "statusModule": {"overallStatus": "ACTIVE_NOT_RECRUITING"},
+            "descriptionModule": {"briefSummary": "Effect held (p<0.05) in patients >65 years."},
+            "contactsLocationsModule": {"locations": [{"facility": "Somewhere Hospital"}]},
+            "outcomesModule": {"primaryOutcomes": [{"measure": "Planned PFS"}]},
+        },
+        "resultsSection": {"outcomeMeasuresModule": {"outcomeMeasures": [{"type": "PRIMARY", "value": "12.8"}]}},
+    }
+    fetched: list[str] = []
+
+    def fetch(url: str) -> FetchResult:
+        fetched.append(url)
+        return FetchResult(url=url, status=200, body=json.dumps(study).encode())
+
+    text = extract_plain_source_text(fetch_primary_source("https://clinicaltrials.gov/study/NCT04607421", fetch=fetch))
+
+    assert fetched == ["https://clinicaltrials.gov/api/v2/studies/NCT04607421"]
+    assert "briefSummary: Effect held (p<0.05) in patients >65 years." in text
+    assert "Somewhere Hospital" not in text
+    # Posted results come before the planned outcomes, so they land inside the draft prompt's window.
+    assert text.index("briefTitle: BREAKWATER") < text.index("value: 12.8") < text.index("Planned PFS")
+
+
+def test_other_sources_are_fetched_unchanged() -> None:
+    from newsroom.sources import fetch_primary_source
+
+    def fetch(url: str) -> FetchResult:
+        return FetchResult(url=url, status=200, body=b"<p>FDA page</p>")
+
+    assert fetch_primary_source("https://www.fda.gov/x", fetch=fetch) == b"<p>FDA page</p>"

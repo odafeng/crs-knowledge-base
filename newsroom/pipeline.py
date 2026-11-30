@@ -42,7 +42,7 @@ from newsroom.editorial import (  # noqa: E402
 from newsroom.event_gate import EventContext, evaluate_event_gate  # noqa: E402
 from newsroom.intake import IntakeValidationError, ingest_batch, parse_intake_body, poll_inbox_issues  # noqa: E402
 from newsroom.publisher import NewsroomFlags, apply_review_action  # noqa: E402
-from newsroom.sources import safe_fetch  # noqa: E402
+from newsroom.sources import fetch_primary_source  # noqa: E402
 from taxonomy_registry import TaxonomyRegistry, load_registry  # noqa: E402
 
 DATABASE_ENV = "GUTHUB_CONTENT_DATABASE_URL"
@@ -353,7 +353,7 @@ def record_run(
 
 
 def default_fetcher(url: str) -> bytes:
-    return safe_fetch(url).body
+    return fetch_primary_source(url)
 
 
 def run(
