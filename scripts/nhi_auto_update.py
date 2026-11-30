@@ -36,6 +36,10 @@ class AutoUpdateError(ValueError):
     """The chapter cannot be applied without a person; the message says why."""
 
 
+class NotYetEffectiveError(Exception):
+    """The new version takes effect after today. NHI publishes some versions ahead; the card waits for the day."""
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).lower()
 
@@ -166,6 +170,8 @@ def plan(
     `chapter` keeps the trailing dot of the PDF name ("9.69."). Raises AutoUpdateError when a person must decide.
     """
     version = current[0]
+    if version > today.strftime("%Y%m%d"):
+        raise NotYetEffectiveError(f"{chapter}{version}")
     regimens = [row["regimen"] for _, row in affected]
     if len(set(regimens)) != len(regimens):
         raise AutoUpdateError("同一章節有重複的方案名稱，無法對應")

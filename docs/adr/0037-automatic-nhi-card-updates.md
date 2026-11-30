@@ -15,6 +15,7 @@ On 2026-12-01 the maintainer decided that the watch should change the card itsel
 
 ## Decision
 - The watch runs daily at 09:00 Taipei time instead of weekly.
+- A version is applied on the day it takes effect (the date in its PDF name), not before: NHI publishes some versions ahead, and a card must not show coverage that has not started. Until then the chapter raises nothing.
 - For each cited chapter with a newer version, the clauses amended in that version are found by their amendment dates. Those that mention colorectal cancer or a drug of an affected regimen are relevant.
 - With no relevant clause, and every row's own clause still carrying the same latest date, the rows move to the new PDF: source link, version label in the note, check date. No model is called.
 - Otherwise the Paper Watch model (`CLASSIFY_MODEL` in `scripts/config.py`) reads the new chapter and the relevant clauses and returns each row's new state. An update is written only if code confirms all of these:
@@ -28,7 +29,8 @@ On 2026-12-01 the maintainer decided that the watch should change the card itsel
 - TFDA licence changes still open review issues.
 
 ## Consequences
-- A coverage change reaches the card on the day the NHI list links the new PDF, without anyone reading it.
+- A coverage change reaches the card at the first daily run on or after its effective date, without anyone reading it. A version the NHI list links only after it took effect is applied the next morning.
+- A chapter that falls back to an issue is retried every day, since the card still cites the old PDF; the issue is opened once.
 - The model decides what the change means. The checks prove that the clause exists and covers the regimen's drugs, not that the note summarises it well. A wrong but well-quoted reading (for example, the wrong line of therapy) would be published.
 - Only chapters already cited by a card are watched. A new chapter for a regimen no card cites, or a regimen with no card, is not found.
 - Most 9.69 revisions touch clauses that mention pembrolizumab or nivolumab for other cancers, so the model is called on most new versions even when colorectal coverage is unchanged. That is about one call a month, at the Paper Watch model's price.

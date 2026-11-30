@@ -208,3 +208,14 @@ def test_a_failed_model_call_is_left_to_a_person() -> None:
 
     with pytest.raises(auto.AutoUpdateError, match="模型呼叫失敗"):
         auto.plan("9.69.", "20261001", NEW, TEXT, CARDS, auto.anthropic_decider(Client()), TODAY)
+
+
+def test_a_version_published_ahead_waits_for_its_effective_day() -> None:
+    with pytest.raises(auto.NotYetEffectiveError):
+        auto.plan("9.69.", "20261001", NEW, TEXT, CARDS, decider(answer()), date(2026, 11, 30))
+
+    def ahead(*_: Any) -> None:
+        raise auto.NotYetEffectiveError("9.69.20261201")
+
+    versions = watch.rule_versions(NHI_LIST.encode())
+    assert watch.nhi_findings(CARDS, versions, lambda link: TEXT, ahead) == []

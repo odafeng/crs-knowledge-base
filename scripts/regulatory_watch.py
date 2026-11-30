@@ -191,6 +191,8 @@ def nhi_findings(
                 try:
                     apply(chapter, checked, current, affected, text)
                     continue
+                except nhi_auto_update.NotYetEffectiveError:
+                    continue  # applied on the day it takes effect; nothing to report before then
                 except nhi_auto_update.AutoUpdateError as error:
                     report = f"\n\n無法自動更新卡片：{error}"
             if text is not None:
