@@ -270,6 +270,14 @@ def draft_and_gate(
     )
     counts: dict[str, int] = {}
     events: list[dict[str, Any]] = []
+    # Why each candidate stopped, printed with the run summary so a failure is visible without reading the DB (#336).
+    rejections: list[dict[str, str]] = []
+
+    def stop(cand: dict[str, Any], status: str, reason: str | None) -> None:
+        rejections.append(
+            {"url": str(cand.get("canonical_url") or ""), "status": status, "reason": (reason or "")[:500]}
+        )
+
     cost = 0.0
     for result in report.drafts:
         cost += result.estimated_cost_usd
@@ -282,10 +290,12 @@ def draft_and_gate(
         if result.status == "rejected" or result.draft is None:
             mark_candidate(conn, cand["dedup_key"], "rejected", result.reason)
             counts["rejected"] = counts.get("rejected", 0) + 1
+            stop(cand, "rejected", result.reason)
             continue
         if result.status == "held_classification":
             mark_candidate(conn, cand["dedup_key"], "held", result.reason)
             counts["held_classification"] = counts.get("held_classification", 0) + 1
+            stop(cand, "held", result.reason)
             continue
         verified_text = extract_plain_source_text(fetched[cand["canonical_url"]])
         ctx = event_context(cand, verified_text, today, needs_manual=False)
@@ -293,6 +303,7 @@ def draft_and_gate(
         if not gate.passed:
             mark_candidate(conn, cand["dedup_key"], "rejected", "; ".join(gate.violations)[:2000])
             counts[f"gate_{gate.route}"] = counts.get(f"gate_{gate.route}", 0) + 1
+            stop(cand, f"gate_{gate.route}", "; ".join(gate.violations))
             continue
         event_id = store_event(conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name)
         published = False
@@ -328,6 +339,7 @@ def draft_and_gate(
         "drafted": sum(1 for d in report.drafts if d.draft is not None),
         "counts": counts,
         "events": events,
+        "rejections": rejections,
         "estimated_cost_usd": round(cost, 6),
     }
 

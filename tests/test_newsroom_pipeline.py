@@ -162,6 +162,7 @@ def test_shadow_run_stores_a_gated_event_as_a_draft_and_publishes_nothing() -> N
         # The knee study is not colorectal: it is closed without a paid draft.
         assert len(calls) == 1
         assert out["draft"]["counts"] == {"stored_draft": 1, "not_selected": 1}
+        assert out["draft"]["rejections"] == []
         event = out["draft"]["events"][0]
         assert event["risk_tier"] == "low" and event["published"] is False
 
@@ -234,6 +235,8 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             model_caller=bad,
         )
         assert blocked["draft"]["counts"] == {"gate_hold": 1}
+        (stopped,) = blocked["draft"]["rejections"]
+        assert stopped["url"] == TRIAL_URL and stopped["status"] == "gate_hold" and "41" in stopped["reason"]
         reason = conn.execute(
             "select status, rejection_reason from app.news_candidates where external_id = 'periqxa-dup'"
         ).fetchone()
@@ -286,3 +289,26 @@ def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budge
         ).fetchone()
         assert failed is not None and float(failed[0]) == 0.5 and failed[1] == 1
         assert pipeline.budget_for_today(conn, TODAY).monthly_spent_usd == 0.5
+
+
+@needs_db
+def test_a_source_that_cannot_be_fetched_is_logged_with_its_reason() -> None:
+    # #336: the first live event stopped here, and the run log only said "rejected: 1".
+    def blocked(url: str) -> bytes:
+        raise OSError("HTTP 403 Forbidden")
+
+    factory, calls = _caller(_draft())
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        out = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True),
+            today=TODAY,
+            poll=lambda: [{"number": 11, "body": _body(ITEMS[:1]), "author_association": "OWNER"}],
+            repo="o/inbox",
+            fetcher=blocked,
+            model_caller=factory,
+        )
+        assert out["draft"]["counts"] == {"rejected": 1} and calls == []
+        (stopped,) = out["draft"]["rejections"]
+        assert stopped["url"] == TRIAL_URL and stopped["status"] == "rejected"
+        assert "primary source fetch failed" in stopped["reason"] and "403" in stopped["reason"]
