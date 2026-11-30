@@ -28,13 +28,19 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from config import CLASSIFY_MODEL, FALLBACK_BETA  # noqa: E402
 from taxonomy_registry import TaxonomyError, TaxonomyRegistry, load_registry  # noqa: E402
+from usage import PRICES  # noqa: E402
 
 MONTHLY_BUDGET_USD = 20.0
 MAX_DAILY_CANDIDATES = 10
 MAX_DAILY_DRAFTS = 3
 MIN_VERIFIED_TEXT_CHARS = 80
-DEFAULT_DRAFT_MODEL = "claude-sonnet-4-5"
+# The same model as Paper Watch, so both move together (#332).
+DEFAULT_DRAFT_MODEL = CLASSIFY_MODEL
+DRAFT_EFFORT = "medium"  # as for Paper Watch news stories (scripts/news_writer.py)
+# Structured outputs reject these keywords; validate_draft_schema checks what matters in code.
+_UNSUPPORTED_SCHEMA_KEYS = frozenset({"minLength", "maxLength", "minItems", "maxItems", "pattern"})
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
@@ -325,7 +331,7 @@ def build_draft_prompt(candidate: dict[str, Any], verified_text: str, registry: 
     domains_desc = "\n".join(f"- {d.slug}: {d.label_zh} ({d.label_en}) — {d.description_zh}" for d in registry.domains)
     return (
         "你是 GutHub 大腸直腸外科每日情報編輯。請嚴格依據下方已由後端重新抓取的原始來源文字，"
-        "使用繁體中文撰寫結構化臨床短訊，並呼叫 submit_event_brief 工具提交。\n"
+        "使用繁體中文撰寫結構化臨床短訊，依指定的 JSON 格式回覆。\n"
         "絕對禁止引用原始來源文字以外的數字、療效宣稱、核准範圍或外部摘要。\n"
         "每一個關鍵陳述都必須在 claims 中附上原文逐字摘錄（evidence_quote）與 source_url。\n\n"
         f"## 八大專科領域清單（僅能從此清單選擇，不可自造 slug）\n{domains_desc}\n\n"
@@ -342,28 +348,62 @@ def build_draft_prompt(candidate: dict[str, Any], verified_text: str, registry: 
 type ModelCaller = Callable[[str, dict[str, Any]], tuple[dict[str, Any], float]]
 
 
+def api_schema(schema: Any) -> Any:
+    """The draft schema without the keywords structured outputs reject."""
+    if isinstance(schema, dict):
+        return {k: api_schema(v) for k, v in schema.items() if k not in _UNSUPPORTED_SCHEMA_KEYS}
+    if isinstance(schema, list):
+        return [api_schema(v) for v in schema]
+    return schema
+
+
+def estimate_cost_usd(response: Any, requested_model: str) -> float:
+    """Price one response by the model that served it (a refusal fallback may differ), cache tokens included."""
+    served = getattr(response, "model", None)
+    p_in, p_out, p_write, p_read = PRICES.get(served if isinstance(served, str) else "", PRICES[requested_model])
+    usage = getattr(response, "usage", None)
+
+    def tokens(name: str) -> int:
+        value = getattr(usage, name, 0)
+        return value if isinstance(value, int) else 0
+
+    cost = (
+        tokens("input_tokens") * p_in
+        + tokens("output_tokens") * p_out
+        + tokens("cache_creation_input_tokens") * p_write
+        + tokens("cache_read_input_tokens") * p_read
+    ) / 1_000_000.0
+    return round(cost, 6)
+
+
 def anthropic_draft_caller(client: Any, *, model: str = DEFAULT_DRAFT_MODEL) -> ModelCaller:
-    """Wrap an Anthropic SDK client into a pure ModelCaller returning (tool_input_dict, estimated_cost_usd)."""
+    """Wrap an Anthropic SDK client into a pure ModelCaller returning (draft_dict, estimated_cost_usd).
+
+    The model takes no forced tool choice, so the draft comes back as JSON output (as Paper Watch news does).
+    A refused or truncated reply yields {}, which validate_draft_schema rejects; its cost is still returned.
+    """
 
     def _call(prompt: str, tool_schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
-        resp = client.messages.create(
+        resp = client.beta.messages.create(
             model=model,
-            max_tokens=2048,
-            tools=[tool_schema],
-            tool_choice={"type": "tool", "name": tool_schema["name"]},
+            max_tokens=16000,
+            output_config={
+                "effort": DRAFT_EFFORT,
+                "format": {"type": "json_schema", "schema": api_schema(tool_schema["input_schema"])},
+            },
             messages=[{"role": "user", "content": prompt}],
+            betas=[FALLBACK_BETA],
+            fallbacks="default",
         )
-        tool_input: dict[str, Any] = {}
-        for block in getattr(resp, "content", []):
-            if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == tool_schema["name"]:
-                tool_input = dict(getattr(block, "input", {}) or {})
-                break
-        usage = getattr(resp, "usage", None)
-        in_tok = int(getattr(usage, "input_tokens", 0) or 0)
-        out_tok = int(getattr(usage, "output_tokens", 0) or 0)
-        # Conservative Sonnet-class estimate: $3/M input, $15/M output
-        cost = (in_tok * 3.0 + out_tok * 15.0) / 1_000_000.0
-        return tool_input, round(cost, 6)
+        cost = estimate_cost_usd(resp, model)
+        if getattr(resp, "stop_reason", None) != "end_turn":
+            return {}, cost
+        text = next((b.text for b in getattr(resp, "content", []) if getattr(b, "type", None) == "text"), "")
+        try:
+            draft = json.loads(text)
+        except json.JSONDecodeError:
+            return {}, cost
+        return (draft if isinstance(draft, dict) else {}), cost
 
     return _call
 

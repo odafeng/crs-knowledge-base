@@ -172,3 +172,71 @@ def test_daily_draft_cap_and_monthly_budget_cap_stop_llm_calls_deterministically
     assert calls == 0
     assert capped.status == "budget_stopped"
     assert "monthly budget cap" in (capped.stopped_reason or "")
+
+
+class _Fake:
+    """Stands in for an SDK object: attributes from keyword arguments."""
+
+    def __init__(self, **kw) -> None:
+        self.__dict__.update(kw)
+
+
+def _client(response: _Fake) -> tuple[_Fake, list[dict]]:
+    calls: list[dict] = []
+
+    def create(**kw):
+        calls.append(kw)
+        return response
+
+    return _Fake(beta=_Fake(messages=_Fake(create=create))), calls
+
+
+def _response(text: str, *, stop: str = "end_turn", model: str = "claude-fable-5-2") -> _Fake:
+    return _Fake(
+        model=model,
+        stop_reason=stop,
+        content=[_Fake(type="thinking", thinking=""), _Fake(type="text", text=text)],
+        usage=_Fake(input_tokens=1_000_000, output_tokens=100_000, cache_creation_input_tokens=0),
+    )
+
+
+def test_drafts_use_the_paper_watch_model_as_json_output_with_a_refusal_fallback() -> None:
+    # #332: the draft model follows CLASSIFY_MODEL, which takes no forced tool choice.
+    import json
+
+    from newsroom.editorial import DEFAULT_DRAFT_MODEL, DRAFT_TOOL_SCHEMA, anthropic_draft_caller
+
+    from config import CLASSIFY_MODEL, FALLBACK_BETA
+
+    assert DEFAULT_DRAFT_MODEL == CLASSIFY_MODEL
+    draft = _good_draft("https://example.org/a")
+    client, calls = _client(_response(json.dumps(draft)))
+    out, cost = anthropic_draft_caller(client)("prompt", DRAFT_TOOL_SCHEMA)
+
+    assert out == draft
+    sent = calls[0]
+    assert sent["model"] == CLASSIFY_MODEL and "tool_choice" not in sent and "tools" not in sent
+    assert sent["betas"] == [FALLBACK_BETA] and sent["fallbacks"] == "default"
+    schema = sent["output_config"]["format"]["schema"]
+    assert "minLength" not in json.dumps(schema) and "pattern" not in json.dumps(schema)
+    assert schema["required"] == DRAFT_TOOL_SCHEMA["input_schema"]["required"]
+    # Fable 5.2 list price: $8/M input, $40/M output.
+    assert cost == 8.0 + 4.0
+
+
+def test_a_refused_or_unparseable_draft_is_empty_but_still_costs() -> None:
+    from newsroom.editorial import DRAFT_TOOL_SCHEMA, anthropic_draft_caller
+
+    for response in (_response("{}", stop="refusal"), _response("{}", stop="max_tokens"), _response("not json")):
+        client, _ = _client(response)
+        out, cost = anthropic_draft_caller(client)("prompt", DRAFT_TOOL_SCHEMA)
+        assert out == {} and cost > 0
+
+
+def test_a_fallback_reply_is_priced_by_the_model_that_served_it() -> None:
+    from newsroom.editorial import estimate_cost_usd
+
+    # Opus 5.5: $4/M input, $20/M output.
+    assert estimate_cost_usd(_response("{}", model="claude-opus-5-5"), "claude-fable-5-2") == 4.0 + 2.0
+    # A model with no price on file falls back to the requested model's price.
+    assert estimate_cost_usd(_response("{}", model="claude-unknown"), "claude-fable-5-2") == 8.0 + 4.0
