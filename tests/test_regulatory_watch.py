@@ -101,7 +101,8 @@ def fetcher(sources: dict[str, bytes | Exception]):
 def test_findings_open_one_issue_each_and_never_twice(capsys: pytest.CaptureFixture[str]) -> None:
     newer = NHI.replace(b"9.27._20260501", b"9.27._20261101")
     issues = FakeIssues(existing=[])
-    fetch = fetcher({watch.NHI_LIST: newer, watch.TFDA_LICENCES: TFDA})
+    pdf = RULE.format("9.27._20261101.pdf")
+    fetch = fetcher({watch.NHI_LIST: newer, watch.TFDA_LICENCES: TFDA, pdf: OSError("offline")})
     assert watch.run(CARDS, fetch, issues) == 0
     assert issues.created == ["[G5 監測] 健保給付規定 9.27. 有新版 20261101"]
     # Next week, same sources: the issue exists (open or closed), so nothing new is opened.

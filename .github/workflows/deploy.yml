@@ -223,26 +223,37 @@ jobs:
             gcloud scheduler jobs create http comment-digest-0730 "${ARGS[@]}"
           fi
 
-      # Coverage and approval watch (G5 #116): weekly, opens review issues and never edits a card. Needs the same
-      # secrets as Paper Watch (content database, GitHub token), so it stays off until REGULATORY_WATCH_ENABLED=true.
+      # Coverage and approval watch (G5 #116, G14 #344): daily. A new NHI rule version is applied to the cards it
+      # affects (ADR-0037); what cannot be applied, and every TFDA change, opens a review issue. Needs the same
+      # secrets as Paper Watch (content database, model key, GitHub token), so it stays off until
+      # REGULATORY_WATCH_ENABLED=true. Staging runs it as a dry run.
       - name: Deploy the coverage watch job
         if: vars.REGULATORY_WATCH_ENABLED == 'true'
+        env:
+          REVALIDATE: ${{ vars.REVALIDATE_ENABLED }}
+          SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
         run: |
+          ARGS=scripts/regulatory_watch.py; [ "$GUTHUB_ENV_NAME" = staging ] && ARGS=scripts/regulatory_watch.py,--dry-run
+          SECRETS=GUTHUB_CONTENT_DATABASE_URL=guthub-content-database-url:latest,ANTHROPIC_API_KEY=anthropic-api-key:latest,GH_TOKEN=paper-watch-github-token:latest
+          ENV="GITHUB_REPOSITORY=${GITHUB_REPOSITORY}"
+          if [ "$REVALIDATE" = true ]; then
+            SECRETS="$SECRETS,GUTHUB_REVALIDATE_SECRET=revalidate-secret:latest"
+            ENV="$ENV,GUTHUB_REVALIDATE_URL=${SITE_ORIGIN%/}/api/revalidate/"
+          fi
           gcloud run jobs deploy regulatory-watch --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/worker:$GITHUB_SHA" --service-account="$WORKER_RUNTIME" \
-            --command=python --args=scripts/regulatory_watch.py \
-            --set-secrets=GUTHUB_CONTENT_DATABASE_URL=guthub-content-database-url:latest,GH_TOKEN=paper-watch-github-token:latest \
-            --set-env-vars=GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            --command=python --args="$ARGS" \
+            --set-secrets="$SECRETS" --set-env-vars="$ENV" \
             --memory=1Gi --max-retries=0 --task-timeout=1800
           gcloud run jobs add-iam-policy-binding regulatory-watch --project="$PROJECT" --region="$REGION" \
             --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none
-          ARGS=(--project="$PROJECT" --location="$REGION" --schedule="0 9 * * 1" --time-zone="Asia/Taipei"
+          ARGS=(--project="$PROJECT" --location="$REGION" --schedule="0 9 * * *" --time-zone="Asia/Taipei"
             --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/regulatory-watch:run"
             --http-method=POST --oauth-service-account-email="$WORKER_RUNTIME")
-          if gcloud scheduler jobs describe regulatory-watch-weekly --project="$PROJECT" --location="$REGION" >/dev/null 2>&1; then
-            gcloud scheduler jobs update http regulatory-watch-weekly "${ARGS[@]}"
+          if gcloud scheduler jobs describe regulatory-watch-daily --project="$PROJECT" --location="$REGION" >/dev/null 2>&1; then
+            gcloud scheduler jobs update http regulatory-watch-daily "${ARGS[@]}"
           else
-            gcloud scheduler jobs create http regulatory-watch-weekly "${ARGS[@]}"
+            gcloud scheduler jobs create http regulatory-watch-daily "${ARGS[@]}"
           fi
 
       # Paper Watch calls a paid model and opens GitHub issues, so it stays off until the maintainer provides its
