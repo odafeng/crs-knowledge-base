@@ -7,7 +7,15 @@ treatment landscape) so it can explain WHY a new finding matters in context.
 import json
 import os
 
-from config import CONTENT_DATABASE_ENV, load_kb_data
+from config import CONTENT_DATABASE_ENV, load_kb_data, specialty_journals
+
+# Overrides each domain's "single-centre retrospective scores <= 2" note for colorectal specialty journals (ADR-0035).
+SPECIALTY_JOURNAL_NOTE = (
+    "\n**此文刊於大腸直腸專科期刊**：有原始臨床資料的研究，包括單中心回溯性世代研究，"
+    "只要主題相符，relevance_score 至少給 3，並照常產出 suggested_js、suggested_filename 與 evidence。"
+    "這條規則優先於領域背景中「單中心回溯性研究給低分」的注意事項。"
+    "病例報告、只有少數病例的個案系列、敘述性回顧、讀者來函與社論仍依原標準評分。"
+)
 
 # ---------------------------------------------------------------------------
 # Load existing papers from PostgreSQL (when configured) or local data/papers.json
@@ -320,6 +328,11 @@ chart_updates 規則：
 - Score < 3 時只需 relevance_score + contextual_analysis"""
 
 
+def specialty_note(paper: dict) -> str:
+    """The specialty-journal scoring note for a paper from a colorectal specialty journal, else ''."""
+    return SPECIALTY_JOURNAL_NOTE if str(paper.get("journal") or "").strip().lower() in specialty_journals() else ""
+
+
 def build_paper_prompt(paper):
     """Build the user message for a single candidate paper."""
     parts = ["# 新候選文獻\n"]
@@ -336,6 +349,8 @@ def build_paper_prompt(paper):
             f"\n⚠ **此摘要{'被截斷' if status == 'truncated' else '缺失'}**："
             "結果數據可能不在摘要中。評分與分析請說明這個限制，所有數字都要標明實際來源。"
         )
+    if note := specialty_note(paper):
+        parts.append(note)
     if paper.get("maintainer_requested"):
         parts.append(
             "\n**維護者已指定這篇送人工審核**：照實評分，但不論 score 多少，"

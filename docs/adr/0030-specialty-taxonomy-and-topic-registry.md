@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-11-27 維護者確認；[N0 #281](https://github.com/odafeng/crs-knowledge-base/issues/281)、[Job L · 專科分類重構](https://github.com/odafeng/crs-knowledge-base/milestone/11)）。承接 [ADR-0028](0028-colorectal-surgery-scope-and-robotic-papers.md) 延後處理的外科分類命名與結構問題，並遵守 [ADR-0021](0021-single-content-writer-and-cutover.md) 單一內容寫入端與 [ADR-0027](0027-retire-static-site-and-read-postgres-directly.md) 直接讀取 PostgreSQL 的邊界。
+Accepted（2026-11-27 維護者確認；[N0 #281](https://github.com/odafeng/crs-knowledge-base/issues/281)、[Job L · 專科分類重構](https://github.com/odafeng/crs-knowledge-base/milestone/11)）。承接 [ADR-0028](0028-colorectal-surgery-scope-and-robotic-papers.md) 延後處理的外科分類命名與結構問題，並遵守 [ADR-0021](0021-single-content-writer-and-cutover.md) 單一內容寫入端與 [ADR-0027](0027-retire-static-site-and-read-postgres-directly.md) 直接讀取 PostgreSQL 的邊界。[ADR-0035](0035-colorectal-specialty-journals.md) 修訂各領域「單中心回溯性研究給低分」的評分注意事項：大腸直腸專科期刊的這類研究可給 3 分。
 
 ## Context
 

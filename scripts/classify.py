@@ -13,7 +13,7 @@ from anthropic import Anthropic
 from agent_tools import AGENT_TOOLS, execute_tool
 from config import ANTHROPIC_API_KEY, CLASSIFY_EFFORT, CLASSIFY_MODEL, FALLBACK_BETA, RELEVANCE_THRESHOLD
 from provenance import abstract_status
-from topic_agents import build_paper_prompt, build_system_prompt
+from topic_agents import build_paper_prompt, build_system_prompt, specialty_note
 from usage import USAGE
 
 MAX_AGENT_TURNS = 8  # Max tool-use rounds per paper
@@ -404,6 +404,7 @@ def _build_repair_prompt(paper: dict, reasons: list[str]) -> str:
 - **Journal / Year**: {paper.get("journal", "")} ({paper.get("year", "")})
 - **PMID**: {paper.get("pmid", "")}
 - **DOI**: {paper.get("doi", "")}
+{specialty_note(paper)}
 
 ### PubMed 摘要原文
 {paper.get("abstract", "")}
