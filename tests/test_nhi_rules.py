@@ -90,7 +90,7 @@ def test_a_new_version_reports_each_clause_date() -> None:
 def test_a_new_version_that_leaves_the_clauses_alone_says_so() -> None:
     cards = [card("Cetuximab + FOLFIRI", "9.27 1.(1)", "2026-02-01")]
     [finding] = watch.nhi_findings(cards, NEWER, lambda _link: CETUXIMAB)
-    assert "可能與大腸直腸癌無關" in finding.body
+    assert "這次改版也沒有提到大腸直腸癌或卡片藥名的修訂條次" in finding.body
 
 
 def test_an_unreadable_new_version_still_opens_the_finding() -> None:

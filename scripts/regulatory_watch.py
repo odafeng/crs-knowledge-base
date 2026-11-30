@@ -9,10 +9,13 @@ The cards are the last confirmed state, so nothing else is stored:
 - TFDA: each card's tfdaNote names its licences. A licence changed after the card's checkedAt, revoked, or gone from
   the open data is a finding, reported with the licence's current indication.
 
-Each finding becomes one review issue, never a card edit: a person compares the texts and updates the card. Titles
-carry the chapter and version or the licence and change date, and an issue with the same title in any state is never
-opened again. A source that cannot be fetched is skipped for this run (the other still runs) and the job exits 1, so
-the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues.
+A new NHI chapter version is applied to the cards it affects by nhi_auto_update.py (G14 #344, ADR-0037): the rows
+move to the new PDF, and a row whose colorectal coverage changed is rewritten from the new text after checks that do
+not trust the model. Only a chapter that cannot be applied that way, and every TFDA finding, becomes a review issue.
+Titles carry the chapter and version or the licence and change date, and an issue with the same title in any state is
+never opened again. A source that cannot be fetched is skipped for this run (the other still runs) and the job exits
+1, so the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
+to read amended clauses, and GUTHUB_REVALIDATE_URL/SECRET to refresh the site after a card changes.
 """
 
 import argparse
@@ -29,8 +32,10 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
 
+import nhi_auto_update
 import nhi_rules
 
 NHI_LIST = "https://info.nhi.gov.tw/api/iode0000s01/Dataset?rId=A21030000I-E41001-001"
@@ -120,9 +125,11 @@ def _cards_list(cards: Iterable[Card]) -> str:
     return "\n".join(f"- {topic}：{row['regimen']}（卡片查核日 {row['checkedAt']}）" for topic, row in cards)
 
 
-def _clause_report(affected: list[Card], text: str) -> str:
-    """The new version's date for every affected row that names its clause (G12 #167)."""
-    lines, changed = [], False
+def _clause_report(affected: list[Card], text: str, relevant: list[str] | None = None) -> str:
+    """The new version's date for every affected row that names its clause (G12 #167), and the amended clauses that
+    mention colorectal cancer or the regimens' drugs (G14 #344): a new clause covers a regimen no row names yet."""
+    amended = "\n\n本版修訂、提到大腸直腸癌或卡片藥名的條次：" + "、".join(relevant) if relevant else ""
+    lines, changed = [], bool(relevant)
     for _, row in affected:
         if "nhiClause" not in row:
             continue
@@ -138,15 +145,25 @@ def _clause_report(affected: list[Card], text: str) -> str:
             f"- {row['regimen']}：{row['nhiClause']} 新版最新日期 {latest}（卡片記錄 {row.get('nhiEffective')}）"
         )
     if not lines:
-        return ""
-    verdict = "" if changed else "\n\n這些條次的日期都沒有變，這次改版可能與大腸直腸癌無關。"
-    return "\n\n新版條次日期（自動擷取）：\n" + "\n".join(lines) + verdict
+        return amended
+    verdict = "" if changed else "\n\n這些條次的日期都沒有變，這次改版也沒有提到大腸直腸癌或卡片藥名的修訂條次。"
+    return "\n\n新版條次日期（自動擷取）：\n" + "\n".join(lines) + amended + verdict
+
+
+type Apply = Callable[[str, str, tuple[str, str], list[Card], str], None]
 
 
 def nhi_findings(
-    cards: list[Card], versions: dict[str, tuple[str, str]], read: Callable[[str], str] | None = None
+    cards: list[Card],
+    versions: dict[str, tuple[str, str]],
+    read: Callable[[str], str] | None = None,
+    apply: Apply | None = None,
 ) -> list[Finding]:
-    """`read` turns a rule PDF link into its text; with it, a new version's finding reports each clause's date."""
+    """`read` turns a rule PDF link into its text; with it, a new version's finding reports each clause's date.
+
+    `apply(chapter, checked, current, affected, text)` updates the cards itself (G14 #344); a chapter it applies
+    raises no finding, and one it refuses (nhi_auto_update.AutoUpdateError) is reported with the reason.
+    """
     by_chapter: dict[tuple[str, str], list[Card]] = defaultdict(list)
     for card in cards:
         for source in card[1].get("sources", []):
@@ -164,11 +181,25 @@ def nhi_findings(
             )
         elif (current := versions[chapter])[0] > checked:
             report = ""
-            if read and any("nhiClause" in row for _, row in affected):
+            text = None
+            if read:
                 try:
-                    report = _clause_report(affected, read(current[1]))
+                    text = read(current[1])
                 except (OSError, nhi_rules.RuleError, SourceUnavailableError) as error:
                     report = f"\n\n無法讀取新版 PDF 擷取條次日期（{error}），請人工對照。"
+            if text is not None and apply is not None:
+                try:
+                    apply(chapter, checked, current, affected, text)
+                    continue
+                except nhi_auto_update.AutoUpdateError as error:
+                    report = f"\n\n無法自動更新卡片：{error}"
+            if text is not None:
+                try:
+                    regimens = [row["regimen"] for _, row in affected]
+                    relevant = list(nhi_auto_update.relevant_clauses(text, chapter, current[0], regimens))
+                except nhi_rules.RuleError:
+                    relevant = []
+                report += _clause_report(affected, text, relevant)
             findings.append(
                 Finding(
                     f"{TITLE} 健保給付規定 {chapter} 有新版 {current[0]}",
@@ -215,11 +246,21 @@ def tfda_findings(cards: list[Card], found: dict[str, Licence]) -> list[Finding]
 # --- run -----------------------------------------------------------------------------------------------------------
 
 
-def run(cards: list[Card], get: Callable[[str], bytes], issues: Issues) -> int:
+def run(cards: list[Card], get: Callable[[str], bytes], issues: Issues, apply: Apply | None = None) -> int:
     findings: list[Finding] = []
     failed: list[str] = []
+    applied: list[str] = []
+
+    def counted(chapter: str, checked: str, current: tuple[str, str], affected: list[Card], text: str) -> None:
+        assert apply is not None
+        apply(chapter, checked, current, affected, text)
+        applied.append(f"{chapter}{current[0]}")
+
+    def read(link: str) -> str:
+        return nhi_rules.pdf_text(get(link))
+
     for url, check in (
-        (NHI_LIST, lambda data: nhi_findings(cards, rule_versions(data), lambda link: nhi_rules.pdf_text(get(link)))),
+        (NHI_LIST, lambda data: nhi_findings(cards, rule_versions(data), read, counted if apply else None)),
         (TFDA_LICENCES, lambda data: tfda_findings(cards, licences(data))),
     ):
         try:
@@ -232,7 +273,15 @@ def run(cards: list[Card], get: Callable[[str], bytes], issues: Issues) -> int:
     for finding in new:
         issues.create(finding)
     print(
-        json.dumps({"job": "regulatory-watch", "findings": len(findings), "opened": len(new), "failedSources": failed})
+        json.dumps(
+            {
+                "job": "regulatory-watch",
+                "findings": len(findings),
+                "opened": len(new),
+                "autoUpdated": applied,
+                "failedSources": failed,
+            }
+        )
     )
     return 1 if failed else 0
 
@@ -272,14 +321,50 @@ def load_cards(url: str) -> list[Card]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--database-url", default=os.environ.get("GUTHUB_CONTENT_DATABASE_URL"))
-    parser.add_argument("--dry-run", action="store_true", help="list findings without opening issues")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="list findings and card updates without opening issues or writing"
+    )
     args = parser.parse_args(argv)
     if not args.database_url:
         parser.error("--database-url or GUTHUB_CONTENT_DATABASE_URL is required")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if not repo:
         parser.error("GITHUB_REPOSITORY is required")
-    return run(load_cards(args.database_url), fetch, GitHubIssues(repo, args.dry_run))
+    return run(load_cards(args.database_url), fetch, GitHubIssues(repo, args.dry_run), card_updater(args))
+
+
+def card_updater(args: argparse.Namespace) -> Apply:
+    """Apply a new NHI chapter version to the cards (G14 #344, ADR-0037), then refresh the site's cache.
+
+    Without ANTHROPIC_API_KEY only chapters that need no reading are applied; the rest become issues.
+    """
+    from zoneinfo import ZoneInfo
+
+    decide = None
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        import anthropic
+
+        decide = nhi_auto_update.anthropic_decider(anthropic.Anthropic())
+
+    def apply(chapter: str, checked: str, current: tuple[str, str], affected: list[Card], text: str) -> None:
+        today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+        updates, relevant = nhi_auto_update.plan(chapter, checked, current, text, affected, decide, today)
+        summary = {"chapter": chapter, "version": current[0], "relevant": list(relevant),
+                   "rows": [{"topic": t, **{k: r.get(k) for k in ("regimen", "nhi", "nhiClause", "nhiEffective")}}
+                            for t, r in updates]}  # fmt: skip
+        if args.dry_run:
+            print(json.dumps({"dryRunUpdate": summary}, ensure_ascii=False))
+            return
+        import psycopg
+
+        from revalidate_site import revalidate_site
+
+        with psycopg.connect(args.database_url) as conn:
+            nhi_auto_update.write(conn, updates)
+        print(json.dumps({"autoUpdate": summary}, ensure_ascii=False))
+        revalidate_site()
+
+    return apply
 
 
 if __name__ == "__main__":

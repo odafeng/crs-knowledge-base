@@ -60,25 +60,66 @@ def _roc(text: str) -> date:
         raise RuleError(f"not a date: {text}") from error
 
 
-def clause_dates(text: str, clause: str) -> list[date]:
-    """Every amendment date in the named clause, oldest first. `text` is one chapter's PDF text."""
+def _heading(lines: list[str], chapter: str) -> int:
+    heading = next((i for i, line in enumerate(lines) if line.lstrip().startswith(chapter + ".")), None)
+    if heading is None:
+        raise RuleError(f"chapter {chapter} is not in this text")
+    return heading
+
+
+def _dates(joined: str) -> set[date]:
+    # Dates may wrap across lines inside one parenthesis, so the clause is joined before matching.
+    return {_roc(d.strip()) for group in DATES.findall(joined) for d in re.split(r"[、,，]", group)}
+
+
+def clause_text(text: str, clause: str) -> str:
+    """The named clause's lines joined, sub-items included. `text` is one chapter's PDF text."""
     match = CLAUSE.match(clause)
     if not match:
         raise RuleError(f"clause must look like '9.69 1.(11)', '9.53 1.' or '9.134': {clause!r}")
     lines = text.splitlines()
-    heading = next((i for i, line in enumerate(lines) if line.lstrip().startswith(match["chapter"] + ".")), None)
-    if heading is None:
-        raise RuleError(f"chapter {match['chapter']} is not in this text")
+    heading = _heading(lines, match["chapter"])
     start, end = heading, len(lines)
     if match["item"]:
         start, end = _span(lines, heading + 1, end, ITEM, match["item"])
         if match["sub"]:
             start, end = _span(lines, start + 1, end, SUB, match["sub"])
-    # Dates may wrap across lines inside one parenthesis, so the clause is joined before matching.
-    found = {_roc(d.strip()) for group in DATES.findall("".join(lines[start:end])) for d in re.split(r"[、,，]", group)}
+    return "".join(lines[start:end])
+
+
+def clause_dates(text: str, clause: str) -> list[date]:
+    """Every amendment date in the named clause, oldest first. `text` is one chapter's PDF text."""
+    found = _dates(clause_text(text, clause))
     if not found:
         raise RuleError(f"no amendment date in {clause}")
     return sorted(found)
+
+
+def roc(version: str) -> str:
+    """A rule PDF version (20261201) in the ROC form the rules use (115/12/1)."""
+    return f"{int(version[:4]) - 1911}/{int(version[4:6])}/{int(version[6:])}"
+
+
+def amended_clauses(text: str, chapter: str, on: date) -> dict[str, str]:
+    """Clause name -> text for each sub-item (or item without sub-items) whose own dates include `on`.
+
+    An item's heading lists every date any of its sub-items changed, so an item with sub-items is never reported
+    itself: only the sub-items that carry the date are.
+    """
+    lines = text.splitlines()
+    blocks: dict[str, list[str]] = {}
+    item = sub = None
+    for line in lines[_heading(lines, chapter) + 1 :]:
+        if m := ITEM.match(line):
+            item, sub = m[1], None
+        elif item and (m := SUB.match(line)):
+            sub = m[1]
+        if item:
+            blocks.setdefault(f"{chapter} {item}." + (f"({sub})" if sub else ""), []).append(line)
+    has_subs = {name.split(".(")[0] + "." for name in blocks if ".(" in name}
+    return {
+        name: "".join(body) for name, body in blocks.items() if name not in has_subs and on in _dates("".join(body))
+    }
 
 
 def chapter_source(row: dict) -> tuple[str, str] | None:
