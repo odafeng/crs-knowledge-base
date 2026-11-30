@@ -21,6 +21,7 @@ import ssl
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +50,14 @@ class SSRFFetchError(ValueError):
 
 class ResponseTooLargeError(ValueError):
     """Raised when an upstream HTTP response exceeds max_bytes."""
+
+
+class UpstreamHTTPError(RuntimeError):
+    """Raised for a final 4xx answer (and 5xx outside the retried set), carrying the status."""
+
+    def __init__(self, status: int, url: str) -> None:
+        super().__init__(f"HTTP {status} from {url}")
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -297,7 +306,7 @@ def safe_fetch(
         if status in (429, 500, 502, 503, 504):
             raise OSError(f"upstream HTTP {status} from {current_url}")
         if status >= 400:
-            raise RuntimeError(f"HTTP {status} from {current_url}")
+            raise UpstreamHTTPError(status, current_url)
         return FetchResult(
             url=current_url,
             status=status,
@@ -621,15 +630,43 @@ def ctgov_plain_text(json_bytes: bytes) -> str:
     return "\n".join(lines)
 
 
+# Some sites (fda.gov) answer 401/403 to cloud egress IPs while serving the same page to anyone else (N14 #339,
+# ADR-0036). The latest Wayback capture of the exact URL stands in; "id_" asks for the page as captured, no toolbar.
+_BLOCKED_STATUSES = frozenset({401, 403})
+WAYBACK_LATEST = "https://web.archive.org/web/29991231235959id_/"
+
+
 def fetch_primary_source(url: str, *, fetch: Callable[[str], FetchResult] = safe_fetch) -> bytes:
     """Fetch a candidate's primary source; a ClinicalTrials.gov study page is read through its API instead.
+
+    A source that refuses the request (401/403) is read from its latest Wayback Machine capture.
 
     The trial text is HTML-escaped so the tag stripping applied to every source cannot eat "p<0.05 ... >65".
     """
     api = ctgov_api_url(url)
-    if api is None:
+    if api is not None:
+        return escape(ctgov_plain_text(fetch(api).body), quote=False).encode("utf-8")
+    try:
         return fetch(url).body
-    return escape(ctgov_plain_text(fetch(api).body), quote=False).encode("utf-8")
+    except UpstreamHTTPError as exc:
+        if exc.status not in _BLOCKED_STATUSES:
+            raise
+        try:
+            archived = fetch(WAYBACK_LATEST + url)
+        except Exception as archive_exc:
+            raise RuntimeError(f"{exc}; no archived copy: {archive_exc}") from archive_exc
+        return _gunzip_capped(archived.body)
+
+
+def _gunzip_capped(body: bytes, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Wayback's raw mode replays the original gzip body even when it was not asked for."""
+    if body[:2] != b"\x1f\x8b":
+        return body
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = d.decompress(body, max_bytes)
+    if d.unconsumed_tail:
+        raise ResponseTooLargeError(f"archived copy exceeded {max_bytes} bytes once decompressed")
+    return out
 
 
 def parse_society_rss_or_html(
