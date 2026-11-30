@@ -37,8 +37,14 @@ class AllFeedsFailedError(RuntimeError):
     """
 
 
-def _journal_query(journal: str) -> str:
-    """Build a PubMed query for recent colorectal papers in one journal."""
+def _journal_query(journal: str, *, whole_journal: bool = False) -> str:
+    """Build a PubMed query for recent colorectal papers in one journal.
+
+    A colorectal specialty journal is in scope as a whole (ADR-0035): its anorectal papers seldom say
+    colorectal, colon or rectal, so the colorectal filter would drop them.
+    """
+    if whole_journal:
+        return f'"{journal}"[Journal]'
     return f'("{journal}"[Journal]) AND {CRC_FILTER}'
 
 
@@ -141,7 +147,7 @@ def fetch_rss(topic=None, dry_run=False, reldate=PUBMED_RELDATE, *, include_shad
         attempted += 1
 
         try:
-            pmids = esearch(_journal_query(journal), reldate=reldate)
+            pmids = esearch(_journal_query(journal, whole_journal=bool(feed.get("specialty"))), reldate=reldate)
             time.sleep(0.34)  # NCBI rate limit
             articles = efetch(pmids) if pmids else []
             time.sleep(0.34)

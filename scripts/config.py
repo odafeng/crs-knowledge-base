@@ -60,6 +60,18 @@ def load_queries():
         return json.load(f)
 
 
+def specialty_journals() -> frozenset[str]:
+    """Names of colorectal specialty journals (ADR-0035), as the feed name and as PubMed's abbreviation.
+
+    The PubMed layer records a paper's journal by its ISO abbreviation and the journal layer by the feed
+    name, so both spellings count.
+    """
+    feeds = load_queries().get("rss_feeds", [])
+    return frozenset(
+        n.lower() for f in feeds if f.get("specialty") for n in (f["name"], f.get("pubmed_journal", f["name"]))
+    )
+
+
 def is_conference_season() -> tuple[bool, str | None]:
     """Check if today falls within a major conference window."""
     from datetime import date

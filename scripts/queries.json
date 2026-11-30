@@ -475,7 +475,23 @@
     },
     {
       "name": "DCR",
-      "pubmed_journal": "Dis Colon Rectum"
+      "pubmed_journal": "Dis Colon Rectum",
+      "specialty": true
+    },
+    {
+      "name": "Colorectal Disease",
+      "pubmed_journal": "Colorectal Dis",
+      "specialty": true
+    },
+    {
+      "name": "Int J Colorectal Dis",
+      "pubmed_journal": "Int J Colorectal Dis",
+      "specialty": true
+    },
+    {
+      "name": "Tech Coloproctol",
+      "pubmed_journal": "Tech Coloproctol",
+      "specialty": true
     }
   ],
   "conference_seasons": {

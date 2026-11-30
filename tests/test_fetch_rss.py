@@ -41,6 +41,27 @@ class TestJournalQuery:
         assert '"N Engl J Med"[Journal]' in q
         assert "colorectal" in q.lower()
 
+    def test_specialty_journal_is_queried_whole(self):
+        # Anorectal papers in a colorectal specialty journal seldom say colorectal/colon/rectal (ADR-0035).
+        assert _journal_query("Colorectal Dis", whole_journal=True) == '"Colorectal Dis"[Journal]'
+
+    @patch("fetch_rss.efetch", return_value=[])
+    @patch("fetch_rss.esearch", return_value=[])
+    @patch("fetch_rss.load_tracked_dois", return_value={})
+    @patch("fetch_rss.load_queries")
+    def test_only_specialty_feeds_drop_the_colorectal_filter(self, mock_queries, _tracked, mock_esearch, _efetch):
+        mock_queries.return_value = {
+            "mCRC-BRAF-V600E": {"rss_filter_terms": ["BRAF"]},
+            "rss_feeds": [
+                {"name": "NEJM", "pubmed_journal": "N Engl J Med"},
+                {"name": "Colorectal Disease", "pubmed_journal": "Colorectal Dis", "specialty": True},
+            ],
+        }
+        fetch_rss()
+        queries = [c.args[0] for c in mock_esearch.call_args_list]
+        assert queries[0] == _journal_query("N Engl J Med")
+        assert queries[1] == '"Colorectal Dis"[Journal]'
+
 
 class TestAssignTopic:
     def test_assigns_first_matching_topic(self):
@@ -188,6 +209,8 @@ class TestJournalRouting:
         journals = {f["pubmed_journal"] for f in queries["rss_feeds"]}
         for expected in ("Lancet", "Lancet Gastroenterol Hepatol", "JAMA Surg", "Dis Colon Rectum"):
             assert expected in journals
+        specialty = {f["pubmed_journal"] for f in queries["rss_feeds"] if f.get("specialty")}
+        assert specialty == {"Dis Colon Rectum", "Colorectal Dis", "Int J Colorectal Dis", "Tech Coloproctol"}
 
         generic_q = queries["generic-CRS"]["pubmed_query"].lower()
         assert "total neoadjuvant" in generic_q

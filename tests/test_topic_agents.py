@@ -1,6 +1,6 @@
 """Tests for topic agent prompt generation."""
 
-from topic_agents import _PAPERS_JS, build_paper_prompt, build_system_prompt
+from topic_agents import _PAPERS_JS, SPECIALTY_JOURNAL_NOTE, build_paper_prompt, build_system_prompt
 
 
 class TestBuildSystemPrompt:
@@ -78,3 +78,17 @@ def test_classifier_and_repair_prompts_offer_a_phaseless_rct() -> None:
     allowed = build_system_prompt("anorectal-diseases").split("studyType 只能用：", 1)[1].split("\n", 1)[0]
     assert "RCT" in [v.strip() for v in allowed.split(",")]
     assert "`RCT`" in _build_repair_prompt({"topic": "anorectal-diseases"}, ["x"])
+
+
+def test_specialty_journal_papers_may_score_a_retrospective_study_three() -> None:
+    # ADR-0035 (#329): the note reaches both the classifier and self-repair, whichever spelling the journal has.
+    from classify import _build_repair_prompt
+
+    for journal in ("Colorectal Dis", "Int J Colorectal Dis", "Tech Coloproctol", "Dis Colon Rectum", "DCR"):
+        paper = {"topic": "anorectal-diseases", "journal": journal, "title": "t"}
+        assert SPECIALTY_JOURNAL_NOTE in build_paper_prompt(paper)
+        assert SPECIALTY_JOURNAL_NOTE in _build_repair_prompt(paper, ["x"])
+
+    other = {"topic": "anorectal-diseases", "journal": "N Engl J Med", "title": "t"}
+    assert SPECIALTY_JOURNAL_NOTE not in build_paper_prompt(other)
+    assert SPECIALTY_JOURNAL_NOTE not in _build_repair_prompt(other, ["x"])
