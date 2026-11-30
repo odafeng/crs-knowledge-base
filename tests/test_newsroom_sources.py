@@ -321,3 +321,59 @@ def test_other_sources_are_fetched_unchanged() -> None:
         return FetchResult(url=url, status=200, body=b"<p>FDA page</p>")
 
     assert fetch_primary_source("https://www.fda.gov/x", fetch=fetch) == b"<p>FDA page</p>"
+
+
+def _fetch_with(pages: dict[str, int | bytes], calls: list[str]):
+    """A fetcher that answers each URL with a body or raises UpstreamHTTPError for an int status."""
+    from newsroom.sources import UpstreamHTTPError
+
+    def fetch(url: str) -> FetchResult:
+        calls.append(url)
+        answer = pages[url]
+        if isinstance(answer, int):
+            raise UpstreamHTTPError(answer, url)
+        return FetchResult(url=url, status=200, body=answer)
+
+    return fetch
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_source_that_refuses_cloud_egress_is_read_from_its_archived_copy(status: int) -> None:
+    import gzip
+
+    from newsroom.sources import WAYBACK_LATEST, fetch_primary_source
+
+    url = "https://www.fda.gov/x"
+    calls: list[str] = []
+    fetch = _fetch_with({url: status, WAYBACK_LATEST + url: gzip.compress(b"<p>FDA page</p>")}, calls)
+    assert fetch_primary_source(url, fetch=fetch) == b"<p>FDA page</p>"
+    assert calls == [url, WAYBACK_LATEST + url]
+
+
+def test_a_blocked_source_with_no_archived_copy_reports_both_failures() -> None:
+    from newsroom.sources import WAYBACK_LATEST, fetch_primary_source
+
+    url = "https://www.fda.gov/x"
+    fetch = _fetch_with({url: 401, WAYBACK_LATEST + url: 404}, [])
+    with pytest.raises(RuntimeError, match=r"HTTP 401 from https://www\.fda\.gov/x; no archived copy: HTTP 404"):
+        fetch_primary_source(url, fetch=fetch)
+
+
+def test_a_missing_source_is_not_looked_up_in_the_archive() -> None:
+    from newsroom.sources import UpstreamHTTPError, fetch_primary_source
+
+    calls: list[str] = []
+    fetch = _fetch_with({"https://www.fda.gov/gone": 404}, calls)
+    with pytest.raises(UpstreamHTTPError, match="HTTP 404"):
+        fetch_primary_source("https://www.fda.gov/gone", fetch=fetch)
+    assert calls == ["https://www.fda.gov/gone"]
+
+
+def test_an_archived_copy_that_inflates_past_the_cap_is_refused() -> None:
+    import gzip
+
+    from newsroom.sources import _gunzip_capped
+
+    with pytest.raises(ResponseTooLargeError):
+        _gunzip_capped(gzip.compress(b"a" * 5000), max_bytes=1000)
+    assert _gunzip_capped(b"<p>plain</p>") == b"<p>plain</p>"
