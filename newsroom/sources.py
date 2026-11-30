@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from html import unescape
+from html import escape, unescape
 from typing import Any
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard response cap
@@ -570,6 +570,66 @@ def parse_clinicaltrials_v2(
             )
         )
     return events
+
+
+_CTGOV_STUDY_RE = re.compile(
+    r"^https://(?:www\.)?clinicaltrials\.gov/(?:study|ct2/show)/(NCT\d{8})(?:[/?#].*)?$", re.IGNORECASE
+)
+# What a draft needs first: the prompt keeps only the opening 12000 characters. The trial's identity, status,
+# design and summary run about 4000; posted results follow (the API lists primary measures first), ahead of
+# the planned outcomes, which alone can run 60000. Contacts and sites are left out.
+_CTGOV_MODULES = (
+    ("protocolSection", "identificationModule"),
+    ("protocolSection", "statusModule"),
+    ("protocolSection", "designModule"),
+    ("protocolSection", "conditionsModule"),
+    ("protocolSection", "descriptionModule"),
+    ("resultsSection", "outcomeMeasuresModule"),
+    ("protocolSection", "armsInterventionsModule"),
+    ("protocolSection", "outcomesModule"),
+    ("resultsSection", "participantFlowModule"),
+    ("resultsSection", "adverseEventsModule"),
+)
+
+
+def ctgov_api_url(url: str) -> str | None:
+    """The API v2 URL for a ClinicalTrials.gov study page, else None (#333).
+
+    The study page is a JavaScript shell with no trial text, so the backend cannot verify anything from it.
+    """
+    match = _CTGOV_STUDY_RE.match(url.strip())
+    return f"https://clinicaltrials.gov/api/v2/studies/{match.group(1).upper()}" if match else None
+
+
+def _flatten_lines(node: Any, label: str, lines: list[str]) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            _flatten_lines(value, key, lines)
+    elif isinstance(node, list):
+        for item in node:
+            _flatten_lines(item, label, lines)
+    elif node is not None and str(node).strip():
+        lines.append(f"{label}: {node}")
+
+
+def ctgov_plain_text(json_bytes: bytes) -> str:
+    """One "field: value" line per value of an API v2 study, key modules first."""
+    study = json.loads(json_bytes.decode("utf-8"))
+    lines: list[str] = []
+    for section, module in _CTGOV_MODULES:
+        _flatten_lines((study.get(section) or {}).get(module), module, lines)
+    return "\n".join(lines)
+
+
+def fetch_primary_source(url: str, *, fetch: Callable[[str], FetchResult] = safe_fetch) -> bytes:
+    """Fetch a candidate's primary source; a ClinicalTrials.gov study page is read through its API instead.
+
+    The trial text is HTML-escaped so the tag stripping applied to every source cannot eat "p<0.05 ... >65".
+    """
+    api = ctgov_api_url(url)
+    if api is None:
+        return fetch(url).body
+    return escape(ctgov_plain_text(fetch(api).body), quote=False).encode("utf-8")
 
 
 def parse_society_rss_or_html(
