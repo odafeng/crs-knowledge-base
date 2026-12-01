@@ -6,7 +6,7 @@ import os
 import threading
 import uuid
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import quote
@@ -247,3 +247,30 @@ def test_single_line_job_broadcasts_published_news_event_once_with_regulatory_pr
     finally:
         sql("delete from app.line_broadcasts where day = %s", (the_day,))
         sql("delete from app.news_events where id = any(%s)", ([event_id, draft_id],))
+
+
+def test_a_backfilled_paper_is_never_the_days_pick(line: tuple[str, MockLine]) -> None:
+    # K19: a paper added to fill a thin specialty is listed today but is not news; it must not reach LINE.
+    from guthub_api.daily import collect, latest_day
+
+    run = uuid.uuid4().hex[:8]
+    the_day = date(2031, 3, 1 + int(run, 16) % 28)
+    paper = f"k19-{run}"
+    sql("insert into app.topics (key, slug, label, title) values ('mCRC-MSI-H', 'msi-h', 'MSI-H', 'MSI-H mCRC')"
+        " on conflict do nothing")  # fmt: skip
+    try:
+        sql(
+            "insert into app.papers (id, slug, topic_key, year, journal, study_type, regimen, endpoint, result,"
+            " bottom_line, source, reviewed_at, detail_html, backfill) values (%s, %s, 'mCRC-MSI-H', 2022, 'Lancet',"
+            " 'RCT', 'Old drug', 'OS', 'HR 0.8', '舊試驗', 'abstract', %s, '<p>x</p>', true)",
+            (paper, paper, the_day),
+        )
+        with psycopg.connect(API_DB_URL) as conn:
+            assert collect(conn, the_day) == []
+            assert latest_day(conn, the_day + timedelta(days=1)) != the_day
+        base, mock = line
+        assert broadcast_daily(API_DB_URL, the_day, ORIGIN, TOKEN, base)["status"] != "sent"
+        assert mock.requests == []
+    finally:
+        sql("delete from app.line_broadcasts where day = %s", (the_day,))
+        sql("delete from app.papers where id = %s", (paper,))

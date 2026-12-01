@@ -237,6 +237,9 @@ def validate_data(data: dict, root: Path = PROJECT_ROOT, pending_files: frozense
                 errors.append(f"[{topic}] Paper '{pid}' has unknown source: {p.get('source')!r}")
             if not _DATE.match(str(p.get("reviewedAt", ""))):
                 errors.append(f"[{topic}] Paper '{pid}' reviewedAt must be YYYY-MM-DD")
+            # backfill: added to fill a thin specialty (K19); kept out of everything that lists new papers.
+            if "backfill" in p and p["backfill"] is not True:
+                errors.append(f"[{topic}] Paper '{pid}' backfill must be true when present")
             # addedAt: when Paper Watch found a hand-added paper (its issue date); lists and feeds date it by this.
             if "addedAt" in p:
                 if not _DATE.match(str(p["addedAt"])):

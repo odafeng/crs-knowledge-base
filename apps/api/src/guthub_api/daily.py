@@ -117,7 +117,8 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
     papers = cur.execute(
         "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.summary"
         " from app.public_papers p"
-        " where coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %s",
+        # A backfilled paper (K19) is listed today but is not new: never the pick or the LINE broadcast.
+        " where coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %s and not p.backfill",
         (day,),
     ).fetchall()
     event_candidates: list[Candidate] = [
@@ -173,7 +174,7 @@ def latest_day(conn: Connection[Any], before: date) -> date | None:
             " select published_at as day from app.public_news_events where published_at < %(before)s"
             " union all select published_at as day from app.public_news where published_at < %(before)s"
             " union all select coalesce(review_published_at, added_at, reviewed_at) from app.public_papers"
-            "  where coalesce(review_published_at, added_at, reviewed_at) < %(before)s) as days",
+            "  where coalesce(review_published_at, added_at, reviewed_at) < %(before)s and not backfill) as days",
             {"before": before},
         )
         .fetchone()
@@ -202,7 +203,7 @@ def daily_brief(
         "select p.id, p.slug, p.topic_key, p.year, p.journal, p.study_type, p.n, p.regimen, p.endpoint, p.result,"
         " p.bottom_line, p.doi, p.source, p.reviewed_at, p.added_at, p.review_status, p.review_published_at, p.summary"
         " from app.public_papers p"
-        " where coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %s"
+        " where coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %s and not p.backfill"
         " order by p.year desc, p.id",
         (day,),
     ).fetchall()

@@ -158,6 +158,8 @@ def _papers(db: Conn, rows: list[dict[str, Any]], *, include_detail: bool = True
             "commentary": commentary.get(row["id"], []),
             "detailHtml": row["detail_html"] if include_detail else "",
             **({"summary": row["summary"]} if row["summary"] else {}),
+            # Added to fill a thin specialty (K19): the site keeps it out of everything that lists new papers.
+            **({"backfill": True} if row.get("backfill") else {}),
             **_taxonomy_fields(row["id"]),
         }
         for row in rows

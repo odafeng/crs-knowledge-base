@@ -419,16 +419,20 @@ export type Update = {
   kind: "paper" | "commentary";
 };
 
-/** Every paper and journal commentary, newest first; ties go to the more recent trial. */
+/** Every paper and journal commentary, newest first; ties go to the more recent trial. A backfilled paper (K19) was
+ * listed to fill a thin specialty, not published that day, so it is left out: this list feeds the home page's new
+ * papers, the week's count, followed-topic updates, /updates/ and the feeds. Later commentary on it still counts. */
 export function updates(papers: readonly Paper[]): Update[] {
-  const rows: Update[] = papers.map((paper) => ({
-    id: `paper/${paper.slug}`,
-    date: publishedAt(paper),
-    paper,
-    title: paperTitle(paper),
-    summary: `${paper.result}。${paper.bottomLine}`,
-    kind: "paper",
-  }));
+  const rows: Update[] = papers
+    .filter((paper) => !paper.backfill)
+    .map((paper) => ({
+      id: `paper/${paper.slug}`,
+      date: publishedAt(paper),
+      paper,
+      title: paperTitle(paper),
+      summary: `${paper.result}。${paper.bottomLine}`,
+      kind: "paper",
+    }));
   for (const paper of papers) {
     for (const c of commentaryOf(paper)) {
       rows.push({

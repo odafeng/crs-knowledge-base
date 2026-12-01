@@ -97,8 +97,9 @@ def _int_or_none(value) -> int | None:
     return int(value) if isinstance(value, int) or (isinstance(value, str) and value.isdigit()) else None
 
 
-def build_entry(paper: dict, data: dict, review: ReviewStatus, today: str) -> dict:
-    """A papers.json entry from a classified paper. Relations to unknown ids are dropped."""
+def build_entry(paper: dict, data: dict, review: ReviewStatus, today: str, *, backfill: bool = False) -> dict:
+    """A papers.json entry from a classified paper. Relations to unknown ids are dropped. A backfilled paper (K19)
+    fills a thin specialty: it is listed like any other but kept out of everything that announces new papers."""
     js = paper.get("ai_suggested_js") or {}
     entry_id = str(js.get("id", ""))
     if not _SAFE_NAME.fullmatch(entry_id):
@@ -115,7 +116,7 @@ def build_entry(paper: dict, data: dict, review: ReviewStatus, today: str) -> di
         if r.get("targetId") in known_ids and r.get("type") in RELATION_TYPES
     ]
     n = js.get("n")
-    return {
+    entry: dict = {
         "id": entry_id,
         "year": _int_or_none(js.get("year")) or _int_or_none(paper.get("year")),
         "journal": _plain(js.get("journal") or paper.get("journal", "")),
@@ -134,6 +135,9 @@ def build_entry(paper: dict, data: dict, review: ReviewStatus, today: str) -> di
         "reviewedAt": today,
         "review": {"status": review, "publishedAt": today},
     }
+    if backfill:
+        entry["backfill"] = True
+    return entry
 
 
 _BANNERS = {
@@ -233,14 +237,16 @@ def _check(data: dict, kb: KB, pending_files: frozenset[str] = frozenset()) -> N
         raise PublishError(errors)
 
 
-def publish_paper(paper: dict, review: ReviewStatus, today: str, kb: KB | None = None) -> dict:
+def publish_paper(
+    paper: dict, review: ReviewStatus, today: str, kb: KB | None = None, *, backfill: bool = False
+) -> dict:
     """Add the paper and its detail source. The site build generates pages and precache assets."""
     kb = kb or KB()
     topic = paper.get("topic")
     if topic not in AUTO_PUBLISH_TOPICS:
         raise PublishError([f"topic `{topic}` 不支援自動發布"])
     data = kb.load()
-    entry = build_entry(paper, data, review, today)
+    entry = build_entry(paper, data, review, today, backfill=backfill)
     doc_path = kb.root / entry["file"]
     if doc_path.exists():
         raise PublishError([f"詳細頁已存在：{entry['file']}"])

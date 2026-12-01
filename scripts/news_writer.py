@@ -608,7 +608,8 @@ def _load_db_state(conn: Any) -> tuple[list[dict[str, Any]], set[str], dict[str,
     with conn.cursor(row_factory=dict_row) as cur:
         paper_rows = cur.execute(
             "select id, regimen, study_type, n, endpoint, result, bottom_line, journal, year, summary"
-            " from app.papers where withdrawn_at is null order by year desc, id"
+            # A backfilled paper (K19) is not news, whenever or however this runs.
+            " from app.papers where withdrawn_at is null and not backfill order by year desc, id"
         ).fetchall()
         news_rows = cur.execute(
             "select id, paper_id from app.news order by (withdrawn_at is not null), published_at desc, id"

@@ -245,6 +245,8 @@ def load_kb_data_from_conn(conn) -> dict:
         }
         if p["added_at"]:
             entry["addedAt"] = p["added_at"].isoformat()
+        if p.get("backfill"):
+            entry["backfill"] = True
         if p["source_file"]:
             entry["file"] = p["source_file"]
         if p["id"] in commentary:
