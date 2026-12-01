@@ -1,12 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Breadcrumb, JsonLd } from "@/components/reading";
-import { pageJsonLd, pageMetadata } from "@/lib/seo";
+import { CONTACT_EMAIL, pageJsonLd, pageMetadata } from "@/lib/seo";
 import { HOME } from "@/lib/site";
 
 // Every statement here must match what the code does (C6 #110); update this page in the same change as the code.
 const UPDATED = "2026-12-01";
-const CONTACT = "privacy@guthub.tw";
+const CONTACT = CONTACT_EMAIL;
 const TITLE = "隱私權政策";
 const DESCRIPTION =
   "GutHub 蒐集哪些資料、為什麼蒐集、存在哪裡、保存多久，以及你可以怎麼查詢或刪除。";

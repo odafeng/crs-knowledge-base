@@ -166,7 +166,7 @@ jobs:
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --command=python --args=-m,guthub_api.maintenance,announce-news \
             --set-secrets=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_VAPID_PRIVATE_KEY=vapid-private-key:latest \
-            --set-env-vars="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME},GUTHUB_VAPID_SUBJECT=mailto:privacy@guthub.tw" \
+            --set-env-vars="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME},GUTHUB_VAPID_SUBJECT=mailto:contact@guthub.tw" \
             --max-retries=0 --task-timeout=600
           gcloud run jobs add-iam-policy-binding announce-news --project="$PROJECT" --region="$REGION" \
             --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none
