@@ -26,17 +26,20 @@ from net import fetch_with_retry
 _NCBI_RETRY_STATUSES = (400, 429)
 
 
-def esearch(query, reldate=PUBMED_RELDATE):
-    """Search PubMed and return list of PMIDs."""
+def esearch(query, reldate=PUBMED_RELDATE, *, mindate=None, maxdate=None, retmax=50):
+    """Search PubMed and return list of PMIDs: entered in the last reldate days, or published between mindate and
+    maxdate (YYYY/MM/DD) when both are given (K19 backfill)."""
     params = {
         "db": "pubmed",
         "term": query,
-        "reldate": reldate,
-        "datetype": "edat",
-        "retmax": 50,
+        "retmax": retmax,
         "retmode": "json",
         "usehistory": "n",
     }
+    if mindate and maxdate:
+        params |= {"datetype": "pdat", "mindate": mindate, "maxdate": maxdate}
+    else:
+        params |= {"reldate": reldate, "datetype": "edat"}
     if NCBI_API_KEY:
         params["api_key"] = NCBI_API_KEY
     url = f"{PUBMED_SEARCH_URL}?{urllib.parse.urlencode(params)}"
@@ -184,6 +187,37 @@ def _merge_domain(existing: dict, domain: str | None) -> None:
         existing["primary_domain"] = domain
     elif domain != primary and domain not in secondaries:
         secondaries.append(domain)
+
+
+# What a backfill (K19) takes: evidence that holds up years later, not every new paper.
+BACKFILL_TYPES = (
+    "guideline[pt] OR practice guideline[pt] OR consensus development conference[pt]"
+    " OR randomized controlled trial[pt] OR meta-analysis[pt] OR systematic review[pt]"
+)
+
+
+def fetch_backfill(topic: str, since_year: int, limit: int, until: str) -> list[dict]:
+    """Untracked guidelines, trials and meta-analyses for one pack, published from since_year to until (YYYY/MM/DD),
+    PubMed's most relevant first, at most limit of them (K19). Tagged like fetch_pubmed's candidates."""
+    queries = load_queries()
+    if topic not in queries:
+        raise ValueError(f"unknown topic: {topic}")
+    cfg = queries[topic]
+    tracked_dois, tracked_pmids = tracked_ids(load_tracked_dois())
+    query = f"({cfg['pubmed_query']}) AND ({BACKFILL_TYPES})"
+    pmids = esearch(query, mindate=f"{since_year}/01/01", maxdate=until, retmax=min(500, limit * 3))
+    print(f"[Backfill] topic={topic} since {since_year}: {len(pmids)} PMIDs")
+    candidates: list[dict] = []
+    for start in range(0, len(pmids), 100):
+        time.sleep(0.5)
+        for art in efetch(pmids[start : start + 100]):
+            if is_tracked(art, tracked_dois, tracked_pmids):
+                continue
+            art |= {"topic": topic, "primary_domain": cfg.get("domain"), "secondary_domains": []}
+            candidates.append(art)
+            if len(candidates) >= limit:
+                return candidates
+    return candidates
 
 
 def fetch_pubmed(

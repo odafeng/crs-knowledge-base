@@ -201,6 +201,27 @@ def test_new_specialty_domain_paper_publishes_and_round_trips_export(db_writer, 
     assert build_rows(out).errors == []
 
 
+def test_a_backfilled_paper_keeps_its_mark_through_the_database_and_export(db_writer, tmp_path):
+    """K19: a paper added to fill a thin specialty stays marked, so nothing lists it as new."""
+    paper = _paper(id="backfill-rct-2022")
+    paper["topic"] = "endoscopy"
+    paper["doi"] = "10.1016/test-backfill-db"
+    paper["pmid"] = "99990997"
+    paper["ai_suggested_filename"] = "BACKFILL_RCT_2022.html"
+    with content_session("publish_paper", paper["doi"], key="k-backfill-1", conn=db_writer) as session:
+        entry = publish_paper(paper, "auto", TODAY, **session.kb_args, backfill=True)
+        session.record(f"publish {entry['id']}")
+    assert entry["backfill"] is True
+    assert count(db_writer, "select count(*) from app.public_papers where id = 'backfill-rct-2022' and backfill") == 1
+    out = tmp_path / "exported"
+    export_kb(db_writer, out)
+    exported = json.loads((out / "data/papers.json").read_text(encoding="utf-8"))
+    [kept] = [p for p in exported["endoscopy"]["papers"] if p["id"] == "backfill-rct-2022"]
+    assert kept["backfill"] is True
+    assert all("backfill" not in p for t in exported.values() for p in t["papers"] if p["id"] != "backfill-rct-2022")
+    assert build_rows(out).errors == []
+
+
 def test_a_failed_publish_leaves_nothing_behind(db_writer):
     publish_auto(db_writer, "k-1")
     before = manifest_of(db_writer)

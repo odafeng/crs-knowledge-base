@@ -331,6 +331,31 @@ describe("navigation, reading log and feeds mirrored from sitegen", () => {
     expect(rows[0].title).toBe("NEJM 2026：Editorial");
   });
 
+  it("leaves backfilled papers out of new updates and the week's count, but not later commentary", () => {
+    const filler: Paper = {
+      ...paper("filler", "mCRC-MSI-H", 2024, "2026-11-12"),
+      backfill: true,
+      commentary: [
+        {
+          title: "Letter",
+          journal: "DCR",
+          year: 2026,
+          type: "Letter",
+          summary: "A reply",
+          critique: false,
+          newData: false,
+          addedAt: "2026-11-13",
+        },
+      ],
+    };
+    const papers = [filler, paper("fresh", "mCRC-MSI-H", 2026, "2026-11-10")];
+    expect(updates(papers).map((u) => [u.kind, u.paper.id])).toEqual([
+      ["commentary", "filler"],
+      ["paper", "fresh"],
+    ]);
+    expect(weekStats(papers, []).weekPapers).toBe(1);
+  });
+
   it("counts the week ending on the newest date, seven days inclusive", () => {
     const papers = [
       paper("in", "mCRC-MSI-H", 2026, "2026-11-10"),

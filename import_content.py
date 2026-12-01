@@ -186,6 +186,7 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "source_file",
         "added_at",
         "summary",
+        "backfill",
     ),  # fmt: skip
     "paper_relations": ("paper_id", "target_id", "type"),
     "research_commentary": (
@@ -421,6 +422,7 @@ def _paper_rows(rows: Rows, root: Path, topic_key: str, p: dict, detail_html: st
             "source_file": file or None,
             "added_at": p.get("addedAt"),
             "summary": p.get("summary"),
+            "backfill": bool(p.get("backfill")),
         }
     )
     rows.tables["paper_relations"] += [
@@ -654,6 +656,8 @@ def export_kb(conn: Any, root: Path) -> None:
             entry["commentary"] = commentary[p["id"]]
         if p["summary"]:
             entry["summary"] = p["summary"]
+        if p["backfill"]:
+            entry["backfill"] = True
         entry |= review(p["review_status"], p["review_published_at"])
         if p["topic_key"] not in raw:  # a specialty domain's first papers (T5 #310)
             raw[p["topic_key"]] = {"papers": [], "metrics": (topics.get(p["topic_key"]) or {}).get("metrics") or {}}

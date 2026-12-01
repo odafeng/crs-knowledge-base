@@ -1249,6 +1249,11 @@ export interface components {
             /** @description Detailed evidence retained from the source document; the API must sanitize HTML before returning it. */
             detailHtml: string;
             summary?: components["schemas"]["PaperSummary"];
+            /**
+             * @description Added to fill a thin specialty (K19), not newly published. Present only when true; the site leaves such papers out of every list of new papers, the daily pick and the feeds.
+             * @enum {boolean}
+             */
+            backfill?: true;
             primaryDomain?: components["schemas"]["DomainSlug"];
             secondaryDomains?: components["schemas"]["DomainSlug"][];
             subtopics?: string[];

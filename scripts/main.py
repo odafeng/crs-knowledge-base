@@ -22,7 +22,7 @@ from config import (
 from content_store import content_session
 from create_issues import create_issues
 from digest import accepted_digests, finish, picked
-from fetch_pubmed import efetch, fetch_pubmed, resolve_dois
+from fetch_pubmed import efetch, fetch_backfill, fetch_pubmed, resolve_dois
 from fetch_rss import AllFeedsFailedError, fetch_rss
 from news_writer import write_news_for_new
 from notify_line import notify_papers
@@ -96,8 +96,10 @@ def publish_or_hold(
     dry_run: bool,
     *,
     max_repairs: int = MAX_REPAIR_ATTEMPTS,
+    backfill: bool = False,
 ) -> tuple[list[dict], list[dict]]:
-    """Publish papers that pass the provenance gate, auto-repairing fixable failures up to max_repairs (ADR-0029)."""
+    """Publish papers that pass the provenance gate, auto-repairing fixable failures up to max_repairs (ADR-0029).
+    backfill marks them as filling a thin specialty, not new (K19)."""
     published, held = [], []
     client: Anthropic | None = None
     for paper in classified:
@@ -110,7 +112,7 @@ def publish_or_hold(
                     target = paper.get("doi") or f"pmid:{paper.get('pmid')}"
                     with content_session("publish_paper", target) as session:
                         if session.done is None:
-                            entry = publish_paper(paper, "auto", today, **session.kb_args)
+                            entry = publish_paper(paper, "auto", today, **session.kb_args, backfill=backfill)
                             session.record(f"publish {entry['id']} ({entry['file']})")
                             paper["kb_id"] = entry["id"]
                     print(f"  [Publish] {session.done or session.summary}")
@@ -367,6 +369,65 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
     return journal_outage
 
 
+BACKFILL_BATCH = 10
+
+
+def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry_run: bool = False) -> int:
+    """Fill a thin specialty with up to `add` older papers (K19, ADR-0041). Same classifier, threshold and gate as the
+    daily scan, but candidates are guidelines, trials and meta-analyses from since_year on, and what passes is
+    published as backfill: no news story, no LINE message, never in the daily pick, feeds or new-papers lists.
+    Candidates are classified BACKFILL_BATCH at a time and the run stops once `add` are published, so the cost
+    follows the papers it needs, not the size of the search. Returns how many it published."""
+    today_str = date.today().isoformat()
+    print(f"[Backfill] {topic}: up to {add} paper(s) from {since_year}, at most {max_candidates} candidate(s)")
+    candidates = fetch_backfill(topic, since_year, max_candidates, until=date.today().strftime("%Y/%m/%d"))
+    for c in candidates:
+        c["abstract_status"] = abstract_status(c.get("abstract", ""))
+    research, _commentary = split_commentary(candidates)  # commentary needs a KB trial to hang on; not backfill
+    published: list[dict] = []
+    seen: list[dict] = []
+    for start in range(0, len(research), BACKFILL_BATCH):
+        if len(published) >= add:
+            break
+        batch = research[start : start + BACKFILL_BATCH]
+        seen += batch
+        classified = classify_all(batch, dry_run=dry_run)
+        room = add - len(published)
+        ranked = sorted(classified, key=lambda p: -(p.get("ai_score") or 0))[:room]
+        done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True)
+        published += done
+        for skipped in held:
+            print(f"  [Skip] {skipped.get('title', '')[:80]} — {'; '.join(skipped.get('gate_reasons') or [])}")
+    print(f"[Backfill] {topic}: {len(published)} published from {len(seen)} classified")
+    if not dry_run:
+        if published:
+            summarize_new([p["kb_id"] for p in published if p.get("kb_id")])
+            fill_domains()
+            revalidate_site()
+        update_tracking(seen, [], today_str)
+    USAGE.report()
+    return len(published)
+
+
+def fill_domains() -> None:
+    """Give the new papers their specialty domains now, instead of at the next deploy (ADR-0030)."""
+    import os
+
+    import psycopg
+
+    from taxonomy_backfill import DATABASE_ENV, fill_missing
+    from taxonomy_registry import load_registry
+
+    url = os.environ.get(DATABASE_ENV)
+    if not url:
+        return
+    try:
+        with psycopg.connect(url) as conn:
+            print(f"[Backfill] domains: {fill_missing(conn, load_registry())}")
+    except Exception as e:  # the papers are published either way; the next deploy fills what this missed
+        print(f"[Backfill] WARN: domains not filled: {e}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Seminar Hegemon Paper Watch Pipeline",
@@ -379,6 +440,7 @@ Examples:
   python main.py --bootstrap --topic generic-CRS      # Seed new topic with 2-year history
   python main.py --reldate 60 --topic generic-CRS     # One-off catch-up over the last 60 days
   python main.py --review 42811047 --topic generic-CRS  # Send a tracked paper to review again
+  python main.py --backfill 12 --topic endoscopy       # Fill a thin specialty with up to 12 older papers
         """,
     )
     parser.add_argument("--topic", help="Single topic to process (default: all)")
@@ -389,7 +451,19 @@ Examples:
     parser.add_argument(
         "--review", nargs="+", metavar="PMID", help="Classify these papers and open a review issue for each"
     )
+    parser.add_argument(
+        "--backfill", type=int, metavar="N", help="Publish up to N older papers in --topic as backfill (not news)"
+    )
+    parser.add_argument("--since", type=int, help="--backfill: earliest publication year (default: 5 years back)")
+    parser.add_argument("--max-candidates", type=int, help="--backfill: most candidates to classify (default: 4 x N)")
     args = parser.parse_args()
+
+    if args.backfill:
+        if not args.topic:
+            parser.error("--backfill needs --topic")
+        since = args.since or date.today().year - 5
+        run_backfill(args.topic, args.backfill, since, args.max_candidates or 4 * args.backfill, dry_run=args.dry_run)
+        return
 
     if args.review:
         if not args.topic:

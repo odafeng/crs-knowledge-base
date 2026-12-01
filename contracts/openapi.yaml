@@ -1713,6 +1713,11 @@ components:
         detailHtml: {type: string, description: Detailed evidence retained from the source document; the API must
             sanitize HTML before returning it.}
         summary: {$ref: '#/components/schemas/PaperSummary'}
+        backfill:
+          type: boolean
+          enum: [true]
+          description: Added to fill a thin specialty (K19), not newly published. Present only when true; the site
+            leaves such papers out of every list of new papers, the daily pick and the feeds.
         primaryDomain: {$ref: '#/components/schemas/DomainSlug'}
         secondaryDomains:
           type: array
