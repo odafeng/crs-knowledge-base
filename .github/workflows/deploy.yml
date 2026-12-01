@@ -113,6 +113,8 @@ jobs:
           CONTENT_REQUESTS: ${{ vars.CONTENT_REQUESTS_ENABLED }}
           SURGEON_AUTO_APPROVE: ${{ vars.SURGEON_AUTO_APPROVE }}
           SEARCH: ${{ vars.SEARCH_ENABLED }}
+          DIGEST: ${{ vars.COMMENT_DIGEST_ENABLED }}
+          SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
         run: |
           ENV="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME}@GUTHUB_SUPABASE_URL=https://${SUPABASE_REF}.supabase.co@GUTHUB_CORS_ORIGINS=${CORS_ORIGINS}"
           # The admin's review buttons start this job (E6 #159); without it requests wait for the job's next run.
@@ -122,6 +124,10 @@ jobs:
           # Natural-language search (H3 #125): needs voyage-api-key readable by api-runtime; SEARCH_ENABLED says so.
           SECRETS=GUTHUB_DATABASE_URL=guthub-api-database-url:latest
           [ "$SEARCH" = true ] && SECRETS="$SECRETS,GUTHUB_VOYAGE_API_KEY=voyage-api-key:latest"
+          # Home-page feedback is mailed to the admins as it arrives (G15 #350), with the comment digest's Resend key;
+          # COMMENT_DIGEST_ENABLED says api-runtime can read it. Without it, feedback waits for the admin page.
+          [ "$DIGEST" = true ] && SECRETS="$SECRETS,GUTHUB_RESEND_API_KEY=resend-api-key:latest" \
+            && ENV="$ENV@GUTHUB_SITE_ORIGIN=${SITE_ORIGIN}"
           gcloud run deploy guthub-api --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --set-secrets="$SECRETS" \
@@ -160,7 +166,7 @@ jobs:
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --command=python --args=-m,guthub_api.maintenance,announce-news \
             --set-secrets=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_VAPID_PRIVATE_KEY=vapid-private-key:latest \
-            --set-env-vars="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME},GUTHUB_VAPID_SUBJECT=mailto:privacy@guthub.tw" \
+            --set-env-vars="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME},GUTHUB_VAPID_SUBJECT=mailto:contact@guthub.tw" \
             --max-retries=0 --task-timeout=600
           gcloud run jobs add-iam-policy-binding announce-news --project="$PROJECT" --region="$REGION" \
             --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none

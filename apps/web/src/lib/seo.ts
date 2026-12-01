@@ -22,6 +22,8 @@ import {
 import { TAXONOMY_DOMAINS } from "./taxonomy.generated";
 
 export const SITE_NAME = "GutHub";
+// The one public address for readers: privacy requests, feedback by email, and the push services' contact.
+export const CONTACT_EMAIL = "contact@guthub.tw";
 export const TAGLINE = "大腸直腸外科實證更新";
 export const DESCRIPTION =
   "給大腸直腸外科醫師的實證更新：追蹤 mCRC 治療與機器手臂手術的新試驗、指引與給付異動。";

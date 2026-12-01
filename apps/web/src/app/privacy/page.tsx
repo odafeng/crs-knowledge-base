@@ -1,12 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Breadcrumb, JsonLd } from "@/components/reading";
-import { pageJsonLd, pageMetadata } from "@/lib/seo";
+import { CONTACT_EMAIL, pageJsonLd, pageMetadata } from "@/lib/seo";
 import { HOME } from "@/lib/site";
 
 // Every statement here must match what the code does (C6 #110); update this page in the same change as the code.
 const UPDATED = "2026-12-01";
-const CONTACT = "privacy@guthub.tw";
+const CONTACT = CONTACT_EMAIL;
 const TITLE = "隱私權政策";
 const DESCRIPTION =
   "GutHub 蒐集哪些資料、為什麼蒐集、存在哪裡、保存多久，以及你可以怎麼查詢或刪除。";
@@ -126,8 +126,8 @@ export default function PrivacyPage() {
         <h2>意見反應</h2>
         <p>
           首頁的意見反應不需要登入。我們只保存你寫的內容、送出時所在的頁面，以及你選填的電子信箱；不保存帳號、IP
-          位址或瀏覽器資訊。信箱只用來回覆你。每天早上，前一天收到的意見會寄到維護者的信箱（透過
-          Resend）。
+          位址或瀏覽器資訊。信箱只用來回覆你。意見送出後會寄到維護者的信箱（透過
+          Resend）；同一天超過 10 則時，其餘的隔天早上一起寄。
           意見會保存到維護者刪除為止；想刪除自己送出的意見，請來信告訴我們大約的送出時間與內容。
         </p>
 
