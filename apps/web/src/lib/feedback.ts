@@ -4,7 +4,9 @@ import { apiUrl } from "./auth";
 
 export const MESSAGE_MAX = 2000;
 export const CONTACT_EMAIL = "privacy@guthub.tw";
-const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+// Same rule as the API: no characters that could add mailto parameters.
+const EMAIL =
+  /^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
 
 export type FeedbackDraft = { message: string; email: string; website: string };
 export type FeedbackOutcome =

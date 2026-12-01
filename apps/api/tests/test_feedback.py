@@ -106,6 +106,8 @@ def test_a_reader_sends_a_message_with_or_without_an_email(client: TestClient) -
         {"message": "x" * 2001},
         {"message": "bell \x07"},
         {"message": "ok", "email": "not-an-email"},
+        {"message": "ok", "email": "a@b.tw?cc=boss@x.tw&body=hi"},
+        {"message": "ok", "email": "a%40b@c.tw"},
         {"message": "ok", "page": "https://elsewhere.example/"},
         {"message": "ok", "account": "admin"},
     ],

@@ -14,6 +14,9 @@ describe("draftError", () => {
     expect(draftError({ message: "ok", email: "nope" })).toContain(
       "格式不正確",
     );
+    expect(draftError({ message: "ok", email: "a@b.tw?cc=x@y.tw" })).toContain(
+      "格式不正確",
+    );
     expect(draftError({ message: "ok", email: " a@b.tw " })).toBeNull();
   });
 });

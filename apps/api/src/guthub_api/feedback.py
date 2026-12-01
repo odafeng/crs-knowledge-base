@@ -34,7 +34,9 @@ type Db = Annotated[Conn, Depends(get_conn)]
 type Admin = Annotated[User, Depends(require_admin)]
 type FeedbackId = Annotated[UUID, Path()]
 
-EMAIL = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+# Letters, digits and ._+- only: "?", "&", "%" or "#" would let an address add mailto parameters (cc, body)
+# when the maintainer clicks it.
+EMAIL = r"^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$"
 
 
 def _no_controls(value: str) -> str:

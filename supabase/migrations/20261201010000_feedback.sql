@@ -1,9 +1,10 @@
 -- G15 #350: reader feedback from the home page. Anyone may send a message; an email address is optional and only
--- there so the maintainer can reply. No account, IP address or browser detail is stored with it.
+-- there so the maintainer can reply. Letters, digits and ._+- only, so an address cannot carry mailto parameters
+-- (?cc=, &body=) into the admin's mail client. No account, IP address or browser detail is stored with it.
 create table app.feedback (
   id uuid primary key default gen_random_uuid(),
   message text not null check (char_length(btrim(message)) between 1 and 2000),
-  email text check (email is null or (char_length(email) <= 254 and email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$')),
+  email text check (email is null or (char_length(email) <= 254 and email ~ '^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$')),
   page text check (page is null or (char_length(page) <= 200 and page ~ '^/')),
   created_at timestamptz not null default now(),
   handled_at timestamptz,

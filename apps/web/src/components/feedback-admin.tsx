@@ -108,7 +108,9 @@ function Inbox({ account }: { account: SignedIn }) {
               <time dateTime={item.createdAt}>{when(item.createdAt)}</time>
               <span>{item.page ?? "/"}</span>
               {item.email ? (
-                <a href={`mailto:${item.email}`}>{item.email}</a>
+                <a href={`mailto:${encodeURIComponent(item.email)}`}>
+                  {item.email}
+                </a>
               ) : (
                 <span>沒有留信箱</span>
               )}

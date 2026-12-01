@@ -1536,7 +1536,7 @@ components:
         email:
           type: [string, 'null']
           maxLength: 254
-          pattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+          pattern: '^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$'
           description: Optional, only so the maintainer can reply.
         page:
           type: [string, 'null']
