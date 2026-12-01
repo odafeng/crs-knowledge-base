@@ -32,14 +32,17 @@ class AccountUpdate(BaseModel):
 def _account(row: dict[str, Any] | None) -> dict[str, Any]:
     if row is None:
         return {"displayName": None, "isAdmin": False}
-    return {"displayName": row["display_name"], "isAdmin": row["is_admin"]}
+    picture = {"avatar": str(row["avatar_key"])} if row.get("avatar_key") else {}
+    return {"displayName": row["display_name"], "isAdmin": row["is_admin"], **picture}
 
 
 @router.get("/me")
 def get_account(user: SignedIn, db: Db, response: Response) -> dict[str, Any]:
     response.headers.update(PRIVATE)
     row = db.execute(
-        "select display_name, is_admin from app.accounts where id = %s and deleted_at is null", (user.id,)
+        "select a.display_name, a.is_admin, p.key as avatar_key from app.accounts a"
+        " left join app.avatars p on p.account_id = a.id where a.id = %s and a.deleted_at is null",
+        (user.id,),
     ).fetchone()
     return _account(row)
 
@@ -54,7 +57,8 @@ def update_account(update: AccountUpdate, user: SignedIn, db: Db, response: Resp
             "insert into app.accounts (id, display_name) values (%s, %s)"
             " on conflict (id) do update set display_name = excluded.display_name"
             " where app.accounts.deleted_at is null"
-            " returning display_name, is_admin",
+            " returning display_name, is_admin,"
+            " (select key from app.avatars where account_id = app.accounts.id) as avatar_key",
             (user.id, update.display_name),
         ).fetchone()
     except errors.ForeignKeyViolation as exc:  # the auth user was deleted after the token was issued

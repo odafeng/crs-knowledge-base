@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     # Who follows the account (G17): the channel secret that signs LINE's webhook calls (Secret Manager
     # line-channel-secret). Unset: the webhook answers 503 and nothing is recorded.
     line_channel_secret: SecretStr | None = None
+    # Profile pictures (D6 #354): the Anthropic key for the vision check every new picture passes (Secret Manager
+    # anthropic-api-key). Unset: uploads answer 503 and no unchecked picture is ever stored.
+    anthropic_api_key: SecretStr | None = None
     site_origin: str = "https://guthub.tw"
     # Daily comment digest email (G8 #119): the Resend API key for the guthub.tw sending domain (Secret Manager).
     resend_api_key: SecretStr | None = None

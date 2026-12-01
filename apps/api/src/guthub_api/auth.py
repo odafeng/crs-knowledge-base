@@ -28,6 +28,8 @@ class User:
     id: UUID
     # The token's email, only when this session was opened from a mailed link (H10 #168); None otherwise.
     mailed_email: str | None = None
+    # The profile picture Google gave at sign-in (D6 #354), only for a Google sign-in; None otherwise.
+    picture: str | None = None
 
 
 class TokenVerifier:
@@ -65,9 +67,25 @@ class TokenVerifier:
         mailed = isinstance(amr, list) and any(isinstance(m, dict) and m.get("method") in MAILED for m in amr)
         email = claims.get("email")
         try:
-            return User(UUID(claims["sub"]), email if mailed and isinstance(email, str) and email else None)
+            return User(
+                UUID(claims["sub"]),
+                email if mailed and isinstance(email, str) and email else None,
+                _google_picture(claims),
+            )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=401, detail="Invalid or expired session") from exc
+
+
+def _google_picture(claims: dict) -> str | None:
+    """Supabase copies Google's profile into user_metadata; only a Google sign-in's picture is trusted as theirs."""
+    app_meta = claims.get("app_metadata")
+    app_meta = app_meta if isinstance(app_meta, dict) else {}
+    if app_meta.get("provider") != "google" and "google" not in (app_meta.get("providers") or []):
+        return None
+    meta = claims.get("user_metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    url = meta.get("avatar_url") or meta.get("picture")
+    return url if isinstance(url, str) and url.startswith("https://") else None
 
 
 def current_user(request: Request) -> User:

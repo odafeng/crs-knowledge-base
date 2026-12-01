@@ -20,6 +20,9 @@ export type Account =
       token: string;
       displayName: string | null;
       isAdmin: boolean;
+      // The reader's picture key (D6), and whether this sign-in is Google's, which can offer its picture.
+      avatar: string | null;
+      google: boolean;
     };
 
 const LOADING: Account = { status: "loading" };
@@ -46,8 +49,11 @@ async function load(session: Session | null) {
       return;
     }
     if (!response.ok) throw new Error(`/me ${response.status}`);
-    const me: { displayName: string | null; isAdmin: boolean } =
-      await response.json();
+    const me: {
+      displayName: string | null;
+      isAdmin: boolean;
+      avatar?: string;
+    } = await response.json();
     if (mine !== generation) return;
     set({
       status: "signed-in",
@@ -56,6 +62,10 @@ async function load(session: Session | null) {
       token: session.access_token,
       displayName: me.displayName,
       isAdmin: me.isAdmin,
+      avatar: me.avatar ?? null,
+      google:
+        session.user.app_metadata?.provider === "google" ||
+        (session.user.app_metadata?.providers ?? []).includes("google"),
     });
   } catch {
     if (mine === generation) set({ status: "unavailable" });
@@ -95,6 +105,10 @@ export function useAccount(): Account {
 
 export function setDisplayName(displayName: string) {
   if (state.status === "signed-in") set({ ...state, displayName });
+}
+
+export function setAvatar(avatar: string | null) {
+  if (state.status === "signed-in") set({ ...state, avatar });
 }
 
 /** Signs out on this device only; the store resets through onAuthStateChange. */

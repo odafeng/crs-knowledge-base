@@ -67,3 +67,9 @@
   color: var(--rose);
   font-size: 0.75rem;
 }
+
+/* A member's own picture (D6): same size and ring as the initials badge. */
+.picture {
+  object-fit: cover;
+  background: var(--sunken);
+}

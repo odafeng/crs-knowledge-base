@@ -7,6 +7,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useAccount, type Account } from "@/components/account";
 import { Avatar } from "@/components/avatar";
+import { AvatarSettings } from "@/components/avatar-settings";
 import { DisplaySettings } from "@/components/display-settings";
 import { DomainChoices, TopicChoices } from "@/components/followed-topics";
 import { FollowedPapers } from "@/components/paper-follows";
@@ -170,7 +171,7 @@ function SignedInDashboard({
       {/* Profile header card */}
       <section className="profile-hero" aria-label="個人檔案總覽">
         <div className="profile-hero__identity">
-          <Avatar name={displayName} size="lg" />
+          <Avatar name={displayName} picture={account.avatar} size="lg" />
           <div className="profile-hero__meta">
             <div className="profile-hero__name-row">
               <h2>{displayName}</h2>
@@ -235,6 +236,7 @@ function SignedInDashboard({
           </nav>
         )}
       </section>
+      <AvatarSettings account={account} />
 
       {/* Real activity KPI strip */}
       <section className="dash-stats" aria-label="個人使用摘要">

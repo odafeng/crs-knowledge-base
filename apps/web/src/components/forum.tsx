@@ -434,7 +434,7 @@ function Threads({
         {/* Facebook-style composer card leading into /forum/new/ */}
         <section className="composer-card" aria-label="快速發文">
           <div className="composer-card__top">
-            <Avatar name={myName} size="md" />
+            <Avatar name={myName} picture={account.avatar} size="md" />
             <Link className="composer-card__trigger" href="/forum/new/">
               {myName}，想和同儕分享臨床觀察或討論案例嗎？
             </Link>
@@ -551,7 +551,7 @@ function Threads({
 
         <section className="forum-member-card" aria-label="你的會員身分">
           <div className="forum-member-card__head">
-            <Avatar name={myName} size="md" />
+            <Avatar name={myName} picture={account.avatar} size="md" />
             <div className="forum-member-card__info">
               <strong>{myName}</strong>
               <span className="forum-member-card__badge">
@@ -639,6 +639,7 @@ function FeedCard({
       <header className="feed-card__header">
         <Avatar
           name={thread.displayName}
+          picture={thread.avatar}
           anonymous={thread.anonymous}
           ai={thread.ai}
           size="md"
@@ -727,6 +728,7 @@ function FeedCard({
         <div className="feed-card__latest">
           <Avatar
             name={latest.displayName}
+            picture={latest.avatar}
             anonymous={latest.anonymous}
             ai={latest.ai}
             size="xs"
@@ -973,7 +975,12 @@ function NewThreadForm({
     <div className="split">
       <div className="forum-composer-card">
         <div className="forum-composer-card__author">
-          <Avatar name={displayName} anonymous={anonymous} size="md" />
+          <Avatar
+            name={displayName}
+            picture={account.avatar}
+            anonymous={anonymous}
+            size="md"
+          />
           <div>
             <strong>{anonymous ? "匿名醫師" : displayName}</strong>
             <span className="note">
@@ -1427,7 +1434,12 @@ function ReplyForm({
   return (
     <form className="comment-form reply-composer" onSubmit={submit} noValidate>
       <div className="reply-composer__head">
-        <Avatar name={displayName} anonymous={anonymous} size="sm" />
+        <Avatar
+          name={displayName}
+          picture={account.avatar}
+          anonymous={anonymous}
+          size="sm"
+        />
         <h3>回覆</h3>
       </div>
       <label htmlFor="reply-body">你的回覆</label>
@@ -1739,6 +1751,7 @@ function PostItem({
         <header className="feed-card__header">
           <Avatar
             name={post.displayName}
+            picture={post.avatar}
             anonymous={post.anonymous}
             ai={post.ai}
             size="md"
@@ -1779,6 +1792,7 @@ function PostItem({
       <div className="reply-bubble__row">
         <Avatar
           name={post.displayName}
+          picture={post.avatar}
           anonymous={post.anonymous}
           ai={post.ai}
           size="sm"

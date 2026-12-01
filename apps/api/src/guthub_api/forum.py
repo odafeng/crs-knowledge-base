@@ -50,7 +50,7 @@ TITLE_MAX = 120
 NOT_FOUND = HTTPException(status_code=404, detail="Not found")
 #: Columns of a post aliased `v` in app.visible_forum_posts, as the member `%(me)s` sees it.
 POST_COLUMNS = (
-    "v.id, v.thread_id, v.body, v.anonymous, v.display_name, v.created_at, v.updated_at, v.ai,"
+    "v.id, v.thread_id, v.body, v.anonymous, v.display_name, v.created_at, v.updated_at, v.ai, v.avatar_key,"
     " (select count(*) from app.forum_post_likes l where l.post_id = v.id) as like_count,"
     " exists (select 1 from app.forum_post_likes l where l.post_id = v.id and l.account_id = %(me)s) as liked,"
     # The private author column is compared with the reader's own ID and never returned.
@@ -62,7 +62,7 @@ PAPER_LINK = "(select pp.id from app.public_papers pp where pp.id = v.paper_id) 
 THREAD_SUMMARY = (
     "select v.id, v.title, v.body, v.topic_key, "
     + PAPER_LINK
-    + ", v.anonymous, v.display_name, v.created_at, v.pinned_at, v.ai,"
+    + ", v.anonymous, v.display_name, v.created_at, v.pinned_at, v.ai, v.avatar_key,"
     " (select count(*) from app.visible_forum_posts r where r.thread_id = v.id) as reply_count,"
     " (select max(r.created_at) from app.visible_forum_posts r where r.thread_id = v.id) as last_reply_at,"
     " (select count(*) from app.forum_post_likes l where l.post_id = v.id) as like_count,"
@@ -70,10 +70,10 @@ THREAD_SUMMARY = (
     " exists (select 1 from app.forum_posts o where o.id = v.id and o.author_id = %(me)s) as mine,"
     " lr.body as latest_reply_body, lr.anonymous as latest_reply_anonymous,"
     " lr.display_name as latest_reply_display_name, lr.created_at as latest_reply_created_at,"
-    " lr.ai as latest_reply_ai"
+    " lr.ai as latest_reply_ai, lr.avatar_key as latest_reply_avatar_key"
     " from app.visible_forum_posts v"
     " left join lateral ("
-    "   select r.body, r.anonymous, r.display_name, r.created_at, r.ai"
+    "   select r.body, r.anonymous, r.display_name, r.created_at, r.ai, r.avatar_key"
     "   from app.visible_forum_posts r where r.thread_id = v.id"
     "   order by r.created_at desc, r.id desc limit 1"
     " ) lr on true"
@@ -167,6 +167,11 @@ def _uuid(value: str) -> UUID:
         raise NOT_FOUND from exc
 
 
+def _avatar(key: Any) -> dict[str, str]:
+    """A signed post's picture key (D6); app.visible_forum_posts leaves it null for anonymous and AI posts."""
+    return {"avatar": str(key)} if key else {}
+
+
 def _post(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": str(row["id"]),
@@ -174,6 +179,7 @@ def _post(row: dict[str, Any]) -> dict[str, Any]:
         "body": row["body"],
         "anonymous": row["anonymous"],
         "displayName": row["display_name"],
+        **_avatar(row.get("avatar_key")),
         "createdAt": _iso(row["created_at"]),
         "updatedAt": _iso(row["updated_at"]),
         "likeCount": row["like_count"],
@@ -206,6 +212,7 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
             "bodyPreview": _preview(row["latest_reply_body"], 160),
             "anonymous": row["latest_reply_anonymous"],
             "displayName": row["latest_reply_display_name"],
+            **_avatar(row.get("latest_reply_avatar_key")),
             "createdAt": _iso(row["latest_reply_created_at"]),
             "ai": row["latest_reply_ai"],
         }
@@ -220,6 +227,7 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
         "paperId": row["paper_id"],
         "anonymous": row["anonymous"],
         "displayName": row["display_name"],
+        **_avatar(row.get("avatar_key")),
         "createdAt": _iso(row["created_at"]),
         "replyCount": row["reply_count"],
         "lastReplyAt": _iso(row["last_reply_at"]) if row["last_reply_at"] else None,

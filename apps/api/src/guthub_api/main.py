@@ -6,6 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from guthub_api.accounts import router as accounts_router
 from guthub_api.auth import TokenVerifier
+from guthub_api.avatars import anthropic_check, google_picture
+from guthub_api.avatars import router as avatars_router
 from guthub_api.comments import router as comments_router
 from guthub_api.content import router as content_router
 from guthub_api.content_requests import router as content_requests_router
@@ -57,6 +59,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.embed = voyage(voyage_key.get_secret_value()) if voyage_key else None
     app.state.search_limiter = PerMinute(app.state.settings.search_per_minute)
     app.state.feedback_limiter = PerMinute(app.state.settings.feedback_per_minute)
+    anthropic_key = app.state.settings.anthropic_api_key
+    app.state.avatar_check = anthropic_check(anthropic_key.get_secret_value()) if anthropic_key else None
+    app.state.google_picture = google_picture  # tests replace both with stand-ins
     app.state.resend_base = RESEND_API  # tests point it at a local stand-in
     app.state.line_base = LINE_API
     if app.state.settings.writes_paused:
@@ -113,6 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(forum_router, prefix=API_PREFIX)
     app.include_router(feedback_router, prefix=API_PREFIX)
     app.include_router(line_webhook_router, prefix=API_PREFIX)
+    app.include_router(avatars_router, prefix=API_PREFIX)
     return app
 
 

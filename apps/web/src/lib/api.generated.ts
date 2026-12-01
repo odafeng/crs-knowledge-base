@@ -1158,10 +1158,79 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/avatar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the reader's picture (D6). The API crops it to a 256 px square WebP without metadata and stores it only if a vision check allows it.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. 422 for a file that is not a readable JPEG, PNG or WebP of at most 2 MB, or a picture the check refuses; 409 before a display name is chosen; 503 when no check is configured, so an unchecked picture is never stored.
+         */
+        put: operations["uploadAvatar"];
+        post?: never;
+        /**
+         * Remove the reader's picture; the initials show again.
+         * @description Requires a verified session. Set Cache-Control: private, no-store.
+         */
+        delete: operations["removeAvatar"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/avatar/google": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Use the picture of the reader's Google sign-in, processed and checked like an upload (D6).
+         * @description Requires a verified session. Set Cache-Control: private, no-store. 409 when the session is not a Google sign-in with a picture.
+         */
+        post: operations["useGoogleAvatar"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/avatars/{avatarKey}.webp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A member's picture by its public key; the key changes with every new picture.
+         * @description Set Cache-Control: public, max-age=31536000, immutable.
+         */
+        get: operations["getAvatar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AvatarSet: {
+            /** Format: uuid */
+            avatar: string;
+        };
+        GooglePictureRequest: Record<string, never>;
         /** @description LINE's webhook payload; only follow and unfollow events are used. */
         LineWebhookBody: {
             events?: Record<string, never>[];
@@ -1551,6 +1620,11 @@ export interface components {
             /** @description Public name chosen by the reader (ADR-0017); never taken from Google or the email address. */
             displayName: string | null;
             isAdmin: boolean;
+            /**
+             * Format: uuid
+             * @description Key of the reader's own picture (D6), served at /avatars/{key}.webp; absent without one.
+             */
+            avatar?: string;
         };
         PushEndpoint: {
             /** @description The browser vendor's push service URL from PushSubscription.toJSON(). */
@@ -1766,6 +1840,11 @@ export interface components {
             body: string;
             anonymous: boolean;
             displayName: string | null;
+            /**
+             * Format: uuid
+             * @description Key of the author's picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.
+             */
+            avatar?: string;
             /** Format: date-time */
             createdAt: string;
             /** Format: date-time */
@@ -1787,6 +1866,11 @@ export interface components {
             body: string;
             anonymous: boolean;
             displayName: string | null;
+            /**
+             * Format: uuid
+             * @description Key of the author's picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.
+             */
+            avatar?: string;
             /** Format: date-time */
             createdAt: string;
             /** Format: date-time */
@@ -1811,6 +1895,11 @@ export interface components {
             bodyPreview: string;
             anonymous: boolean;
             displayName: string | null;
+            /**
+             * Format: uuid
+             * @description Key of the author's picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.
+             */
+            avatar?: string;
             /** Format: date-time */
             createdAt: string;
             ai: boolean;
@@ -1824,6 +1913,11 @@ export interface components {
             paperId: string | null;
             anonymous: boolean;
             displayName: string | null;
+            /**
+             * Format: uuid
+             * @description Key of the author's picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.
+             */
+            avatar?: string;
             /** Format: date-time */
             createdAt: string;
             replyCount: number;
@@ -4040,6 +4134,110 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    uploadAvatar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "image/jpeg": string;
+                "image/png": string;
+                "image/webp": string;
+            };
+        };
+        responses: {
+            /** @description Stored; the new key replaces any earlier picture. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AvatarSet"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    removeAvatar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed, or there was none. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    useGoogleAvatar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GooglePictureRequest"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AvatarSet"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    getAvatar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                avatarKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The picture. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/webp": string;
+                };
+            };
+            404: components["responses"]["NotFound"];
             422: components["responses"]["InvalidRequest"];
             503: components["responses"]["Unavailable"];
         };
