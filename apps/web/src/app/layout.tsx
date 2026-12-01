@@ -2,8 +2,10 @@ import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import { DisplaySettings } from "@/components/display-settings";
 import { OfflineReading } from "@/components/offline-reading";
+import { SiteAnalytics } from "@/components/site-analytics";
 import { SiteHeader } from "@/components/site-header";
 import { TabBar } from "@/components/site-nav";
+import { analyticsEnabled } from "@/lib/analytics";
 import { PREFS_SCRIPT } from "@/lib/prefs";
 import { DESCRIPTION, robots, SITE_NAME, TAGLINE } from "@/lib/seo";
 import "./globals.css";
@@ -73,6 +75,7 @@ export default function RootLayout({
         </footer>
         <TabBar />
         <OfflineReading />
+        {analyticsEnabled() && <SiteAnalytics />}
       </body>
     </html>
   );
