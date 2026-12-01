@@ -11,6 +11,7 @@ from guthub_api.content import router as content_router
 from guthub_api.content_requests import router as content_requests_router
 from guthub_api.daily import router as daily_router
 from guthub_api.db import open_pool
+from guthub_api.digest import RESEND_API
 from guthub_api.errors import error_response, install_error_handling
 from guthub_api.feedback import router as feedback_router
 from guthub_api.follows import router as follows_router
@@ -54,6 +55,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.embed = voyage(voyage_key.get_secret_value()) if voyage_key else None
     app.state.search_limiter = PerMinute(app.state.settings.search_per_minute)
     app.state.feedback_limiter = PerMinute(app.state.settings.feedback_per_minute)
+    app.state.resend_base = RESEND_API  # tests point it at a local stand-in
     if app.state.settings.writes_paused:
         # Registered first so request IDs and CORS wrap it; the check sits here, not in each route, so a new write
         # route cannot miss it. Retry-After tells the web app this is planned maintenance, not an outage.

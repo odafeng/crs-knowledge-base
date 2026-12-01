@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     # the site, so a flood can neither fill the table nor the maintainer's inbox (429 beyond either).
     feedback_per_minute: int = Field(default=3, ge=1)
     feedback_daily_limit: int = Field(default=100, ge=1)
+    # Messages per Taiwan day mailed to the maintainers the moment they arrive; the rest wait for the 07:30 email. Resend
+    # sends at most 100 emails a day on our plan, sign-in links included, so a flood must not use them up.
+    feedback_instant_limit: int = Field(default=10, ge=0)
 
     @model_validator(mode="after")
     def deployed_environments_need_a_database(self) -> Self:

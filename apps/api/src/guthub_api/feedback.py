@@ -5,18 +5,20 @@ Nothing else is stored: no account, no IP address. Abuse is bounded three ways: 
 (a filled one is answered like a success and dropped), messages per client per minute on each instance (429), and
 messages per Taiwan day across the site (429), counted in the database so it holds across instances.
 
-Admins list, mark handled and delete messages. The daily comment-digest job mails the messages that arrived since the
-last mail to every admin account (send_feedback_digest), each message once.
+Admins list, mark handled and delete messages. Each message is mailed to every admin account once: at once when it
+arrives (notify_now, after the answer is sent, up to FEEDBACK_INSTANT_LIMIT a day), otherwise by the daily
+comment-digest job (send_feedback_digest). A failed instant mail leaves the message for the digest.
 """
 
 import hashlib
 import html
+import logging
 from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request, Response
 from psycopg.rows import dict_row
 from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
@@ -29,6 +31,7 @@ from guthub_api.digest import RESEND_API, SENDER, _send
 from guthub_api.semantic import client_key
 
 router = APIRouter()
+logger = logging.getLogger("guthub_api.feedback")
 
 type Db = Annotated[Conn, Depends(get_conn)]
 type Admin = Annotated[User, Depends(require_admin)]
@@ -76,7 +79,9 @@ def _item(row: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.post("/feedback", status_code=201)
-def send_feedback(body: Feedback, db: Db, request: Request, response: Response) -> dict[str, str]:
+def send_feedback(
+    body: Feedback, db: Db, request: Request, response: Response, background: BackgroundTasks
+) -> dict[str, str]:
     response.headers["Cache-Control"] = "no-store"
     if body.website:
         return {"status": "received"}
@@ -92,11 +97,52 @@ def send_feedback(body: Feedback, db: Db, request: Request, response: Response) 
         ).fetchone()
         if today is not None and today["n"] >= settings.feedback_daily_limit:
             raise HTTPException(status_code=429, detail="Too many messages today; try again tomorrow")
-        db.execute(
-            "insert into app.feedback (message, email, page) values (%s, %s, %s)",
+        row = db.execute(
+            "insert into app.feedback (message, email, page) values (%s, %s, %s) returning id",
             (body.message, body.email or None, body.page),
-        )
+        ).fetchone()
+    assert row is not None
+    if settings.resend_api_key is not None and settings.feedback_instant_limit > 0:
+        # After the answer, so a slow mail service never slows the reader down.
+        background.add_task(notify_now, request.app, row["id"])
     return {"status": "received"}
+
+
+def notify_now(app: Any, feedback_id: UUID) -> None:
+    """Mail one new message to the admins, unless today's instant mails are used up. Never raises: the message is
+    stored either way, and anything not mailed here goes out with the next daily email."""
+    settings = app.state.settings
+    try:
+        with app.state.pool.connection() as conn, conn.transaction():
+            # One at a time across instances, so the daily count cannot be passed by two at once.
+            conn.execute("select pg_advisory_xact_lock(hashtext('app.feedback.instant'))")
+            sent = conn.execute(
+                "select count(*) as n from app.feedback where notified_by = 'instant'"
+                " and (notified_at at time zone 'Asia/Taipei')::date = (now() at time zone 'Asia/Taipei')::date"
+            ).fetchone()
+            if sent is not None and sent["n"] >= settings.feedback_instant_limit:
+                return
+            row = conn.execute(
+                "select id, message, email, page, created_at from app.feedback where id = %s and notified_at is null",
+                (feedback_id,),
+            ).fetchone()
+            recipients = [r["email"] for r in conn.execute("select email from app.feedback_recipients()").fetchall()]
+            if row is None or not recipients:
+                return
+            status = _send(
+                app.state.resend_base,
+                settings.resend_api_key.get_secret_value(),
+                f"feedback/{feedback_id}",
+                render_feedback([row], recipients, settings.site_origin),
+            )
+            if status != 200:
+                logger.warning("feedback mail not sent", extra={"status": status})
+                return
+            conn.execute(
+                "update app.feedback set notified_at = now(), notified_by = 'instant' where id = %s", (feedback_id,)
+            )
+    except Exception:
+        logger.exception("feedback mail failed")
 
 
 @router.get("/admin/feedback")
@@ -134,7 +180,7 @@ def delete_feedback(feedback_id: FeedbackId, admin: Admin, db: Db, response: Res
 
 def render_feedback(rows: list[dict[str, Any]], to: list[str], origin: str) -> dict[str, Any]:
     """One email listing the new messages, oldest first. A reader's own words are escaped, never rendered as HTML."""
-    subject = f"GutHub｜{len(rows)} 則新的意見反應"
+    subject = "GutHub｜新的意見反應" if len(rows) == 1 else f"GutHub｜{len(rows)} 則新的意見反應"
     text: list[str] = []
     items = []
     for row in rows:
@@ -178,5 +224,8 @@ def send_feedback_digest(url: str, origin: str, api_key: str | None, base: str =
         status = _send(base, api_key, f"feedback-digest/{key}", render_feedback(rows, recipients, origin))
         if status != 200:
             return {"status": "failed", "messages": len(rows), "httpStatus": status}
-        cur.execute("update app.feedback set notified_at = %s where id = any(%s)", (datetime.now(TAIPEI), ids))
+        cur.execute(
+            "update app.feedback set notified_at = %s, notified_by = 'digest' where id = any(%s)",
+            (datetime.now(TAIPEI), ids),
+        )
         return {"status": "sent", "messages": len(rows), "recipients": len(recipients)}
