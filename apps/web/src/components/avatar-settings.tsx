@@ -56,6 +56,7 @@ export function AvatarSettings({ account }: { account: SignedIn }) {
             ref={input}
             id="avatar-file"
             type="file"
+            aria-label="選擇頭像圖片"
             accept={AVATAR_TYPES.join(",")}
             className="visually-hidden"
             onChange={(event) => {
