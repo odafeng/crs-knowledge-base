@@ -183,7 +183,13 @@ export function UpdatesFilter({
               <li className="entry" key={update.id}>
                 {update.kind === "paper" ? (
                   <p className="eyebrow">
-                    <time dateTime={update.date}>{update.date}</time>
+                    {update.backfill ? (
+                      <span title="為充實專科內容而補收錄，不列為新文獻">
+                        補收錄
+                      </span>
+                    ) : (
+                      <time dateTime={update.date}>{update.date}</time>
+                    )}
                     {topic && (
                       <Link className="eyebrow__topic" href={topicPath(topic)}>
                         {topic.label}

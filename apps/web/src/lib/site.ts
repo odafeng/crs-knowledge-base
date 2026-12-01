@@ -417,12 +417,18 @@ export type Update = {
   title: string;
   summary: string;
   kind: "paper" | "commentary";
+  /** Added to fill a thin specialty (K19): listed after everything dated, labelled instead of dated. */
+  backfill?: boolean;
 };
 
 /** Every paper and journal commentary, newest first; ties go to the more recent trial. A backfilled paper (K19) was
- * listed to fill a thin specialty, not published that day, so it is left out: this list feeds the home page's new
- * papers, the week's count, followed-topic updates, /updates/ and the feeds. Later commentary on it still counts. */
-export function updates(papers: readonly Paper[]): Update[] {
+ * listed to fill a thin specialty, not published that day, so by default it is left out: this list feeds the home
+ * page's new papers, the week's count, followed-topic updates and the feeds. The literature page (/updates/) passes
+ * includeBackfill and lists them after every dated row, newest publication year first. Later commentary always counts. */
+export function updates(
+  papers: readonly Paper[],
+  { includeBackfill = false }: { includeBackfill?: boolean } = {},
+): Update[] {
   const rows: Update[] = papers
     .filter((paper) => !paper.backfill)
     .map((paper) => ({
@@ -445,9 +451,23 @@ export function updates(papers: readonly Paper[]): Update[] {
       });
     }
   }
-  return rows.sort(
+  rows.sort(
     (a, b) => b.date.localeCompare(a.date) || b.paper.year - a.paper.year,
   );
+  if (!includeBackfill) return rows;
+  const backfilled: Update[] = papers
+    .filter((paper) => paper.backfill)
+    .sort((a, b) => b.year - a.year || a.id.localeCompare(b.id))
+    .map((paper) => ({
+      id: `paper/${paper.slug}`,
+      date: publishedAt(paper),
+      paper,
+      title: paperTitle(paper),
+      summary: `${paper.result}。${paper.bottomLine}`,
+      kind: "paper",
+      backfill: true,
+    }));
+  return [...rows, ...backfilled];
 }
 
 const daysBefore = (isoDate: string, days: number) => {

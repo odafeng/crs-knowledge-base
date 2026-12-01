@@ -16,7 +16,8 @@ export const metadata: Metadata = pageMetadata(
 export default async function UpdatesPage() {
   await connection();
   const [papers, topics] = await Promise.all([listPapers(), listTopics()]);
-  const rows = updates(papers);
+  // The literature page lists backfilled papers too, after everything dated (K19).
+  const rows = updates(papers, { includeBackfill: true });
   return (
     <div className="container page">
       <JsonLd
