@@ -1377,9 +1377,7 @@ paths:
       operationId: sendFeedback
       summary: A reader's message to the maintainer from the home page (G15); the email address is optional and only
         for a reply.
-      security:
-      - {}
-      - BearerAuth: []
+      security: []
       requestBody:
         required: true
         content:
