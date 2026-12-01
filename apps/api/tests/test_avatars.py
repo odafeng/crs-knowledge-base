@@ -180,3 +180,38 @@ def test_deleting_the_account_deletes_the_picture(client: TestClient, members: l
     with psycopg.connect(DB_URL, autocommit=True) as conn:
         conn.execute("delete from app.accounts where id = %s", (members[1],))
         assert conn.execute("select count(*) from app.avatars where key = %s", (key,)).fetchone() == (0,)
+
+
+def test_marking_the_account_deleted_removes_the_picture_at_once(client: TestClient, members: list[uuid.UUID]) -> None:
+    key = upload(client, members[1], jpeg()).json()["avatar"]
+    assert DB_URL
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        conn.execute("update app.accounts set deleted_at = now() where id = %s", (members[1],))
+        assert conn.execute("select count(*) from app.avatars where key = %s", (key,)).fetchone() == (0,)
+    assert client.get(f"{API_PREFIX}/avatars/{key}.webp").status_code == 404
+
+
+def test_a_huge_canvas_is_refused_before_it_is_decoded(client: TestClient, members: list[uuid.UUID]) -> None:
+    # A tiny PNG claiming 6000 x 6000 pixels: the header alone is enough to refuse it.
+    image = Image.new("1", (6000, 6000))
+    out = io.BytesIO()
+    image.save(out, "PNG", optimize=True)
+    assert len(out.getvalue()) < 2 * 1024 * 1024
+    assert upload(client, members[0], out.getvalue(), "image/png").status_code == 422
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://lh3.googleusercontent.com/a/photo",
+        "https://evil.example/a.jpg",
+        "https://lh3.googleusercontent.com.evil.example/a",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://lh3.googleusercontent.com:8443/a",
+    ],
+)
+def test_only_googles_picture_host_is_fetched(url: str) -> None:
+    from guthub_api.avatars import google_picture
+
+    with pytest.raises(ValueError):
+        google_picture(url)

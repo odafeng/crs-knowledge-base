@@ -15,8 +15,10 @@ import base64
 import io
 import json
 import logging
+import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections.abc import Callable
 from typing import Annotated, Any
 from uuid import UUID
@@ -39,8 +41,9 @@ type Check = Callable[[bytes], tuple[bool, str]]
 MAX_UPLOAD = 2 * 1024 * 1024
 SIZE = 256
 TYPES = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
-MAX_PIXELS = 40_000_000  # refuse decompression bombs before decoding
-GOOGLE_HOSTS = (".googleusercontent.com",)
+MAX_PIXELS = 25_000_000  # checked from the header, before any pixel is decoded
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+GOOGLE_HOST = "lh3.googleusercontent.com"
 MODEL = "claude-haiku-5-5"
 SCHEMA = {
     "type": "object",
@@ -61,14 +64,19 @@ class GooglePicture(BaseModel):
 
 def processed(raw: bytes) -> bytes:
     """A 256 px square WebP from an uploaded picture, with no metadata. Raises ValueError for anything unusable."""
-    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     try:
-        with Image.open(io.BytesIO(raw)) as image:
-            if image.format not in TYPES.values():
-                raise ValueError("unsupported format")
+        with warnings.catch_warnings():
+            # Pillow only warns between MAX_IMAGE_PIXELS and twice that; treat the warning as a refusal too.
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            image = Image.open(io.BytesIO(raw))
+        with image:
+            width, height = image.size
+            if image.format not in TYPES.values() or width * height > MAX_PIXELS:
+                raise ValueError("unsupported or oversized picture")
+            image.draft("RGB", (SIZE * 2, SIZE * 2))  # JPEG: decode at reduced scale; others ignore it
             image.load()
             square = ImageOps.fit(ImageOps.exif_transpose(image).convert("RGB"), (SIZE, SIZE), Image.Resampling.LANCZOS)
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
+    except (UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning, OSError) as error:
         raise ValueError("not a readable picture") from error
     out = io.BytesIO()
     square.save(out, "WEBP", quality=82, method=6)
@@ -160,11 +168,20 @@ def _upload(request: Request, db: Db, user_id: UUID, raw: bytes) -> dict[str, st
     return _store(request, db, user_id, raw, "upload")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        raise urllib.error.HTTPError(args[0].full_url, 400, "redirect refused", args[3], None)
+
+
 def google_picture(url: str) -> bytes:
+    """Google's picture for the session. The URL comes from user_metadata, which a member can edit, so it is held to
+    Google's picture host exactly, over HTTPS, with no redirects: at worst a member fetches another Google picture,
+    which is then checked like any upload."""
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not (parsed.hostname or "").endswith(GOOGLE_HOSTS):
+    if parsed.scheme != "https" or parsed.hostname != GOOGLE_HOST or parsed.port not in (None, 443):
         raise ValueError("not a Google profile picture")
-    with urllib.request.urlopen(urllib.request.Request(url), timeout=10) as answer:
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(urllib.request.Request(url), timeout=10) as answer:
         data = answer.read(MAX_UPLOAD + 1)
     if len(data) > MAX_UPLOAD:
         raise ValueError("too large")
@@ -193,7 +210,11 @@ def remove_avatar(user: SignedIn, db: Db, response: Response) -> None:
 
 @router.get("/avatars/{key}.webp")
 def avatar_image(key: Annotated[UUID, Path()], db: Db) -> Response:
-    row = db.execute("select image from app.avatars where key = %s", (key,)).fetchone()
+    row = db.execute(
+        "select v.image from app.avatars v join app.accounts a on a.id = v.account_id"
+        " where v.key = %s and a.deleted_at is null",
+        (key,),
+    ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Picture not found")
     return Response(
