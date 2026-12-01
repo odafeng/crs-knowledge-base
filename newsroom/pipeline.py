@@ -448,13 +448,18 @@ def record_run(
     )
 
 
+# PDFs are parsed only from the NHI drug list host: a PDF anywhere else could be built to inflate in the parser.
+PDF_HOSTS = frozenset({"info.nhi.gov.tw"})
+MAX_PDF_TEXT_CHARS = 200_000
+
+
 def default_fetcher(url: str) -> bytes:
     body = fetch_primary_source(url)
-    if body.startswith(b"%PDF-"):
+    if body.startswith(b"%PDF-") and urllib.parse.urlparse(url).hostname in PDF_HOSTS:
         # NHI rule chapters are PDFs; the draft and the gate both work on their text.
         from nhi_rules import pdf_text
 
-        return pdf_text(body).encode("utf-8")
+        return pdf_text(body)[:MAX_PDF_TEXT_CHARS].encode("utf-8")
     return body
 
 

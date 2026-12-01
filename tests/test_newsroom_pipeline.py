@@ -450,5 +450,7 @@ def test_a_pdf_source_is_drafted_from_its_text(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(pipeline, "fetch_primary_source", lambda url: b"%PDF-1.7 binary")
     monkeypatch.setattr(nhi_rules, "pdf_text", lambda body: "9.69 免疫檢查點抑制劑 大腸直腸癌")
     assert pipeline.default_fetcher("https://info.nhi.gov.tw/x.pdf").decode() == "9.69 免疫檢查點抑制劑 大腸直腸癌"
+    # A PDF from any other host is never handed to the PDF parser.
+    assert pipeline.default_fetcher("https://example.org/x.pdf") == b"%PDF-1.7 binary"
     monkeypatch.setattr(pipeline, "fetch_primary_source", lambda url: b"<html>page</html>")
     assert pipeline.default_fetcher("https://example.org/") == b"<html>page</html>"
