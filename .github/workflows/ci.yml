@@ -231,6 +231,9 @@ jobs:
       - name: Web Push subscribe, notification and unsubscribe (no push service)
         run: node tools/next-push.js "http://127.0.0.1:$WEB_PORT"
 
+      - name: Home-page feedback
+        run: node tools/next-feedback.js "http://127.0.0.1:$WEB_PORT"
+
       - name: Reader discussion on paper pages
         run: node tools/next-comments.js "http://127.0.0.1:$WEB_PORT" "http://127.0.0.1:$API_PORT/api/v1"
 

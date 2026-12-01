@@ -5,7 +5,7 @@ import { pageJsonLd, pageMetadata } from "@/lib/seo";
 import { HOME } from "@/lib/site";
 
 // Every statement here must match what the code does (C6 #110); update this page in the same change as the code.
-const UPDATED = "2026-11-20";
+const UPDATED = "2026-12-01";
 const CONTACT = "privacy@guthub.tw";
 const TITLE = "隱私權政策";
 const DESCRIPTION =
@@ -123,6 +123,14 @@ export default function PrivacyPage() {
           </li>
         </ul>
 
+        <h2>意見反應</h2>
+        <p>
+          首頁的意見反應不需要登入。我們只保存你寫的內容、送出時所在的頁面，以及你選填的電子信箱；不保存帳號、IP
+          位址或瀏覽器資訊。信箱只用來回覆你。每天早上，前一天收到的意見會寄到維護者的信箱（透過
+          Resend）。
+          意見會保存到維護者刪除為止；想刪除自己送出的意見，請來信告訴我們大約的送出時間與內容。
+        </p>
+
         <h2>使用統計</h2>
         <p>
           我們不裝分析工具。維護者只看得到每週的彙總數字：當週有留言、按讚或檢舉的帳號數，以及新帳號、留言與讚的數量。
@@ -138,14 +146,17 @@ export default function PrivacyPage() {
         <h2>資料存放在哪裡</h2>
         <ul>
           <li>
-            Supabase（資料庫與登入，東京區域）：帳號、顯示名稱、留言、論壇貼文、按讚、檢舉與審核紀錄。
+            Supabase（資料庫與登入，東京區域）：帳號、顯示名稱、留言、論壇貼文、按讚、檢舉、審核紀錄與意見反應。
           </li>
           <li>
             Google Cloud（東京區域）：處理留言與帳號請求的 API
             程式，以及文獻整理排程。
           </li>
           <li>Vercel：網站頁面的主機。</li>
-          <li>Resend：寄送 Email 登入連結與追蹤文獻的每日留言通知。</li>
+          <li>
+            Resend：寄送 Email
+            登入連結、追蹤文獻的每日留言通知，以及寄給維護者的意見反應通知。
+          </li>
           <li>
             瀏覽器的推播服務（依你的瀏覽器，是 Google、Mozilla、Apple 或
             Microsoft）：轉送加密過的新消息通知，只在你開啟推播時使用。

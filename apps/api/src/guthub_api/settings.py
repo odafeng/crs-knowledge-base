@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     search_min_score: float = Field(default=0.35, ge=0, le=1)
     # Searches per client address per minute on one instance (429 beyond).
     search_per_minute: int = Field(default=20, ge=1)
+    # Home-page feedback (G15 #350): messages per client address per minute on one instance, and per Taiwan day across
+    # the site, so a flood can neither fill the table nor the maintainer's inbox (429 beyond either).
+    feedback_per_minute: int = Field(default=3, ge=1)
+    feedback_daily_limit: int = Field(default=100, ge=1)
 
     @model_validator(mode="after")
     def deployed_environments_need_a_database(self) -> Self:
