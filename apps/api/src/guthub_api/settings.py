@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # LINE daily broadcast (G3 #114): the GutHub official account's Messaging API channel access token (Secret Manager),
     # and the site origin the message links to.
     line_channel_access_token: SecretStr | None = None
+    # Who follows the account (G17): the channel secret that signs LINE's webhook calls (Secret Manager
+    # line-channel-secret). Unset: the webhook answers 503 and nothing is recorded.
+    line_channel_secret: SecretStr | None = None
     site_origin: str = "https://guthub.tw"
     # Daily comment digest email (G8 #119): the Resend API key for the guthub.tw sending domain (Secret Manager).
     resend_api_key: SecretStr | None = None
