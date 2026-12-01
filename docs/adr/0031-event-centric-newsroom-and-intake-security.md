@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-11-27 維護者確認；[N0 #281](https://github.com/odafeng/crs-knowledge-base/issues/281)、[Job M · GutHub Newsroom 每日情報](https://github.com/odafeng/crs-knowledge-base/milestone/12)）。沿用 [ADR-0013](0013-gated-auto-publish.md) 事實查核原則、[ADR-0021](0021-single-content-writer-and-cutover.md) 單一內容寫入端、[ADR-0022](0022-engagement-and-gated-forum.md) LINE 每日推播與回訪原則、[ADR-0023](0023-web-push-through-the-api.md) Web Push 機制，並依賴 [ADR-0030](0030-specialty-taxonomy-and-topic-registry.md) 八大專科分類。風險分級的人工審核、Pilot 全人工審核與 `/admin/review/` 審核介面已由 [ADR-0034](0034-newsroom-ai-only-approval.md) 改為 event gate 自動核准（2026-11-29）。原站對雲端 IP 回 401/403 時，主要來源改以 Wayback Machine 存檔驗證，見 [ADR-0036](0036-archived-copy-for-blocked-sources.md)（2026-11-30）。
+Accepted（2026-11-27 維護者確認；[N0 #281](https://github.com/odafeng/crs-knowledge-base/issues/281)、[Job M · GutHub Newsroom 每日情報](https://github.com/odafeng/crs-knowledge-base/milestone/12)）。沿用 [ADR-0013](0013-gated-auto-publish.md) 事實查核原則、[ADR-0021](0021-single-content-writer-and-cutover.md) 單一內容寫入端、[ADR-0022](0022-engagement-and-gated-forum.md) LINE 每日推播與回訪原則、[ADR-0023](0023-web-push-through-the-api.md) Web Push 機制，並依賴 [ADR-0030](0030-specialty-taxonomy-and-topic-registry.md) 八大專科分類。風險分級的人工審核、Pilot 全人工審核與 `/admin/review/` 審核介面已由 [ADR-0034](0034-newsroom-ai-only-approval.md) 改為 event gate 自動核准（2026-11-29）。原站對雲端 IP 回 401/403 時，主要來源改以 Wayback Machine 存檔驗證，見 [ADR-0036](0036-archived-copy-for-blocked-sources.md)（2026-11-30）。§3 直接來源的接線、首次輪詢基準與健保改版新聞見 [ADR-0038](0038-direct-sources-in-the-newsroom.md)（2026-12-01）。
 
 ## Context
 

@@ -236,6 +236,71 @@ def write(conn: Any, updates: list[Card]) -> int:
     return written
 
 
+STATUS_WORDS = {"covered": "給付", "conditional": "有條件給付", "none": "不給付", "unknown": "未確認"}
+
+
+def news_candidate(
+    conn: Any, chapter: str, current: tuple[str, str], before: list[Card], updates: list[Card], today: date
+) -> str | None:
+    """Queue a Newsroom candidate for a coverage change the cards just took (N15 #345). A version that only moved the
+    PDF link and check date is not news. The Newsroom drafts it from the PDF text on its next run."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from newsroom.sources import canonicalize_url, make_dedup_key, sync_source_registry
+
+    old = {(topic, row["regimen"]): row for topic, row in before}
+    changes = [
+        row
+        for topic, row in updates
+        if (prev := old.get((topic, row["regimen"]))) is not None
+        and (prev.get("nhi"), prev.get("nhiClause")) != (row.get("nhi"), row.get("nhiClause"))
+    ]
+    if not changes:
+        return None
+    version, link = current
+    effective = f"{version[:4]}-{version[4:6]}-{version[6:]}"
+    what = "、".join(f"{row['regimen']}改為{STATUS_WORDS.get(row['nhi'], row['nhi'])}" for row in changes)
+    canon = canonicalize_url(link)
+    key = make_dedup_key(canonical_url=canon, event_type="regulatory", milestone_stage="nhi_clause_update")
+    with conn.transaction():
+        sync_source_registry(conn)
+        _insert_candidate(conn, chapter, version, key, canon, what, today, effective, changes)
+    return key
+
+
+def _insert_candidate(
+    conn: Any, chapter: str, version: str, key: str, canon: str, what: str, today: date, effective: str,
+    changes: list[dict[str, Any]],
+) -> None:  # fmt: skip
+    from psycopg.types.json import Jsonb
+
+    conn.execute(
+        "insert into app.news_candidates (source_id, external_id, dedup_key, canonical_url, title, event_type,"
+        " published_at, event_date, effective_date, primary_domain_hint, raw_metadata)"
+        " values ('tw-nhi-tfda', %s, %s, %s, %s, 'regulatory', %s, %s, %s, 'colorectal-oncology', %s)"
+        " on conflict (dedup_key) do nothing",
+        (
+            f"nhi:{chapter.rstrip('.')}:{version}",
+            key,
+            canon,
+            f"健保藥品給付規定 {chapter.rstrip('.')}（{nhi_rules.roc(version)} 生效）：{what}"[:500],
+            today,
+            effective,
+            effective,
+            Jsonb(
+                {
+                    "geography": "taiwan",
+                    "evidence_status": "approved",
+                    "source_id": "tw-nhi-tfda",
+                    "clauses": sorted({str(row["nhiClause"]) for row in changes if row.get("nhiClause")}),
+                }
+            ),
+        ),
+    )
+
+
 def anthropic_decider(client: Any) -> Decider:
     """The Paper Watch model, answering in the given JSON schema. A refusal or cut-off answer decides nothing."""
     from config import CLASSIFY_EFFORT, CLASSIFY_MODEL, FALLBACK_BETA

@@ -363,6 +363,13 @@ def card_updater(args: argparse.Namespace) -> Apply:
 
         with psycopg.connect(args.database_url) as conn:
             nhi_auto_update.write(conn, updates)
+            try:
+                # News is a bonus: a failure here must not undo or hide the card update that already committed.
+                summary["newsCandidate"] = nhi_auto_update.news_candidate(
+                    conn, chapter, current, affected, updates, today
+                )
+            except Exception as error:
+                summary["newsCandidateError"] = f"{type(error).__name__}: {error}"[:300]
         print(json.dumps({"autoUpdate": summary}, ensure_ascii=False))
         revalidate_site()
 

@@ -219,3 +219,37 @@ def test_a_version_published_ahead_waits_for_its_effective_day() -> None:
 
     versions = watch.rule_versions(NHI_LIST.encode())
     assert watch.nhi_findings(CARDS, versions, lambda link: TEXT, ahead) == []
+
+
+@pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
+def test_a_coverage_change_is_queued_as_newsroom_news_once() -> None:
+    # N15 #345: the card changes on its own; the Newsroom should say so too.
+    import psycopg
+
+    assert DB_URL
+    rows, _ = plan(answer())
+    with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
+        key = auto.news_candidate(conn, "9.69.", NEW, CARDS, rows, TODAY)
+        assert key and auto.news_candidate(conn, "9.69.", NEW, CARDS, rows, TODAY) == key
+        found = conn.execute(
+            "select count(*), min(title), min(status), min(effective_date::text), min(source_id),"
+            " min(raw_metadata->>'evidence_status') from app.news_candidates where dedup_key = %s",
+            (key,),
+        ).fetchone()
+        assert found == (
+            1,
+            f"健保藥品給付規定 9.69（115/12/1 生效）：{NIVO_IPI}改為有條件給付",
+            "new",
+            "2026-12-01",
+            "tw-nhi-tfda",
+            "approved",
+        )
+
+
+def test_a_version_that_only_moved_the_pdf_is_not_news() -> None:
+    class NoDb:
+        def execute(self, *_: Any) -> None:
+            raise AssertionError("nothing should be written")
+
+    rows, _ = plan(None, cards=CARDS[:1], current=("20260401", PDF.format("20260401")))
+    assert auto.news_candidate(NoDb(), "9.69.", ("20260401", PDF.format("20260401")), CARDS[:1], rows, TODAY) is None

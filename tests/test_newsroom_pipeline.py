@@ -5,6 +5,7 @@ import os
 from datetime import date
 from typing import Any
 
+import newsroom.pipeline as pipeline
 import pytest
 from newsroom.pipeline import event_context, run
 from newsroom.publisher import NewsroomFlags
@@ -312,3 +313,144 @@ def test_a_source_that_cannot_be_fetched_is_logged_with_its_reason() -> None:
         (stopped,) = out["draft"]["rejections"]
         assert stopped["url"] == TRIAL_URL and stopped["status"] == "rejected"
         assert "primary source fetch failed" in stopped["reason"] and "403" in stopped["reason"]
+
+
+TSCRS_OLD = "https://www.crs.org.tw/zh-tw/news/view-131"
+TSCRS_NEW = "https://www.crs.org.tw/zh-tw/news/view-140"
+
+
+def _society(url: str, title: str) -> Any:
+    from newsroom.sources import CandidateEvent, make_dedup_key
+
+    return CandidateEvent(
+        source_id="tw-crs-society",
+        title=title,
+        canonical_url=url,
+        event_type="guideline",
+        milestone_stage="announcement",
+        dedup_key=make_dedup_key(canonical_url=url, event_type="guideline"),
+        published_at="2026-11-28",
+        geography="taiwan",
+    )
+
+
+def _collector(events: list[Any], *, failing: str | None = None):
+    from newsroom.sources import SourceHealth
+
+    def collect():
+        health = [SourceHealth(source_id="tw-crs-society", ok=True, items_collected=len(events),
+                               last_success_at="2026-11-29T00:00:00+00:00")]  # fmt: skip
+        if failing:
+            health.append(SourceHealth(source_id=failing, ok=False, last_error="HTTP 401",
+                                       last_error_at="2026-11-29T00:00:00+00:00"))  # fmt: skip
+        return events, health
+
+    return collect
+
+
+@needs_db
+def test_direct_sources_start_from_a_baseline_and_then_feed_new_items_beside_the_inbox() -> None:
+    # N15 #345: the six direct sources were built but never called; every candidate came from the inbox.
+    factory, calls = _caller(_draft())
+    flags = NewsroomFlags(collect_enabled=True, draft_enabled=False)
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("update app.news_source_registry set last_success_at = null, last_error = null")
+        first = run(
+            conn,
+            flags=flags,
+            today=TODAY,
+            poll=lambda: [],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=factory,
+            collect=_collector([_society(TSCRS_OLD, "大腸直腸外科醫學會年會")], failing="fda-oncology"),
+        )
+        # The first poll lists what was already there: kept as baseline, never drafted.
+        assert first["direct"]["sources"]["tw-crs-society"] == {
+            "ok": True, "items": 1, "new": 0, "baseline": 1, "known": 0,
+        }  # fmt: skip
+        assert first["direct"]["failed"] == ["fda-oncology"]
+        assert first["direct"]["sources"]["fda-oncology"]["error"] == "HTTP 401"
+        assert conn.execute("select last_error from app.news_source_registry where id = 'fda-oncology'").fetchone() == (
+            "HTTP 401",
+        )
+
+        # Later: one new society item, the same old one again, and the inbox citing the new item's URL with a slash.
+        inbox = [{**ITEMS[0], "external_id": "tscrs-140", "canonical_url": TSCRS_NEW + "/", "title": "TSCRS 指引"}]
+        second = run(
+            conn,
+            flags=flags,
+            today=TODAY,
+            poll=lambda: [{"number": 21, "body": _body(inbox, batch_id="b-21"), "author_association": "OWNER"}],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=factory,
+            collect=_collector(
+                [_society(TSCRS_OLD, "大腸直腸外科醫學會年會"), _society(TSCRS_NEW, "大腸直腸癌治療共識")]
+            ),
+        )
+        assert second["intake"]["candidates_inserted"] == 1
+        # Both are known: the old one from the baseline, the new one from the inbox under another spelling.
+        assert second["direct"]["sources"]["tw-crs-society"]["known"] == 2
+        assert second["direct"]["candidates_inserted"] == 0
+
+        third = run(
+            conn,
+            flags=flags,
+            today=TODAY,
+            poll=lambda: [],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=factory,
+            collect=_collector([_society("https://www.crs.org.tw/zh-tw/news/view-141", "直腸癌新指引")]),
+        )
+        assert third["direct"]["candidates_inserted"] == 1
+        row = conn.execute(
+            "select status, source_id, raw_metadata->>'evidence_status', raw_metadata->>'geography'"
+            " from app.news_candidates where canonical_url = 'https://www.crs.org.tw/zh-tw/news/view-141'"
+        ).fetchone()
+        assert row == ("new", "tw-crs-society", "guideline", "taiwan")
+        assert conn.execute(
+            "select status, rejection_reason from app.news_candidates where canonical_url = %s", (TSCRS_OLD,)
+        ).fetchone() == ("rejected", pipeline.BASELINE_REASON)
+        stages = [r[0] for r in conn.execute("select stage from app.news_runs order by started_at")]
+        assert stages.count("collect") == 3
+        assert calls == []
+
+
+@needs_db
+def test_a_source_that_listed_nothing_at_first_still_has_its_next_item_drafted() -> None:
+    factory, _ = _caller(_draft())
+    flags = NewsroomFlags(collect_enabled=True, draft_enabled=False)
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("update app.news_source_registry set last_success_at = null")
+        for events in ([], [_society(TSCRS_NEW, "大腸直腸癌治療共識")]):
+            out = run(conn, flags=flags, today=TODAY, poll=lambda: [], repo="o/inbox", fetcher=_fetcher,
+                      model_caller=factory, collect=_collector(events))  # fmt: skip
+        assert out["direct"]["sources"]["tw-crs-society"]["new"] == 1
+
+
+@needs_db
+def test_direct_sources_that_cannot_start_leave_the_inbox_path_running() -> None:
+    def broken():
+        raise RuntimeError("registry unavailable")
+
+    factory, _ = _caller(_draft())
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        out = run(conn, flags=NewsroomFlags(collect_enabled=True, draft_enabled=False), today=TODAY,
+                  poll=lambda: [{"number": 22, "body": _body(ITEMS[:1], batch_id="b-22"), "author_association": "OWNER"}],
+                  repo="o/inbox", fetcher=_fetcher, model_caller=factory, collect=broken)  # fmt: skip
+        assert out["intake"]["candidates_inserted"] == 1
+        assert out["direct"] == {"error": "RuntimeError: registry unavailable"}
+
+
+def test_a_pdf_source_is_drafted_from_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nhi_rules
+
+    monkeypatch.setattr(pipeline, "fetch_primary_source", lambda url: b"%PDF-1.7 binary")
+    monkeypatch.setattr(nhi_rules, "pdf_text", lambda body: "9.69 免疫檢查點抑制劑 大腸直腸癌")
+    assert pipeline.default_fetcher("https://info.nhi.gov.tw/x.pdf").decode() == "9.69 免疫檢查點抑制劑 大腸直腸癌"
+    # A PDF from any other host is never handed to the PDF parser.
+    assert pipeline.default_fetcher("https://example.org/x.pdf") == b"%PDF-1.7 binary"
+    monkeypatch.setattr(pipeline, "fetch_primary_source", lambda url: b"<html>page</html>")
+    assert pipeline.default_fetcher("https://example.org/") == b"<html>page</html>"
