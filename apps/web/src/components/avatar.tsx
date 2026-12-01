@@ -1,3 +1,4 @@
+import { avatarUrl } from "@/lib/avatar";
 import { authorInitials, avatarTone } from "@/lib/forum";
 import styles from "./avatar.module.css";
 
@@ -21,12 +22,27 @@ export function Avatar({
   anonymous = false,
   ai = false,
   size = "md",
+  picture,
 }: {
   name?: string | null;
   anonymous?: boolean;
   ai?: boolean;
   size?: "xs" | "sm" | "md" | "lg";
+  /** The member's picture key (D6). Ignored on anonymous and AI posts, which always show their badge. */
+  picture?: string | null;
 }) {
+  if (picture && !anonymous && !ai) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element -- served by the API, already 256 px WebP
+      <img
+        className={`${styles.avatar} ${styles.picture} ${SIZE_CLASS[size]}`}
+        src={avatarUrl(picture)}
+        alt=""
+        loading="lazy"
+        decoding="async"
+      />
+    );
+  }
   const initials = authorInitials(name, { anonymous, ai });
   const toneClass = ai
     ? styles.ai

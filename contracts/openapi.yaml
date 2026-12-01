@@ -1499,6 +1499,89 @@ paths:
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
         permission. LINE user ids are never returned.'
       x-required-permission: comments:moderate
+  /me/avatar:
+    put:
+      operationId: uploadAvatar
+      summary: Set the reader's picture (D6). The API crops it to a 256 px square WebP without metadata and stores it
+        only if a vision check allows it.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: {type: string, format: binary, maxLength: 2097152}
+          image/png:
+            schema: {type: string, format: binary, maxLength: 2097152}
+          image/webp:
+            schema: {type: string, format: binary, maxLength: 2097152}
+      responses:
+        '200':
+          description: Stored; the new key replaces any earlier picture.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AvatarSet'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. 422 for a file that is not a
+        readable JPEG, PNG or WebP of at most 2 MB, or a picture the check refuses; 409 before a display name is
+        chosen; 503 when no check is configured, so an unchecked picture is never stored.'
+    delete:
+      operationId: removeAvatar
+      summary: Remove the reader's picture; the initials show again.
+      security:
+      - BearerAuth: []
+      responses:
+        '204': {description: 'Removed, or there was none.'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store.'
+  /me/avatar/google:
+    post:
+      operationId: useGoogleAvatar
+      summary: Use the picture of the reader's Google sign-in, processed and checked like an upload (D6).
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GooglePictureRequest'}
+      responses:
+        '200':
+          description: Stored.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AvatarSet'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. 409 when the session is not a
+        Google sign-in with a picture.'
+  /avatars/{avatarKey}.webp:
+    get:
+      operationId: getAvatar
+      summary: A member's picture by its public key; the key changes with every new picture.
+      security: []
+      parameters:
+      - name: avatarKey
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: The picture.
+          content:
+            image/webp:
+              schema: {type: string, format: binary}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Set Cache-Control: public, max-age=31536000, immutable.'
 components:
   securitySchemes:
     BearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
@@ -1567,6 +1650,16 @@ components:
       required: true
       schema: {$ref: '#/components/schemas/DomainSlug'}
   schemas:
+    AvatarSet:
+      type: object
+      additionalProperties: false
+      required: [avatar]
+      properties:
+        avatar: {type: string, format: uuid}
+    GooglePictureRequest:
+      type: object
+      additionalProperties: false
+      properties: {}
     LineWebhookBody:
       type: object
       description: LINE's webhook payload; only follow and unfollow events are used.
@@ -2177,6 +2270,7 @@ components:
           maxLength: 80
           description: Public name chosen by the reader (ADR-0017); never taken from Google or the email address.
         isAdmin: {type: boolean}
+        avatar: {type: string, format: uuid, description: 'Key of the reader''s own picture (D6), served at /avatars/{key}.webp; absent without one.'}
     PushEndpoint:
       type: object
       additionalProperties: false
@@ -2519,6 +2613,7 @@ components:
         anonymous: {type: boolean}
         displayName:
           type: [string, 'null']
+        avatar: {type: string, format: uuid, description: 'Key of the author''s picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.'}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
         likeCount: {type: integer, minimum: 0, description: Number of members who liked it; who they are is never returned.}
@@ -2533,6 +2628,7 @@ components:
         then:
           properties:
             displayName: {type: 'null'}
+          not: {required: [avatar]}
         else:
           properties:
             displayName: {type: string, minLength: 1}
@@ -2548,6 +2644,7 @@ components:
         anonymous: {type: boolean}
         displayName:
           type: [string, 'null']
+        avatar: {type: string, format: uuid, description: 'Key of the author''s picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.'}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
         likeCount: {type: integer, minimum: 0, description: Number of members who liked it; who they are is never returned.}
@@ -2571,6 +2668,7 @@ components:
         then:
           properties:
             displayName: {type: 'null'}
+          not: {required: [avatar]}
         else:
           properties:
             displayName: {type: string, minLength: 1}
@@ -2583,6 +2681,7 @@ components:
         anonymous: {type: boolean}
         displayName:
           type: [string, 'null']
+        avatar: {type: string, format: uuid, description: 'Key of the author''s picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.'}
         createdAt: {type: string, format: date-time}
         ai: {type: boolean}
       allOf:
@@ -2592,6 +2691,7 @@ components:
         then:
           properties:
             displayName: {type: 'null'}
+          not: {required: [avatar]}
         else:
           properties:
             displayName: {type: string, minLength: 1}
@@ -2614,6 +2714,7 @@ components:
         anonymous: {type: boolean}
         displayName:
           type: [string, 'null']
+        avatar: {type: string, format: uuid, description: 'Key of the author''s picture (D6), served at /avatars/{key}.webp. Only on signed posts; never on anonymous or AI posts.'}
         createdAt: {type: string, format: date-time}
         replyCount: {type: integer, minimum: 0}
         lastReplyAt:
@@ -2635,6 +2736,7 @@ components:
         then:
           properties:
             displayName: {type: 'null'}
+          not: {required: [avatar]}
         else:
           properties:
             displayName: {type: string, minLength: 1}

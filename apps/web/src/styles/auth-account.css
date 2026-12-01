@@ -641,3 +641,21 @@
 .review-queue dt {
   color: var(--ink-3);
 }
+
+/* Profile picture settings (D6) */
+.avatar-settings {
+  margin-block: var(--space-6);
+  display: grid;
+  gap: var(--space-3);
+}
+.avatar-settings__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
+.avatar-settings__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
