@@ -83,6 +83,7 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         terms_reviewed_at="2026-11-27",
         poll_interval_minutes=720,
         trust_tier="tier1",
+        # Not polled here: the regulatory watch job writes a candidate when it applies a new rule version (N15).
         enabled=False,
         default_domains=("colorectal-oncology",),
         geography="taiwan",
@@ -95,19 +96,20 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         terms_reviewed_at="2026-11-27",
         poll_interval_minutes=360,
         trust_tier="tier1",
-        enabled=False,
+        enabled=True,
         default_domains=("colorectal-oncology",),
         geography="us",
     ),
     SourceDefinition(
         id="ascrs-escp",
-        name="ASCRS / ESCP Guidelines & Updates",
+        name="ASCRS News",
         source_type="society",
-        base_url="https://fascrs.org/healthcare-providers/education/clinical-practice-guidelines",
-        terms_reviewed_at="2026-11-27",
+        # The guideline page moved (404 on 2026-12-01); the news page lists new guidelines and statements.
+        base_url="https://fascrs.org/Web/Web/About/News/News.aspx?hkey=42b0d20c-5761-4127-8824-e5c4ca208603",
+        terms_reviewed_at="2026-12-01",
         poll_interval_minutes=720,
         trust_tier="tier1",
-        enabled=False,
+        enabled=True,
         default_domains=("minimally-invasive-surgery", "colorectal-oncology"),
         geography="global",
     ),
@@ -115,11 +117,11 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         id="clinicaltrials-gov",
         name="ClinicalTrials.gov API v2 (CRS)",
         source_type="trial_registry",
-        base_url="https://clinicaltrials.gov/api/v2/studies?query.cond=colorectal+cancer&pageSize=20",
+        base_url="https://clinicaltrials.gov/api/v2/studies?query.cond=colorectal+cancer&sort=LastUpdatePostDate:desc&pageSize=20",
         terms_reviewed_at="2026-11-27",
         poll_interval_minutes=720,
         trust_tier="tier1",
-        enabled=False,
+        enabled=True,
         default_domains=("colorectal-oncology",),
         geography="global",
     ),
@@ -127,11 +129,12 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         id="tw-crs-society",
         name="中華民國大腸直腸外科醫學會（TSCRS）",
         source_type="society",
-        base_url="https://www.crs.org.tw/",
-        terms_reviewed_at="2026-11-27",
+        # The list is drawn by script from data in a page-*.js file; parse_tscrs_news reads it.
+        base_url="https://www.crs.org.tw/zh-tw/news/list",
+        terms_reviewed_at="2026-12-01",
         poll_interval_minutes=720,
         trust_tier="tier1",
-        enabled=False,
+        enabled=True,
         default_domains=("colorectal-oncology", "minimally-invasive-surgery"),
         geography="taiwan",
     ),
@@ -143,7 +146,7 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         terms_reviewed_at="2026-11-27",
         poll_interval_minutes=1440,
         trust_tier="tier1",
-        enabled=False,
+        enabled=True,
         default_domains=("perioperative-care-nutrition", "endoscopy"),
         geography="eu",
     ),
@@ -751,12 +754,79 @@ def parse_society_rss_or_html(
     return deduplicate_events(events)
 
 
+_TSCRS_SCRIPT_RE = re.compile(r'<script[^>]*\bsrc="([^"]*/data/compress/page-[0-9a-f]+\.js)"')
+_TSCRS_DATA_MARK = "listArr=reactive("
+_TSCRS_RELEVANT_RE = re.compile(
+    r"大腸|直腸|結腸|肛|痔|瘻管|內視鏡|機械手臂|達文西|指引|共識|colorectal|colon|rectal|anal|robotic|guideline|consensus",
+    re.IGNORECASE,
+)
+# Relayed government notices (3) and job posts (5) are never colorectal news.
+_TSCRS_SKIPPED_CATEGORIES = frozenset({"3", "5"})
+
+
+def parse_tscrs_news(list_html: bytes, *, base_url: str, fetch: Callable[[str], FetchResult]) -> list[CandidateEvent]:
+    """TSCRS (crs.org.tw) news. The list page draws its items with Vue from an array kept in one of its page-*.js
+    files, so the page itself has no item links; that array is read instead."""
+    html = list_html.decode("utf-8", errors="replace")
+    # The page sets <base href="/zh-tw/">, so its "../data/..." script paths resolve against that, not the page URL.
+    base = m.group(1) if (m := re.search(r'<base\b[^>]*\bhref="([^"]+)"', html)) else ""
+    script_base = urllib.parse.urljoin(base_url, base)
+    items: list[Any] | None = None
+    for src in _TSCRS_SCRIPT_RE.findall(html):
+        script = fetch(urllib.parse.urljoin(script_base, src)).body.decode("utf-8", errors="replace")
+        start = script.find(_TSCRS_DATA_MARK)
+        if start >= 0:
+            items, _ = json.JSONDecoder().raw_decode(script, start + len(_TSCRS_DATA_MARK))
+            break
+    if not isinstance(items, list):
+        raise ValueError("TSCRS news data not found in the list page scripts")
+    events: list[CandidateEvent] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = unescape(str(item.get("name") or item.get("title") or "")).strip()
+        path = str(item.get("thisUrl") or "")
+        if not title or not path.startswith("/") or str(item.get("cat_id")) in _TSCRS_SKIPPED_CATEGORIES:
+            continue
+        if not _TSCRS_RELEVANT_RE.search(title):
+            continue
+        canon = canonicalize_url(urllib.parse.urljoin(base_url, path))
+        date = _parse_iso_date(str(item.get("public_date") or item.get("date") or ""))
+        ev_type = "guideline" if re.search(r"指引|共識|guideline|consensus", title, re.IGNORECASE) else "society"
+        events.append(
+            CandidateEvent(
+                source_id="tw-crs-society",
+                title=title,
+                canonical_url=canon,
+                event_type=ev_type,
+                milestone_stage="announcement",
+                dedup_key=make_dedup_key(canonical_url=canon, event_type=ev_type),
+                published_at=date,
+                event_date=date,
+                primary_domain_hint=_infer_specialty_hint(title, "colorectal-oncology"),
+                geography="taiwan",
+            )
+        )
+    return events
+
+
 def _infer_specialty_hint(text: str, default_domain: str) -> str:
     if _ENDO_RE.search(text):
         return "endoscopy"
     if _PERIO_RE.search(text):
         return "perioperative-care-nutrition"
     return default_domain
+
+
+def _ctgov_newsworthy(ev: CandidateEvent) -> bool:
+    """Polled without a memory of earlier states, every recently edited study looks new. Keep the milestones that are
+    news on their own, posted results and early stops, of studies named after a colorectal condition (N15)."""
+    stage_ok = ev.milestone_stage == "primary_results" or ev.milestone_stage.startswith("status_")
+    return stage_ok and bool(_CRC_RE.search(ev.title))
+
+
+# Evidence status a direct-source event starts with; the event gate caps the risk it may publish at (ADR-0031).
+EVIDENCE_BY_TYPE = {"trial": "registry", "regulatory": "approved", "safety": "approved", "guideline": "guideline"}
 
 
 # --- Fault-isolated collector runner -------------------------------------------------------------------------------
@@ -787,7 +857,9 @@ def collect_sources(
                 elif src.id == "fda-oncology":
                     items = parse_fda_oncology_feed(res.body)
                 elif src.id == "clinicaltrials-gov":
-                    items = parse_clinicaltrials_v2(res.body)
+                    items = [ev for ev in parse_clinicaltrials_v2(res.body) if _ctgov_newsworthy(ev)]
+                elif src.id == "tw-crs-society":
+                    items = parse_tscrs_news(res.body, base_url=src.base_url, fetch=fetch_fn)
                 else:
                     default_domain = src.default_domains[0] if src.default_domains else "colorectal-oncology"
                     items = parse_society_rss_or_html(

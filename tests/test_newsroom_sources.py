@@ -34,7 +34,7 @@ def _public_resolver(host: str, _port: int) -> list[str]:
     return ["93.184.216.34"]
 
 
-def test_initial_six_sources_have_terms_and_disabled_by_default() -> None:
+def test_initial_six_sources_have_terms_and_five_are_polled() -> None:
     ids = [s.id for s in INITIAL_SOURCES]
     assert ids == [
         "tw-nhi-tfda",
@@ -46,8 +46,9 @@ def test_initial_six_sources_have_terms_and_disabled_by_default() -> None:
     ]
     for src in INITIAL_SOURCES:
         assert src.base_url.startswith("https://")
-        assert src.terms_reviewed_at == "2026-11-27"
-        assert src.enabled is False
+        assert src.terms_reviewed_at >= "2026-11-27"
+        # N15: NHI/TFDA candidates come from the regulatory watch job; the other five are polled.
+        assert src.enabled is (src.id != "tw-nhi-tfda")
 
 
 def test_ssrf_blocks_non_https_private_metadata_and_redirect_to_metadata() -> None:
@@ -377,3 +378,88 @@ def test_an_archived_copy_that_inflates_past_the_cap_is_refused() -> None:
     with pytest.raises(ResponseTooLargeError):
         _gunzip_capped(gzip.compress(b"a" * 5000), max_bytes=1000)
     assert _gunzip_capped(b"<p>plain</p>") == b"<p>plain</p>"
+
+
+TSCRS_LIST = (
+    b'<html><head><base href="/zh-tw/"></head><body><div v-for="(list, i) in listArr">{{list.name}}</div>'
+    b'<script src="../data/compress/site-1a2b.js"></script>'
+    b'<script src="../data/compress/page-0f0f0f.js"></script>'
+    b'<script src="../data/compress/page-9e9e9e.js"></script></body></html>'
+)
+TSCRS_ITEMS = [
+    {"thisUrl": "/zh-tw/news/view-131", "public_date": "2026-10-31", "cat_id": "1",
+     "name": "115年中華民國大腸直腸外科醫學會年會暨ICRSF國際研討會"},
+    {"thisUrl": "/zh-tw/news/view-135", "public_date": "2026-11-23", "cat_id": "4",
+     "name": "The 17th International Conference &quot;Russian School of Colorectal Surgery&quot;"},
+    {"thisUrl": "/zh-tw/news/view-129", "public_date": "2026-10-22", "cat_id": "1", "name": "喜報-115年甄試金榜"},
+    {"thisUrl": "/zh-tw/news/view-136", "public_date": "2026-11-26", "cat_id": "3",
+     "name": "大腸直腸癌篩檢政策轉知"},
+]  # fmt: skip
+
+
+def test_tscrs_news_is_read_from_the_data_its_list_page_script_carries() -> None:
+    from newsroom.sources import parse_tscrs_news
+
+    asked: list[str] = []
+
+    def fetch(url: str) -> FetchResult:
+        asked.append(url)
+        body = (
+            "const x=1;"
+            if "0f0f0f" in url
+            else f"const App={{setup(){{const listArr=reactive({json.dumps(TSCRS_ITEMS)});"
+        )
+        return FetchResult(url=url, status=200, body=body.encode())
+
+    events = parse_tscrs_news(TSCRS_LIST, base_url="https://www.crs.org.tw/zh-tw/news/list", fetch=fetch)
+    # The page's <base href="/zh-tw/"> puts "../data" at the site root, and only page-*.js files hold the list.
+    assert asked == [
+        "https://www.crs.org.tw/data/compress/page-0f0f0f.js",
+        "https://www.crs.org.tw/data/compress/page-9e9e9e.js",
+    ]
+    # Exam results are not colorectal news; relayed government notices (category 3) are left out whatever they say.
+    assert [(e.canonical_url, e.published_at, e.geography) for e in events] == [
+        ("https://www.crs.org.tw/zh-tw/news/view-131", "2026-10-31", "taiwan"),
+        ("https://www.crs.org.tw/zh-tw/news/view-135", "2026-11-23", "taiwan"),
+    ]
+    assert events[1].title.endswith('"Russian School of Colorectal Surgery"')
+
+
+def test_tscrs_without_its_list_data_is_a_source_failure_not_an_empty_list() -> None:
+    from newsroom.sources import parse_tscrs_news
+
+    def fetch(url: str) -> FetchResult:
+        return FetchResult(url=url, status=200, body=b"const x=1;")
+
+    with pytest.raises(ValueError, match="TSCRS news data not found"):
+        parse_tscrs_news(TSCRS_LIST, base_url="https://www.crs.org.tw/zh-tw/news/list", fetch=fetch)
+
+
+def _study(nct: str, title: str, status: str, *, results: bool = False) -> dict[str, object]:
+    return {
+        "protocolSection": {
+            "identificationModule": {"nctId": nct, "briefTitle": title},
+            "statusModule": {"overallStatus": status, "lastUpdatePostDateStruct": {"date": "2026-11-30"}},
+        },
+        "hasResults": results,
+    }
+
+
+def test_polled_trials_keep_only_colorectal_results_and_early_stops() -> None:
+    studies = [
+        _study("NCT00000001", "Neoadjuvant therapy in rectal cancer", "COMPLETED", results=True),
+        _study("NCT00000002", "Watch and wait for colorectal cancer liver metastases", "TERMINATED"),
+        _study("NCT00000003", "Robot-assisted colorectal cancer resection", "COMPLETED"),
+        _study("NCT00000004", "Men at high genetic risk for prostate cancer", "RECRUITING"),
+        _study("NCT00000005", "Prostate cancer imaging", "COMPLETED", results=True),
+    ]
+    trials = next(s for s in INITIAL_SOURCES if s.id == "clinicaltrials-gov")
+
+    def fetch(url: str) -> FetchResult:
+        return FetchResult(url=url, status=200, body=json.dumps({"studies": studies}).encode())
+
+    events, _ = collect_sources((trials,), fetcher=fetch)
+    assert [(e.external_id, e.milestone_stage) for e in events] == [
+        ("NCT00000001", "primary_results"),
+        ("NCT00000002", "status_terminated"),
+    ]

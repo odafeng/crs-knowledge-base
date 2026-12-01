@@ -1,9 +1,12 @@
-"""Newsroom pipeline job: inbox intake -> source re-fetch and draft -> event gate -> event rows -> auto-publish (N1 #286).
+"""Newsroom pipeline job: inbox and direct-source intake -> source re-fetch and draft -> event gate -> event rows ->
+auto-publish (N1 #286, N15 #345).
 
 Runs as the Cloud Run job `newsroom-pipeline` (python -m newsroom.pipeline), a little after each ChatGPT News Radar
 delivery. Every stage sits behind its own flag (ADR-0031), all off by default:
 
-- NEWSROOM_COLLECT_ENABLED: read the inbox repo and ingest its batches. Read only; issues are never edited.
+- NEWSROOM_COLLECT_ENABLED: read the inbox repo and ingest its batches (read only; issues are never edited), then poll
+  the direct sources in newsroom.sources. What a source lists the first time it is polled is kept as its baseline
+  and never drafted, so old pages do not flood the queue; only what appears after that becomes a candidate.
 - NEWSROOM_DRAFT_ENABLED: re-fetch each new candidate's primary URL, draft with the paid model (capped by
   editorial.BudgetGuard), run the event gate and store the event.
 - NEWSROOM_AUTO_PUBLISH_ENABLED: publish events that pass the gate. Off, they stay as drafts (ADR-0034 kill switch).
@@ -42,7 +45,15 @@ from newsroom.editorial import (  # noqa: E402
 from newsroom.event_gate import EventContext, evaluate_event_gate  # noqa: E402
 from newsroom.intake import IntakeValidationError, ingest_batch, parse_intake_body, poll_inbox_issues  # noqa: E402
 from newsroom.publisher import NewsroomFlags, apply_review_action  # noqa: E402
-from newsroom.sources import fetch_primary_source  # noqa: E402
+from newsroom.sources import (  # noqa: E402
+    EVIDENCE_BY_TYPE,
+    CandidateEvent,
+    SourceHealth,
+    canonicalize_url,
+    collect_sources,
+    fetch_primary_source,
+    sync_source_registry,
+)
 from taxonomy_registry import TaxonomyRegistry, load_registry  # noqa: E402
 
 DATABASE_ENV = "GUTHUB_CONTENT_DATABASE_URL"
@@ -59,6 +70,8 @@ EVIDENCE_STATUSES = frozenset(
 )
 
 type Fetcher = Callable[[str], bytes]
+type Collector = Callable[[], tuple[list[CandidateEvent], list[SourceHealth]]]
+BASELINE_REASON = "baseline: listed before the source was first polled"
 
 
 def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry) -> dict[str, Any]:
@@ -85,6 +98,77 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
         outcomes[result["outcome"]] = outcomes.get(result["outcome"], 0) + 1
         inserted += result["candidates_inserted"]
     return {"issues": len(issues), "outcomes": outcomes, "candidates_inserted": inserted, "invalid": invalid}
+
+
+def collect_direct(conn: Any, collect: Collector) -> dict[str, Any]:
+    """Insert new direct-source events as candidates beside the inbox ones and record each source's health."""
+    from psycopg.types.json import Jsonb
+
+    sync_source_registry(conn)
+    events, health = collect()
+    # A source with an earlier successful poll has its baseline; one that listed nothing then still counts, so a
+    # first FDA colorectal approval after an empty first poll is news, not baseline.
+    polled_before = {
+        row[0] for row in conn.execute("select id from app.news_source_registry where last_success_at is not null")
+    }
+    # The inbox stores URLs as the producer wrote them, so compare canonical forms to catch the same page twice.
+    known = {canonicalize_url(row[0]) for row in conn.execute("select canonical_url from app.news_candidates")}
+    per_source: dict[str, dict[str, Any]] = {
+        h.source_id: {"ok": h.ok, "items": h.items_collected, "new": 0, "baseline": 0, "known": 0} for h in health
+    }
+    for h in health:
+        if h.last_error:
+            per_source[h.source_id]["error"] = h.last_error
+        conn.execute(
+            "update app.news_source_registry set last_success_at = coalesce(%s, last_success_at), last_error = %s,"
+            " last_error_at = coalesce(%s, last_error_at), updated_at = now() where id = %s",
+            (h.last_success_at, h.last_error, h.last_error_at, h.source_id),
+        )
+    for ev in events:
+        stats = per_source.setdefault(ev.source_id, {"ok": True, "items": 0, "new": 0, "baseline": 0, "known": 0})
+        if canonicalize_url(ev.canonical_url) in known:
+            stats["known"] += 1
+            continue
+        baseline = ev.source_id not in polled_before
+        meta = {
+            **ev.raw_metadata,
+            "geography": ev.geography,
+            "evidence_status": EVIDENCE_BY_TYPE.get(ev.event_type, "press_release"),
+            "source_id": ev.source_id,
+            "milestone_stage": ev.milestone_stage,
+        }
+        cur = conn.execute(
+            "insert into app.news_candidates (source_id, external_id, dedup_key, canonical_url, title, event_type,"
+            " published_at, event_date, effective_date, primary_domain_hint, secondary_domain_hints, raw_metadata,"
+            " status, rejection_reason) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " on conflict (dedup_key) do nothing",
+            (
+                ev.source_id,
+                ev.external_id,
+                ev.dedup_key,
+                ev.canonical_url,
+                ev.title[:500],
+                ev.event_type,
+                ev.published_at,
+                ev.event_date,
+                ev.effective_date,
+                ev.primary_domain_hint,
+                list(ev.secondary_domain_hints),
+                Jsonb(meta),
+                "rejected" if baseline else "new",
+                BASELINE_REASON if baseline else None,
+            ),
+        )
+        known.add(canonicalize_url(ev.canonical_url))
+        if cur.rowcount:
+            stats["baseline" if baseline else "new"] += 1
+        else:
+            stats["known"] += 1
+    return {
+        "sources": per_source,
+        "candidates_inserted": sum(s["new"] for s in per_source.values()),
+        "failed": sorted(sid for sid, s in per_source.items() if not s["ok"]),
+    }
 
 
 def budget_for_today(conn: Any, today: date) -> BudgetGuard:
@@ -365,7 +449,13 @@ def record_run(
 
 
 def default_fetcher(url: str) -> bytes:
-    return fetch_primary_source(url)
+    body = fetch_primary_source(url)
+    if body.startswith(b"%PDF-"):
+        # NHI rule chapters are PDFs; the draft and the gate both work on their text.
+        from nhi_rules import pdf_text
+
+        return pdf_text(body).encode("utf-8")
+    return body
 
 
 def run(
@@ -379,6 +469,7 @@ def run(
     model_caller: Callable[[], tuple[ModelCaller, str]],
     revalidate_fn: Callable[[], Any] | None = None,
     registry: TaxonomyRegistry | None = None,
+    collect: Collector | None = None,
 ) -> dict[str, Any]:
     reg = registry or load_registry()
     out: dict[str, Any] = {"job": "newsroom-pipeline", "today": today.isoformat()}
@@ -395,6 +486,20 @@ def run(
         processed=intake_summary["candidates_inserted"],
     )
     out["intake"] = intake_summary
+    if collect is not None:
+        try:
+            direct = collect_direct(conn, collect)
+        except Exception as exc:
+            # The inbox path must keep working when the direct sources cannot even be set up.
+            direct = {"error": f"{type(exc).__name__}: {exc}"[:500]}
+        record_run(
+            conn,
+            "collect",
+            "partial" if direct.get("error") or direct.get("failed") else "ok",
+            {"direct_sources": direct},
+            processed=int(direct.get("candidates_inserted") or 0),
+        )
+        out["direct"] = direct
     if not flags.draft_enabled:
         record_run(conn, "draft", "disabled", {"reason": "NEWSROOM_DRAFT_ENABLED is off"})
         out["draft"] = "disabled"
@@ -476,6 +581,7 @@ def main() -> int:
             fetcher=default_fetcher,
             model_caller=anthropic_caller,
             revalidate_fn=revalidate,
+            collect=collect_sources,
         )
     print(json.dumps(summary, ensure_ascii=False, default=str))
     return 0
