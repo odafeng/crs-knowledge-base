@@ -110,11 +110,14 @@ def send_feedback(
 
 def notify_now(app: Any, feedback_id: UUID) -> None:
     """Mail one new message to the admins, unless today's instant mails are used up. Never raises: the message is
-    stored either way, and anything not mailed here goes out with the next daily email."""
+    stored either way, and anything not mailed here goes out with the next daily email.
+
+    No connection or lock is held while Resend answers (up to its 30-second timeout): a short transaction claims the
+    message by marking it instant, the mail goes out, and a failed send gives the claim back for the digest."""
     settings = app.state.settings
     try:
         with app.state.pool.connection() as conn, conn.transaction():
-            # One at a time across instances, so the daily count cannot be passed by two at once.
+            # One claim at a time across instances, so the daily count cannot be passed by two at once.
             conn.execute("select pg_advisory_xact_lock(hashtext('app.feedback.instant'))")
             sent = conn.execute(
                 "select count(*) as n from app.feedback where notified_by = 'instant'"
@@ -123,26 +126,44 @@ def notify_now(app: Any, feedback_id: UUID) -> None:
             if sent is not None and sent["n"] >= settings.feedback_instant_limit:
                 return
             row = conn.execute(
-                "select id, message, email, page, created_at from app.feedback where id = %s and notified_at is null",
+                "update app.feedback set notified_at = now(), notified_by = 'instant'"
+                " where id = %s and notified_at is null returning id, message, email, page, created_at",
                 (feedback_id,),
             ).fetchone()
             recipients = [r["email"] for r in conn.execute("select email from app.feedback_recipients()").fetchall()]
-            if row is None or not recipients:
+            if row is None:
                 return
-            status = _send(
-                app.state.resend_base,
-                settings.resend_api_key.get_secret_value(),
-                f"feedback/{feedback_id}",
-                render_feedback([row], recipients, settings.site_origin),
-            )
-            if status != 200:
-                logger.warning("feedback mail not sent", extra={"status": status})
+            if not recipients:
+                conn.execute(
+                    "update app.feedback set notified_at = null, notified_by = null where id = %s", (row["id"],)
+                )
                 return
-            conn.execute(
-                "update app.feedback set notified_at = now(), notified_by = 'instant' where id = %s", (feedback_id,)
-            )
+        status = _send(
+            app.state.resend_base,
+            settings.resend_api_key.get_secret_value(),
+            f"feedback/{feedback_id}",
+            render_feedback([row], recipients, settings.site_origin),
+        )
     except Exception:
         logger.exception("feedback mail failed")
+        status = None
+    if status != 200:
+        if status is not None:
+            logger.warning("feedback mail not sent", extra={"status": status})
+        _release(app, feedback_id)
+
+
+def _release(app: Any, feedback_id: UUID) -> None:
+    """Give a claim back after a failed send, so the morning email carries the message."""
+    try:
+        with app.state.pool.connection() as conn:
+            conn.execute(
+                "update app.feedback set notified_at = null, notified_by = null"
+                " where id = %s and notified_by = 'instant'",
+                (feedback_id,),
+            )
+    except Exception:
+        logger.exception("feedback claim not released")
 
 
 @router.get("/admin/feedback")

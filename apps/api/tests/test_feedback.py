@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, LiteralString
 from urllib.parse import quote
 
 import jwt
@@ -180,9 +180,16 @@ def test_only_admins_read_mark_and_delete(client: TestClient, admin: uuid.UUID) 
 class Resend(BaseHTTPRequestHandler):
     sent: ClassVar[list[tuple[str, dict[str, Any]]]] = []
     status = 200
+    # What the database looked like while a mail was being sent, when a test asks.
+    seen: ClassVar[list[Any]] = []
+    probe: ClassVar[LiteralString | None] = None
 
     def do_POST(self) -> None:  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if Resend.probe:
+            assert DB_URL
+            with psycopg.connect(DB_URL) as conn:
+                Resend.seen.append(conn.execute(Resend.probe).fetchone())
         Resend.sent.append((self.headers["Idempotency-Key"], body))
         self.send_response(Resend.status)
         self.end_headers()
@@ -194,7 +201,7 @@ class Resend(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def resend() -> Iterator[str]:
-    Resend.sent, Resend.status = [], 200
+    Resend.sent, Resend.status, Resend.seen, Resend.probe = [], 200, [], None
     server = HTTPServer(("127.0.0.1", 0), Resend)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
@@ -262,3 +269,14 @@ def test_a_failed_instant_mail_leaves_the_message_for_the_morning(admin: uuid.UU
 def test_without_a_mail_key_nothing_is_mailed_at_once(client: TestClient, admin: uuid.UUID, resend: str) -> None:
     assert client.post(f"{API_PREFIX}/feedback", json={"message": "沒有金鑰"}).status_code == 201
     assert Resend.sent == []
+
+
+def test_no_lock_is_held_while_the_mail_is_sent(admin: uuid.UUID, resend: str) -> None:
+    # The claim commits before Resend is called, so a slow mail service cannot pin a connection or the lock.
+    Resend.probe = (
+        "select (select string_agg(notified_by, ',') from app.feedback),"
+        " (select count(*) from pg_locks where locktype = 'advisory' and granted)"
+    )
+    for client in make_client(resend, resend_api_key="key"):
+        assert client.post(f"{API_PREFIX}/feedback", json={"message": "慢慢寄"}).status_code == 201
+    assert Resend.seen == [("instant", 0)]
