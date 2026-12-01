@@ -1457,6 +1457,48 @@ paths:
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
         permission.'
       x-required-permission: comments:moderate
+  /line/webhook:
+    post:
+      operationId: lineWebhook
+      summary: Events from the GutHub LINE official account (G17); follow stores the friend's display name,
+        unfollow deletes it.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LineWebhookBody'}
+      responses:
+        '200':
+          description: Accepted. Profiles are read after the answer.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LineWebhookAck'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Signed by LINE, not by a session: X-Line-Signature must be the base64 HMAC-SHA256 of the raw body
+        with the channel secret, or the call is refused with 401 before the body is read. 503 when no channel secret
+        is configured.'
+  /admin/line-followers:
+    get:
+      operationId: listLineFollowers
+      summary: Current friends of the LINE official account, newest first.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LineFollowers'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission. LINE user ids are never returned.'
+      x-required-permission: comments:moderate
 components:
   securitySchemes:
     BearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
@@ -1525,6 +1567,33 @@ components:
       required: true
       schema: {$ref: '#/components/schemas/DomainSlug'}
   schemas:
+    LineWebhookBody:
+      type: object
+      description: LINE's webhook payload; only follow and unfollow events are used.
+      properties:
+        events: {type: array, items: {type: object}}
+    LineWebhookAck:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [ok]}
+    LineFollowers:
+      type: object
+      additionalProperties: false
+      required: [total, items]
+      properties:
+        total: {type: integer, minimum: 0}
+        items:
+          type: array
+          maxItems: 1000
+          items:
+            type: object
+            additionalProperties: false
+            required: [displayName, followedAt]
+            properties:
+              displayName: {type: [string, 'null'], description: Null when LINE did not return a profile.}
+              followedAt: {type: string, format: date-time}
     FeedbackRequest:
       type: object
       additionalProperties: false

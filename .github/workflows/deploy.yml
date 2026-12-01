@@ -114,6 +114,7 @@ jobs:
           SURGEON_AUTO_APPROVE: ${{ vars.SURGEON_AUTO_APPROVE }}
           SEARCH: ${{ vars.SEARCH_ENABLED }}
           DIGEST: ${{ vars.COMMENT_DIGEST_ENABLED }}
+          LINE_WEBHOOK: ${{ vars.LINE_WEBHOOK_ENABLED }}
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
         run: |
           ENV="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME}@GUTHUB_SUPABASE_URL=https://${SUPABASE_REF}.supabase.co@GUTHUB_CORS_ORIGINS=${CORS_ORIGINS}"
@@ -128,6 +129,10 @@ jobs:
           # COMMENT_DIGEST_ENABLED says api-runtime can read it. Without it, feedback waits for the admin page.
           [ "$DIGEST" = true ] && SECRETS="$SECRETS,GUTHUB_RESEND_API_KEY=resend-api-key:latest" \
             && ENV="$ENV@GUTHUB_SITE_ORIGIN=${SITE_ORIGIN}"
+          # Who follows the LINE account (G17): the webhook needs the channel secret (Secret Manager line-channel-secret,
+          # readable by api-runtime) to check LINE's signature, and the access token to read the friend's name.
+          [ "$LINE_WEBHOOK" = true ] \
+            && SECRETS="$SECRETS,GUTHUB_LINE_CHANNEL_SECRET=line-channel-secret:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest"
           gcloud run deploy guthub-api --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --set-secrets="$SECRETS" \

@@ -16,6 +16,8 @@ from guthub_api.errors import error_response, install_error_handling
 from guthub_api.feedback import router as feedback_router
 from guthub_api.follows import router as follows_router
 from guthub_api.forum import router as forum_router
+from guthub_api.line import LINE_API
+from guthub_api.line_webhook import router as line_webhook_router
 from guthub_api.moderation import router as moderation_router
 from guthub_api.push import router as push_router
 from guthub_api.semantic import PerMinute, voyage
@@ -56,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.search_limiter = PerMinute(app.state.settings.search_per_minute)
     app.state.feedback_limiter = PerMinute(app.state.settings.feedback_per_minute)
     app.state.resend_base = RESEND_API  # tests point it at a local stand-in
+    app.state.line_base = LINE_API
     if app.state.settings.writes_paused:
         # Registered first so request IDs and CORS wrap it; the check sits here, not in each route, so a new write
         # route cannot miss it. Retry-After tells the web app this is planned maintenance, not an outage.
@@ -109,6 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(semantic_router, prefix=API_PREFIX)
     app.include_router(forum_router, prefix=API_PREFIX)
     app.include_router(feedback_router, prefix=API_PREFIX)
+    app.include_router(line_webhook_router, prefix=API_PREFIX)
     return app
 
 

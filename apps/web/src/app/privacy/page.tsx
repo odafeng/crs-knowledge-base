@@ -135,7 +135,7 @@ export default function PrivacyPage() {
         <h2>使用統計</h2>
         <p>
           網站使用主機 Vercel 的 Web Analytics 計算頁面瀏覽次數。它不使用
-          cookie，也不連到帳號； 依 Vercel
+          cookie，也不連到帳號；依 Vercel
           的說明，訪客以連線資料算出的雜湊值區分，這個雜湊值 24
           小時後就丟棄，不會跨日追蹤同一個人。
           記錄的是瀏覽的頁面、從哪個網站連過來、國家，以及裝置、作業系統與瀏覽器的類型。
@@ -148,6 +148,14 @@ export default function PrivacyPage() {
           這些數字從既有的留言與按讚紀錄即時計算，也不列出是誰。
         </p>
 
+        <h2>LINE 官方帳號</h2>
+        <p>
+          你把 GutHub 的 LINE 官方帳號加為好友時，LINE 會通知我們。我們記下你的
+          LINE 使用者識別碼、當時的 LINE
+          顯示名稱與加入時間，讓維護者知道有哪些讀者在追蹤；不會連到你在網站上的帳號，也不會用來傳個別訊息。
+          你封鎖或刪除好友時，這筆紀錄就會刪除。
+        </p>
+
         <h2>推播通知</h2>
         <p>
           開啟推播時，我們保存瀏覽器提供的推播位址與加密金鑰，用來傳送新消息通知。這些資料不會連到你的帳號。
@@ -157,7 +165,8 @@ export default function PrivacyPage() {
         <h2>資料存放在哪裡</h2>
         <ul>
           <li>
-            Supabase（資料庫與登入，東京區域）：帳號、顯示名稱、留言、論壇貼文、按讚、檢舉、審核紀錄與意見反應。
+            Supabase（資料庫與登入，東京區域）：帳號、顯示名稱、留言、論壇貼文、按讚、檢舉、審核紀錄、意見反應與
+            LINE 好友名單。
           </li>
           <li>
             Google Cloud（東京區域）：處理留言與帳號請求的 API
@@ -165,6 +174,9 @@ export default function PrivacyPage() {
           </li>
           <li>
             Vercel：網站頁面的主機，以及頁面瀏覽次數的統計（Web Analytics）。
+          </li>
+          <li>
+            LINE：GutHub 官方帳號的訊息傳送，以及加入好友時提供你的顯示名稱。
           </li>
           <li>
             Resend：寄送 Email
