@@ -1372,10 +1372,102 @@ paths:
             schema: {$ref: '#/components/schemas/ForumPinRequest'}
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission; clients cannot grant themselves this permission.'
       x-required-permission: comments:moderate
+  /feedback:
+    post:
+      operationId: sendFeedback
+      summary: A reader's message to the maintainer from the home page (G15); the email address is optional and only
+        for a reply.
+      security:
+      - {}
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FeedbackRequest'}
+      responses:
+        '201':
+          description: Received. A filled hidden field gets the same answer and is dropped.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FeedbackReceived'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'No session needed; none is stored with the message, nor any IP address. Limited per client per
+        minute and per Taiwan day across the site. Set Cache-Control: no-store.'
+  /admin/feedback:
+    get:
+      operationId: listFeedback
+      summary: The latest 200 messages, unhandled first, newest first.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FeedbackList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission.'
+      x-required-permission: comments:moderate
+  /admin/feedback/{feedbackId}:
+    patch:
+      operationId: markFeedback
+      summary: Mark a message handled, or not handled again.
+      security:
+      - BearerAuth: []
+      parameters:
+      - {$ref: '#/components/parameters/FeedbackId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FeedbackHandled'}
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FeedbackItem'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission.'
+      x-required-permission: comments:moderate
+    delete:
+      operationId: deleteFeedback
+      summary: Delete a message and its email address for good.
+      security:
+      - BearerAuth: []
+      parameters:
+      - {$ref: '#/components/parameters/FeedbackId'}
+      responses:
+        '204': {description: Deleted}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission.'
+      x-required-permission: comments:moderate
 components:
   securitySchemes:
     BearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
   parameters:
+    FeedbackId:
+      name: feedbackId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
     Limit:
       name: limit
       in: query
@@ -1435,6 +1527,55 @@ components:
       required: true
       schema: {$ref: '#/components/schemas/DomainSlug'}
   schemas:
+    FeedbackRequest:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message: {type: string, minLength: 1, maxLength: 2000, description: Trimmed; line breaks allowed.}
+        email:
+          type: [string, 'null']
+          maxLength: 254
+          pattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+          description: Optional, only so the maintainer can reply.
+        page:
+          type: [string, 'null']
+          maxLength: 200
+          pattern: '^/[^\s]*$'
+          description: The site path the reader sent it from.
+        website: {type: string, maxLength: 200, description: Hidden field; people leave it empty.}
+    FeedbackReceived:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [received]}
+    FeedbackHandled:
+      type: object
+      additionalProperties: false
+      required: [handled]
+      properties:
+        handled: {type: boolean}
+    FeedbackItem:
+      type: object
+      additionalProperties: false
+      required: [id, message, email, page, createdAt, handledAt]
+      properties:
+        id: {type: string, format: uuid}
+        message: {type: string}
+        email: {type: [string, 'null']}
+        page: {type: [string, 'null']}
+        createdAt: {type: string, format: date-time}
+        handledAt: {type: [string, 'null'], format: date-time}
+    FeedbackList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 200
+          items: {$ref: '#/components/schemas/FeedbackItem'}
     TopicKey:
       type: string
       enum: [mCRC-BRAF-V600E, mCRC-KRAS-G12C, mCRC-MSI-H, mCRC-HER2, mCRC-RAS-wt, generic-CRS, robotic-surgery]

@@ -14,7 +14,8 @@ guthub_api through GUTHUB_DATABASE_URL, like the API. line-daily broadcasts the 
 and sends what went public the day before, since Paper Watch publishes at 16:00. comment-digest emails each follower
 how many comments others published the day before on the papers they follow (guthub_api.digest, G8 #119) with
 GUTHUB_RESEND_API_KEY; --dry-run counts and previews without sending, --sample-to mails one made-up digest to the
-given address instead (to check the key) and touches no reader's data.
+given address instead (to check the key) and touches no reader's data. The same run mails new home-page feedback to
+the admin accounts (guthub_api.feedback, G15 #350).
 """
 
 import argparse
@@ -28,6 +29,7 @@ import psycopg
 from guthub_api.announce import announce_news, web_push
 from guthub_api.daily import TAIPEI
 from guthub_api.digest import send_digests, send_sample
+from guthub_api.feedback import send_feedback_digest
 from guthub_api.line import broadcast_daily
 from guthub_api.settings import Settings
 
@@ -93,9 +95,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             result = send_sample(args.sample_to, day, settings.site_origin, key.get_secret_value())
         else:
-            result = send_digests(
-                url, day, settings.site_origin, None if args.dry_run or key is None else key.get_secret_value()
-            )
+            api_key = None if args.dry_run or key is None else key.get_secret_value()
+            result = send_digests(url, day, settings.site_origin, api_key)
+            # The same morning mail run tells the maintainers about new home-page feedback (G15 #350).
+            result["feedback"] = send_feedback_digest(url, settings.site_origin, api_key)
+            if result["feedback"]["status"] == "failed":
+                result["status"] = "failed"
     elif args.job == "announce-news":
         if settings.vapid_private_key is None or not settings.vapid_subject:
             print("GUTHUB_VAPID_PRIVATE_KEY and GUTHUB_VAPID_SUBJECT are required", file=sys.stderr)

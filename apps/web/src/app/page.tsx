@@ -9,6 +9,7 @@ import { Metadata } from "next";
 import Link from "next/link";
 import { connection } from "next/server";
 import { AskSite } from "@/components/ask-site";
+import { FeedbackForm } from "@/components/feedback-form";
 import { FollowedUpdates } from "@/components/followed-topics";
 import { NewsFigure } from "@/components/news-figure";
 import { RecentNewsTicker } from "@/components/recent-news-ticker";
@@ -375,6 +376,12 @@ export default async function Home() {
                 </ul>
               </section>
             )}
+            <section className="rail-section" aria-labelledby="feedback-title">
+              <h2 className="rail-title" id="feedback-title">
+                意見反應
+              </h2>
+              <FeedbackForm />
+            </section>
           </aside>
         </div>
       </div>
