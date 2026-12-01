@@ -354,6 +354,17 @@ describe("navigation, reading log and feeds mirrored from sitegen", () => {
       ["paper", "fresh"],
     ]);
     expect(weekStats(papers, []).weekPapers).toBe(1);
+    // The literature page lists it, after every dated row and labelled.
+    const all = updates(
+      [...papers, paper("older", "mCRC-MSI-H", 2020, "2025-01-01")],
+      { includeBackfill: true },
+    );
+    expect(all.map((u) => [u.kind, u.paper.id, u.backfill ?? false])).toEqual([
+      ["commentary", "filler", false],
+      ["paper", "fresh", false],
+      ["paper", "older", false],
+      ["paper", "filler", true],
+    ]);
   });
 
   it("counts the week ending on the newest date, seven days inclusive", () => {

@@ -12,9 +12,9 @@ Nothing on the site marks a paper as new except its listing date, `coalesce(revi
 - **A flag on the paper.** Add `app.papers.backfill` (boolean, default false), exposed in `public_papers`, in the API (`backfill: true` only when set) and in the papers.json round trip (ADR-0021). The listing date stays honest: it is the day the paper was added.
 - **Every "new" surface filters on it.**
   - API: the daily pick, `latest_day` and the daily brief exclude it. Since the LINE broadcast is built from the daily pick, this covers LINE too.
-  - Web: `updates()` excludes it, which covers the new-papers list, the week's count, followed-topic updates, /updates/ and the feeds.
+  - Web: `updates()` excludes it by default, which covers the new-papers list, the week's count, followed-topic updates and the feeds. The literature page (/updates/) still lists it, after every dated row and labelled 補收錄 instead of a date. It is part of the library, just not the newest part of it.
   - The news writer's database state excludes it, so no run, whatever its arguments, writes a story for it.
-  - Paper, topic and specialty pages, search and the sitemap keep it. Later commentary on a backfilled paper is new, and still counts.
+  - Paper, topic and specialty pages, the literature page, search and the sitemap keep it. Later commentary on a backfilled paper is new, and still counts.
 - **A backfill mode in Paper Watch**, run on demand rather than on a schedule: `main.py --backfill N --topic <pack> [--since YEAR] [--max-candidates M]`.
   - The search uses the pack's PubMed query, limited to guidelines, consensus statements, RCTs, meta-analyses and systematic reviews. It covers papers published from `since` (default: five years back) to today.
   - Papers go through the same classifier, threshold and provenance gate as the daily scan.
