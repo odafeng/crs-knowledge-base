@@ -210,7 +210,9 @@ PAPER_LIST_QUERY_FULL: LiteralString = (
 )
 PAPER_LIST_QUERY_SLIM: LiteralString = (
     "select p.id, p.slug, p.topic_key, p.year, p.journal, p.study_type, p.n, p.regimen, p.endpoint, p.result,"
-    " p.bottom_line, p.doi, p.source, p.reviewed_at, p.added_at, p.review_status, p.review_published_at, p.summary"
+    " p.bottom_line, p.doi, p.source, p.reviewed_at, p.added_at, p.review_status, p.review_published_at, p.summary,"
+    # The site's lists read this slim query; without the flag a backfilled paper (K19) would look new everywhere.
+    " p.backfill"
     " from app.public_papers p"
     " where (%(topic)s::text is null or p.topic_key = %(topic)s)"
     " and (%(domain)s::text is null or exists ("

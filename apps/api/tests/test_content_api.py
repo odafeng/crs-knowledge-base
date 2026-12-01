@@ -127,6 +127,24 @@ def test_topic_filter_and_ordering(client: TestClient) -> None:
     assert [p["year"] for p in papers] == sorted((p["year"] for p in papers), reverse=True)
 
 
+def test_both_paper_lists_carry_the_backfill_mark(client: TestClient) -> None:
+    # K19: the site builds every "new" list from the slim list; without the mark there, a backfilled paper looked new.
+    target = next(iter(RAW_PAPERS))
+    assert DB_URL
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        conn.execute("update app.papers set backfill = true where id = %s", (target,))
+    try:
+        for detail in ("false", "true"):
+            listed = all_pages(client, "/papers", includeDetail=detail, limit=100)
+            marked = {p["id"] for p in listed if p.get("backfill")}
+            assert marked == {target}, detail
+            for paper in listed:
+                schema("Paper").validate(paper)
+    finally:
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            conn.execute("update app.papers set backfill = false where id = %s", (target,))
+
+
 def test_slim_paper_list_omits_detail_html_and_by_slug_returns_full_paper(client: TestClient) -> None:
     slim = all_pages(client, "/papers", includeDetail="false", limit=100)
     assert len(slim) == len(RAW_PAPERS)
