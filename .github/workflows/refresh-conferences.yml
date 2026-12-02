@@ -1,0 +1,63 @@
+name: Refresh conferences
+
+# The 研討會 page's dates (H16 #372). Monthly, the meetings that ended, are not announced or were last checked
+# 90 days ago are looked up again on their societies' own sites; see scripts/refresh_conferences.py. The site reads
+# the file from GitHub, so this commit reaches it within the hour, without a deploy.
+on:
+  schedule:
+    - cron: '0 2 1 * *' # the 1st of each month, 10:00 Taipei
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print what would change without committing
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: refresh-conferences
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install "anthropic>=2.8.0,<3"
+
+      - name: Refresh conference dates
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python scripts/refresh_conferences.py $DRY_RUN
+
+      # A link to a domain the entry did not already use is never published by itself (it could come from text
+      # injected into a page the search read); a person checks it and adds the domain.
+      - name: Raise links to new sites
+        if: ${{ hashFiles('new-conference-sites.md') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "[H16] 研討會：官網換了網域，需要確認"
+        run: |
+          { echo "每月自動更新找到下一屆，但連結不在原本的官網網域，所以沒有上架。確認是官方網站後，把 conferences.json 該筆的 url 或 source 換成新網域。"; echo; cat new-conference-sites.md; } > body.md
+          OPEN=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$OPEN" ]; then gh issue comment "$OPEN" --body-file body.md; else gh issue create --title "$TITLE" --body-file body.md; fi
+
+      - name: Commit if changed
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git config user.name "paper-watch[bot]"
+          git config user.email "bot@users.noreply.github.com"
+          git add apps/web/src/lib/conferences.json
+          git diff --cached --quiet || git commit -m "data(conferences): refresh conference dates [auto]"
+          git push
