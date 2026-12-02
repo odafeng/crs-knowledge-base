@@ -1,34 +1,60 @@
-"""The daily LINE broadcast (G3 #114, ADR-0022): the day's pick to every follower of the GutHub official account.
+"""The daily LINE broadcast (G3 #114, ADR-0022) and the quota around it (ADR-0044).
 
 Runs as a Cloud Run job at 07:00 Taiwan time (maintenance line-daily) and sends the previous day's pick. Only days
 with something new are sent, never a fallback to an older item, and at most once a day: the job claims the day in
 app.line_broadcasts with a retry key before sending and reuses that key on every retry, so LINE refuses a second
 delivery (it answers 409 for a key it has already accepted) even if the job died after LINE took the message but before
-sent_at was recorded. Messages are counted per recipient against the account's monthly quota; going over makes LINE
-answer 429 and the job fail, which the job-failure alert reports.
+sent_at was recorded.
+
+The reader account is on the 中用量 plan: 3,000 free messages a month, counted per recipient, reset at midnight Japan
+time, with no add-on. Going over makes LINE answer 429. Before a send the job reads the month's limit and consumption
+and skips (status quota-short) when the remainder cannot cover this broadcast. The audience is the larger of the
+friends recorded in app.line_followers and yesterday's insight (cumulative adds minus current blocks, and targeted
+reaches when that is larger). Fewer than three further days of quota, and only when those days are still inside this
+Japan-time month, still sends and tells the maintainer the quota is running low. Maintainer alerts use the Paper Watch
+LINE account, never this reader account's token.
 
 During a conference (G9 #120: the windows Paper Watch scans daily) the one message lists the day's additions instead of
 picking one, up to ROUNDUP of them in the pick's order with a link to the rest; outside those windows it goes back to
-the single pick on its own.
+the single pick on its own. A reader who sends 今日, 今天 or 摘要 gets that same text back through the free Reply API.
+
+Mondays at 08:00 Taiwan time, line-weekly sends the maintainer follower counts, the past seven broadcasts and this
+month's quota. The same numbers are on /admin/line-followers.
 """
 
+import calendar
 import json
+import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import dict_row
 
 from guthub_api.conference import season_on
-from guthub_api.daily import Candidate, collect, item_text, pick_text, ranked
+from guthub_api.daily import TAIPEI, Candidate, collect, item_text, pick_text, ranked
 
 LINE_API = "https://api.line.me"
 TIMEOUT = 30
+READ_TIMEOUT = 10
 HEADING = "GutHub 晨間摘要"
 ROUNDUP = 5
+LOW_MORE_DAYS = 3
+TOKYO = ZoneInfo("Asia/Tokyo")
+NOTHING_NEW = "今天還沒有新的整理。最新內容請看 https://guthub.tw"
+
+logger = logging.getLogger("guthub_api.line")
+
+
+def line_day(now: datetime) -> date:
+    """The day line-daily reports on: the day before the run, so the 07:00 message carries the 16:00 papers (#114)."""
+    return now.astimezone(TAIPEI).date() - timedelta(days=1)
 
 
 def message(pick: Candidate, origin: str) -> str:
@@ -44,6 +70,94 @@ def roundup(season: str, day: date, picks: list[Candidate], origin: str) -> str:
     if len(picks) > ROUNDUP:
         parts.append(f"還有 {len(picks) - ROUNDUP} 則更新：\n{origin.rstrip('/')}/updates/")
     return "\n\n".join(parts)
+
+
+@dataclass(frozen=True)
+class Roundup:
+    text: str
+    path: str
+
+
+def compose(conn: Any, day: date, origin: str) -> Roundup | None:
+    """The morning roundup for `day`, or None when that day has nothing new. Shared with the free reply."""
+    picks = ranked(collect(conn, day))
+    if not picks:
+        return None
+    pick = picks[0]
+    season = season_on(day)
+    text = roundup(season, day, picks, origin) if season else message(pick, origin)
+    return Roundup(text, pick.path)
+
+
+def reply_text(conn: Any, origin: str, day: date) -> str:
+    """What a 今日 / 今天 / 摘要 reply says. Nothing new points at the site; the reader's words are not kept."""
+    made = compose(conn, day, origin)
+    return made.text if made else NOTHING_NEW
+
+
+@dataclass(frozen=True)
+class Maintainer:
+    """The Paper Watch LINE account that receives maintainer alerts. Not the GutHub reader official account."""
+
+    token: str
+    user_id: str
+
+
+@dataclass(frozen=True)
+class Quota:
+    limited: bool
+    limit: int | None
+    used: int | None
+    remaining: int | None
+
+
+@dataclass(frozen=True)
+class Plan:
+    action: str  # unlimited, ok, low, short
+    need: int
+    remaining: int | None
+    limit: int | None
+    used: int | None
+
+
+def _url(base: str, path: str, query: dict[str, str] | None = None) -> str:
+    url = f"{base.rstrip('/')}{path}"
+    if query:
+        url = f"{url}?{urllib.parse.urlencode(query)}"
+    return url
+
+
+def _get(
+    base: str, token: str, path: str, query: dict[str, str] | None = None, *, timeout: float = READ_TIMEOUT
+) -> tuple[int, Any]:
+    request = urllib.request.Request(_url(base, path, query), headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code, None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        logger.warning("LINE read failed", extra={"error": type(error).__name__, "path": path})
+        return 0, None
+
+
+def _post(base: str, token: str, path: str, payload: dict[str, Any], *, timeout: float = TIMEOUT) -> int:
+    request = urllib.request.Request(
+        _url(base, path),
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code
+    except (urllib.error.URLError, TimeoutError):
+        return 0
 
 
 def _broadcast(base: str, token: str, retry_key: str, text: str) -> int:
@@ -64,28 +178,387 @@ def _broadcast(base: str, token: str, retry_key: str, text: str) -> int:
         return error.code
 
 
-def broadcast_daily(url: str, day: date, origin: str, token: str | None, base: str = LINE_API) -> dict[str, Any]:
-    """Send the day's pick. Without a token it is a dry run: it shows the text and records nothing."""
+def _count(body: Any, key: str) -> int | None:
+    if not isinstance(body, dict):
+        return None
+    value = body.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _consumption(base: str, token: str, *, timeout: float) -> int:
+    status, body = _get(base, token, "/v2/bot/message/quota/consumption", timeout=timeout)
+    used = _count(body, "totalUsage")
+    if status != 200 or used is None:
+        raise RuntimeError(f"LINE quota consumption failed with HTTP {status}")
+    return used
+
+
+def fetch_quota(base: str, token: str, *, timeout: float = READ_TIMEOUT) -> Quota:
+    """This month's limit and use. The month boundary is Japan time; LINE applies that on its side."""
+    status, body = _get(base, token, "/v2/bot/message/quota", timeout=timeout)
+    if status != 200 or not isinstance(body, dict):
+        raise RuntimeError(f"LINE quota failed with HTTP {status}")
+    kind = body.get("type")
+    if kind == "none":
+        try:
+            used = _consumption(base, token, timeout=timeout)
+        except RuntimeError:
+            used = None
+        return Quota(False, None, used, None)
+    if kind != "limited":
+        raise RuntimeError("LINE quota type is not limited or none")
+    limit = _count(body, "value")
+    if limit is None:
+        raise RuntimeError("LINE quota has no limit")
+    used = _consumption(base, token, timeout=timeout)
+    return Quota(True, limit, used, max(0, limit - used))
+
+
+def audience_need(conn: Any, base: str, token: str, today_jst: date, *, timeout: float = READ_TIMEOUT) -> int:
+    """How many recipients this broadcast will be charged for.
+
+    The webhook list misses friends who joined before it was turned on. Insight's `followers` counts every first add
+    and never falls, so current friends are about that minus `blocks`. `targetedReaches` leaves out people whose
+    demographics are uncertain, so it is often smaller; if it is larger, the broadcast uses that instead. The need is
+    the larger of that estimate and the webhook list. Insight is yesterday in Japan time: today's count is not ready yet.
+    """
+    row = conn.cursor(row_factory=dict_row).execute("select count(*) as n from app.line_followers").fetchone()
+    recorded = int(row["n"]) if row else 0
+    yesterday = (today_jst - timedelta(days=1)).strftime("%Y%m%d")
+    status, body = _get(base, token, "/v2/bot/insight/followers", {"date": yesterday}, timeout=timeout)
+    if status != 200 or not isinstance(body, dict) or body.get("status") != "ready":
+        return recorded
+    followers, blocks, reaches = _count(body, "followers"), _count(body, "blocks"), _count(body, "targetedReaches")
+    estimate: int | None = None
+    if followers is not None and blocks is not None:
+        estimate = max(0, followers - blocks)
+    if reaches is not None:
+        estimate = reaches if estimate is None else max(estimate, reaches)
+    if estimate is None and followers is not None:
+        estimate = followers
+    if estimate is None:
+        return recorded
+    return max(recorded, estimate)
+
+
+def quota_plan(quota: Quota, need: int, today_jst: date) -> str:
+    """unlimited, ok, low or short. `low` means today's send fits but fewer than three further days do, inside this month."""
+    if not quota.limited or quota.remaining is None:
+        return "unlimited"
+    if need > quota.remaining:
+        return "short"
+    if need <= 0:
+        return "ok"
+    days_after = calendar.monthrange(today_jst.year, today_jst.month)[1] - today_jst.day
+    horizon = min(LOW_MORE_DAYS, days_after)
+    if quota.remaining - need < need * horizon:
+        return "low"
+    return "ok"
+
+
+def project_month_end(used: int, today_jst: date) -> int:
+    """Straight-line projection of month-end consumption. `today_jst` is a day in LINE's billing month."""
+    days = calendar.monthrange(today_jst.year, today_jst.month)[1]
+    return round(used * days / today_jst.day)
+
+
+def plan_broadcast(conn: Any, base: str, token: str, today_jst: date) -> Plan:
+    quota = fetch_quota(base, token)
+    if not quota.limited:
+        return Plan("unlimited", 0, None, None, quota.used)
+    need = audience_need(conn, base, token, today_jst)
+    return Plan(quota_plan(quota, need, today_jst), need, quota.remaining, quota.limit, quota.used)
+
+
+def alert_maintainer(base: str, maintainer: Maintainer | None, text: str) -> str:
+    """Push to the maintainer. Returns sent, unconfigured or failed. Refuses to use the reader account token:
+    callers pass a Maintainer, and this function has no other credential."""
+    if maintainer is None or not maintainer.token or not maintainer.user_id:
+        return "unconfigured"
+    status = _post(
+        base,
+        maintainer.token,
+        "/v2/bot/message/push",
+        {"to": maintainer.user_id, "messages": [{"type": "text", "text": text}]},
+    )
+    return "sent" if status == 200 else "failed"
+
+
+def quota_short_message(plan: Plan) -> str:
+    remaining = plan.remaining if plan.remaining is not None else 0
+    limit = plan.limit if plan.limit is not None else 0
+    used = plan.used if plan.used is not None else 0
+    return (
+        "GutHub｜LINE 配額不足，今日晨間摘要未發送\n"
+        f"日本時間這個月的免費則數剩 {remaining}（已用 {used}／{limit}），"
+        f"這次約要發給 {plan.need} 人，不夠，所以沒有發送。\n"
+        "中用量每月 3,000 則，不能加購；配額在日本時間每月 1 日 0 時重設。"
+        "人數取網站好友名單，以及 LINE 統計的加入次數減去封鎖數（可觸及人數若更高就用那個），兩者較大的那個。"
+    )
+
+
+def quota_low_message(plan: Plan) -> str:
+    remaining = plan.remaining or 0
+    need = plan.need
+    after = remaining - need
+    more = after // need if need else 0
+    return (
+        "GutHub｜LINE 配額偏低，今日晨間摘要已發送\n"
+        f"發送後約剩 {after} 則。以每天約 {need} 則估計，還能再發 {more} 天，不到 3 天。\n"
+        "中用量每月 3,000 則，不能加購；配額在日本時間每月 1 日 0 時重設。"
+    )
+
+
+def post_reply(base: str, token: str, reply_token: str, text: str) -> int:
+    """Reply API. Free, and not counted against the monthly quota. The reply token is not logged."""
+    return _post(
+        base, token, "/v2/bot/message/reply", {"replyToken": reply_token, "messages": [{"type": "text", "text": text}]}
+    )
+
+
+def _month(today: date) -> str:
+    return f"{today:%Y-%m}"
+
+
+def quota_payload(quota: Quota | None, today: date) -> dict[str, Any]:
+    if quota is None:
+        return {
+            "available": False,
+            "limited": False,
+            "used": None,
+            "remaining": None,
+            "limit": None,
+            "projected": None,
+            "month": _month(today),
+        }
+    if not quota.limited:
+        return {
+            "available": True,
+            "limited": False,
+            "used": quota.used,
+            "remaining": None,
+            "limit": None,
+            "projected": None,
+            "month": _month(today),
+        }
+    used = quota.used if quota.used is not None else 0
+    return {
+        "available": True,
+        "limited": True,
+        "used": used,
+        "remaining": quota.remaining,
+        "limit": quota.limit,
+        "projected": project_month_end(used, today),
+        "month": _month(today),
+    }
+
+
+def follower_snapshot(base: str, token: str, day: date, *, timeout: float) -> dict[str, Any] | None:
+    status, body = _get(base, token, "/v2/bot/insight/followers", {"date": day.strftime("%Y%m%d")}, timeout=timeout)
+    if status != 200 or not isinstance(body, dict) or body.get("status") != "ready":
+        return None
+    followers, reaches, blocks = _count(body, "followers"), _count(body, "targetedReaches"), _count(body, "blocks")
+    if followers is None or reaches is None or blocks is None:
+        return None
+    return {"date": day.isoformat(), "followers": followers, "targetedReaches": reaches, "blocks": blocks}
+
+
+def _delivery(base: str, token: str, day: date, *, timeout: float) -> int | None:
+    """apiBroadcast on the morning the content day is sent (the next calendar day), or None when LINE has no figure."""
+    status, body = _get(
+        base, token, "/v2/bot/insight/message/delivery", {"date": day.strftime("%Y%m%d")}, timeout=timeout
+    )
+    if status != 200 or not isinstance(body, dict) or body.get("status") != "ready":
+        return None
+    return _count(body, "apiBroadcast")
+
+
+def weekly_stats(
+    conn: Any,
+    base: str,
+    token: str,
+    now: datetime | None = None,
+    *,
+    strict: bool = False,
+    read_timeout: float = READ_TIMEOUT,
+) -> dict[str, Any]:
+    """Follower counts, the last seven morning broadcasts and this month's quota. No friend is named."""
+    moment = now if now is not None else datetime.now(TOKYO)
+    today_jst = moment.astimezone(TOKYO).date()
+    end = moment.astimezone(TAIPEI).date() - timedelta(days=1)
+    try:
+        quota = quota_payload(fetch_quota(base, token, timeout=read_timeout), today_jst)
+    except RuntimeError:
+        if strict:
+            raise
+        logger.warning("LINE quota not read")
+        quota = quota_payload(None, today_jst)
+    current_day = today_jst - timedelta(days=1)
+    days = [end - timedelta(days=6 - index) for index in range(7)]
+    found = {
+        row["day"]: row
+        for row in conn.cursor(row_factory=dict_row)
+        .execute("select day, sent_at from app.line_broadcasts where day = any(%s)", (days,))
+        .fetchall()
+    }
+    broadcasts = []
+    for day in days:
+        row = found.get(day)
+        if row is None:
+            status = "none"
+        elif row["sent_at"] is not None:
+            status = "sent"
+        else:
+            status = "claimed"
+        broadcasts.append(
+            {
+                "day": day.isoformat(),
+                "status": status,
+                "apiBroadcast": _delivery(base, token, day + timedelta(days=1), timeout=read_timeout),
+            }
+        )
+    stats = {
+        "followers": {
+            "current": follower_snapshot(base, token, current_day, timeout=read_timeout),
+            "previous": follower_snapshot(base, token, current_day - timedelta(days=7), timeout=read_timeout),
+        },
+        "broadcasts": broadcasts,
+        "quota": quota,
+    }
+    stats["summary"] = weekly_text(stats)
+    return stats
+
+
+def _md(iso: str) -> str:
+    month, day = (int(part) for part in iso.split("-")[1:])
+    return f"{month} 月 {day} 日"
+
+
+def _delta(current: int, previous: int | None) -> str:
+    if previous is None:
+        return "上週沒有數字"
+    change = current - previous
+    if change > 0:
+        return f"較上週 +{change}"
+    if change < 0:
+        return f"較上週 {change}"
+    return "與上週相同"
+
+
+def _count_phrase(label: str, value: int, previous: int | None) -> str:
+    return f"{label} {value}（{_delta(value, previous)}）"
+
+
+def weekly_text(stats: dict[str, Any]) -> str:
+    """The maintainer's Monday message. Counts only."""
+    lines = ["GutHub｜LINE 每週統計"]
+    current = stats["followers"]["current"]
+    previous = stats["followers"]["previous"]
+    if current is None:
+        lines.append("好友數：LINE 統計還沒好（通常要到隔日，日本時間）。")
+    else:
+        earlier = previous or {}
+        lines.append(
+            "好友（截至 "
+            + _md(current["date"])
+            + "，日本時間）："
+            + _count_phrase("加入", current["followers"], earlier.get("followers") if previous else None)
+            + "、"
+            + _count_phrase("可觸及", current["targetedReaches"], earlier.get("targetedReaches") if previous else None)
+            + "、"
+            + _count_phrase("封鎖", current["blocks"], earlier.get("blocks") if previous else None)
+        )
+    lines.append("近 7 日晨間摘要：")
+    labels = {"sent": "已發送", "claimed": "已認領未送出", "none": "無紀錄"}
+    for item in stats["broadcasts"]:
+        line = f"{_md(item['day'])} {labels[item['status']]}"
+        if item["apiBroadcast"] is not None:
+            line += f"，API 群發 {item['apiBroadcast']}"
+        lines.append(line)
+    quota = stats["quota"]
+    month = quota["month"]
+    if not quota["available"]:
+        lines.append(f"本月配額（日本時間 {month}）：讀不到。")
+    elif not quota["limited"]:
+        used = "不知道" if quota["used"] is None else str(quota["used"])
+        lines.append(f"本月配額（日本時間 {month}）：沒有上限，已用 {used} 則。")
+    else:
+        over = ""
+        projected, limit = quota["projected"], quota["limit"]
+        if isinstance(projected, int) and isinstance(limit, int) and projected > limit:
+            over = "，預估會超過上限"
+        lines.append(
+            f"本月配額（日本時間 {month}）：已用 {quota['used']}／{limit}，"
+            f"剩餘 {quota['remaining']}，月底預估約 {projected} 則{over}。"
+        )
+    return "\n".join(lines)
+
+
+def deliver_weekly(
+    url: str,
+    token: str,
+    maintainer: Maintainer | None,
+    *,
+    base: str = LINE_API,
+    now: datetime | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Build the Monday report and push it to the maintainer. Dry-run reads LINE and sends nothing."""
+    with psycopg.connect(url, autocommit=True) as conn:
+        stats = weekly_stats(conn, base, token, now, strict=True)
+    text = stats["summary"]
+    if dry_run:
+        return {"status": "dry-run", "text": text}
+    alert = alert_maintainer(base, maintainer, text)
+    if alert != "sent":
+        return {"status": "alert-failed", "alert": alert, "text": text}
+    return {"status": "sent", "text": text}
+
+
+def broadcast_daily(
+    url: str,
+    day: date,
+    origin: str,
+    token: str | None,
+    base: str = LINE_API,
+    *,
+    maintainer: Maintainer | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Send the day's pick. Without a token it is a dry run: it shows the text and records nothing.
+
+    A live send checks the quota first. quota-short skips without claiming the day, so a later run can still send.
+    The alert goes to `maintainer` (the Paper Watch account). The reader token is only used to read quota and to broadcast.
+    """
+    today_jst = (now if now is not None else datetime.now(TOKYO)).astimezone(TOKYO).date()
     with psycopg.connect(url, autocommit=True) as conn:
         cur = conn.cursor(row_factory=dict_row)
-        picks = ranked(collect(conn, day))
-        if not picks:
+        made = compose(conn, day, origin)
+        if made is None:
             return {"status": "nothing-new"}
-        pick, season = picks[0], season_on(day)
-        text = roundup(season, day, picks, origin) if season else message(pick, origin)
         if token is None:
-            return {"status": "dry-run", "text": text}
+            return {"status": "dry-run", "text": made.text}
+        plan = plan_broadcast(conn, base, token, today_jst)
+        if plan.action == "short":
+            alert = alert_maintainer(base, maintainer, quota_short_message(plan))
+            return {"status": "quota-short", "need": plan.need, "remaining": plan.remaining, "alert": alert}
         cur.execute(
             "insert into app.line_broadcasts (day, retry_key, url) values (%s, %s, %s) on conflict (day) do nothing",
-            (day, uuid.uuid4(), pick.path),
+            (day, uuid.uuid4(), made.path),
         )
         claim = cur.execute("select retry_key, sent_at from app.line_broadcasts where day = %s", (day,)).fetchone()
         assert claim is not None
         if claim["sent_at"] is not None:
             return {"status": "already-sent"}
-        status = _broadcast(base, token, str(claim["retry_key"]), text)
+        status = _broadcast(base, token, str(claim["retry_key"]), made.text)
         # 409: LINE already accepted this retry key, i.e. an earlier attempt went out.
         if status not in (200, 409):
             raise RuntimeError(f"LINE broadcast failed with HTTP {status}")
         cur.execute("update app.line_broadcasts set sent_at = now() where day = %s", (day,))
-        return {"status": "sent", "url": pick.path}
+        result: dict[str, Any] = {"status": "sent", "url": made.path}
+        if plan.action == "low":
+            result["quota"] = "running-low"
+            result["alert"] = alert_maintainer(base, maintainer, quota_low_message(plan))
+        return result

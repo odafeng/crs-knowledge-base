@@ -6,16 +6,25 @@ import os
 import threading
 import uuid
 from collections.abc import Iterator
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
 
 from guthub_api import maintenance
-from guthub_api.line import broadcast_daily, message
+from guthub_api.line import (
+    NOTHING_NEW,
+    Maintainer,
+    broadcast_daily,
+    deliver_weekly,
+    message,
+    project_month_end,
+    reply_text,
+)
 
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
 if not DB_URL:
@@ -25,6 +34,9 @@ if not DB_URL:
 API_DB_URL = f"{DB_URL}{'&' if '?' in DB_URL else '?'}options={quote('-c role=guthub_api')}"
 ORIGIN = "https://guthub.tw"
 TOKEN = "test-channel-token"
+MAINTAINER = "maintainer-line-token"
+MAINTAINER_USER = "U" + "ab" * 16
+TOKYO = ZoneInfo("Asia/Tokyo")
 
 
 def sql(statement: Any, params: Any = None) -> list[Any]:
@@ -35,12 +47,22 @@ def sql(statement: Any, params: Any = None) -> list[Any]:
 
 
 class MockLine:
-    """Answers like the Messaging API's broadcast endpoint, with scripted statuses; remembers retry keys it accepted."""
+    """Answers like the Messaging API: broadcast, quota, insight and the maintainer push.
+
+    Posts are kept in `requests` (the broadcast tests count those). Reads are kept in `reads`.
+    Quota defaults to unlimited so a test that only broadcasts does not trip the guard.
+    """
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.reads: list[dict[str, Any]] = []
         self.statuses: list[int] = []
         self.accepted: set[str] = set()
+        self.quota: dict[str, Any] = {"type": "none"}
+        self.quota_status: int | None = None
+        self.consumption: dict[str, Any] = {"totalUsage": 0}
+        self.insight: dict[str, Any] = {}
+        self.delivery: dict[str, Any] = {}
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
         line = self
@@ -49,15 +71,45 @@ class MockLine:
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
+            def _query_date(self) -> str:
+                query = self.path.partition("?")[2]
+                return dict(part.split("=", 1) for part in query.split("&") if "=" in part).get("date", "")
+
+            def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
+                bare = self.path.split("?", 1)[0]
+                line.reads.append({"path": self.path, "auth": self.headers.get("Authorization")})
+                if bare == "/v2/bot/message/quota" and line.quota_status:
+                    self.send_response(line.quota_status)
+                    self.end_headers()
+                    return
+                if bare == "/v2/bot/message/quota":
+                    body = line.quota
+                elif bare == "/v2/bot/message/quota/consumption":
+                    body = line.consumption
+                elif bare == "/v2/bot/insight/followers":
+                    body = line.insight.get(self._query_date(), {"status": "unready"})
+                elif bare == "/v2/bot/insight/message/delivery":
+                    body = line.delivery.get(self._query_date(), {"status": "unready"})
+                else:
+                    body = {"status": "unready"}
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
             def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 key = self.headers.get("X-Line-Retry-Key", "")
                 line.requests.append(
                     {"path": self.path, "auth": self.headers.get("Authorization"), "key": key, "body": body}
                 )
-                status = line.statuses.pop(0) if line.statuses else (409 if key in line.accepted else 200)
-                if status == 200:
-                    line.accepted.add(key)
+                if self.path == "/v2/bot/message/push":
+                    status = 200
+                else:
+                    status = line.statuses.pop(0) if line.statuses else (409 if key in line.accepted else 200)
+                    if status == 200:
+                        line.accepted.add(key)
                 self.send_response(status)
                 self.send_header("content-length", "2")
                 self.end_headers()
@@ -274,3 +326,193 @@ def test_a_backfilled_paper_is_never_the_days_pick(line: tuple[str, MockLine]) -
     finally:
         sql("delete from app.line_broadcasts where day = %s", (the_day,))
         sql("delete from app.papers where id = %s", (paper,))
+
+
+def _recorded() -> int:
+    return int(sql("select count(*) from app.line_followers")[0][0])
+
+
+def _friends(n: int) -> list[str]:
+    ids = [f"U{uuid.uuid4().hex}" for _ in range(n)]
+    for user_id in ids:
+        sql(
+            "insert into app.line_followers (user_id, display_name, followed_at) values (%s, '測試', now())",
+            (user_id,),
+        )
+    return ids
+
+
+def _drop_friends(ids: list[str]) -> None:
+    sql("delete from app.line_followers where user_id = any(%s)", (ids,))
+
+
+def _limited(mock: MockLine, *, remaining: int, insight_date: str, followers: int, blocks: int, reaches: int) -> None:
+    mock.quota = {"type": "limited", "value": remaining}
+    mock.consumption = {"totalUsage": 0}
+    mock.insight[insight_date] = {
+        "status": "ready",
+        "followers": followers,
+        "targetedReaches": reaches,
+        "blocks": blocks,
+    }
+
+
+def test_reply_text_is_the_morning_roundup_or_a_pointer_to_the_site(day: date) -> None:
+    with psycopg.connect(API_DB_URL) as conn:
+        assert "五年追蹤" in reply_text(conn, ORIGIN, day)
+        assert reply_text(conn, ORIGIN, date(2001, 1, 1)) == NOTHING_NEW
+
+
+def test_quota_short_skips_and_alerts_the_maintainer(day: date, line: tuple[str, MockLine]) -> None:
+    # 00:30 Japan time is still the previous Taipei date, so the insight date proves the billing zone.
+    now = datetime(2026, 12, 10, 0, 30, tzinfo=TOKYO)
+    recorded = _recorded()
+    need = recorded + 40
+    base, mock = line
+    _limited(mock, remaining=need - 1, insight_date="20261209", followers=need + 5, blocks=5, reaches=1)
+    maintainer = Maintainer(MAINTAINER, MAINTAINER_USER)
+    result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=maintainer, now=now)
+    assert result["status"] == "quota-short"
+    assert result["need"] == need and result["remaining"] == need - 1 and result["alert"] == "sent"
+    assert [request["path"] for request in mock.requests] == ["/v2/bot/message/push"]
+    push = mock.requests[0]
+    assert push["auth"] == f"Bearer {MAINTAINER}" and TOKEN not in push["auth"]
+    assert push["body"]["to"] == MAINTAINER_USER and "未發送" in push["body"]["messages"][0]["text"]
+    assert any("date=20261209" in read["path"] for read in mock.reads)
+    assert not any("date=20261208" in read["path"] for read in mock.reads)
+    assert sql("select 1 from app.line_broadcasts where day = %s", (day,)) == []
+    assert TOKEN not in push["body"]["messages"][0]["text"] and MAINTAINER not in push["body"]["messages"][0]["text"]
+
+
+def test_the_webhook_list_wins_when_it_is_larger_than_insight(day: date, line: tuple[str, MockLine]) -> None:
+    ids = _friends(15)
+    try:
+        now = datetime(2026, 12, 10, 12, tzinfo=TOKYO)
+        base, mock = line
+        _limited(mock, remaining=10, insight_date="20261209", followers=2, blocks=0, reaches=1)
+        result = broadcast_daily(
+            API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
+        )
+        assert result["status"] == "quota-short" and result["need"] >= 15
+        assert [request["path"] for request in mock.requests] == ["/v2/bot/message/push"]
+    finally:
+        _drop_friends(ids)
+
+
+def test_insight_wins_when_the_webhook_has_not_seen_everyone(day: date, line: tuple[str, MockLine]) -> None:
+    now = datetime(2026, 12, 10, 12, tzinfo=TOKYO)
+    recorded = _recorded()
+    base, mock = line
+    _limited(
+        mock,
+        remaining=recorded + 29,
+        insight_date="20261209",
+        followers=recorded + 10,
+        blocks=0,
+        reaches=recorded + 30,
+    )
+    result = broadcast_daily(
+        API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
+    )
+    assert result == {
+        "status": "quota-short",
+        "need": recorded + 30,
+        "remaining": recorded + 29,
+        "alert": "sent",
+    }
+
+
+def test_an_unready_insight_falls_back_to_the_webhook_list(day: date, line: tuple[str, MockLine]) -> None:
+    ids = _friends(12)
+    try:
+        now = datetime(2026, 12, 10, 12, tzinfo=TOKYO)
+        base, mock = line
+        mock.quota = {"type": "limited", "value": 5}
+        mock.consumption = {"totalUsage": 0}
+        result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, now=now)
+        assert result["status"] == "quota-short" and result["need"] >= 12 and result["alert"] == "unconfigured"
+        assert mock.requests == []
+    finally:
+        _drop_friends(ids)
+
+
+def test_low_quota_still_sends_and_warns(day: date, line: tuple[str, MockLine]) -> None:
+    now = datetime(2026, 12, 10, 12, tzinfo=TOKYO)
+    recorded = _recorded()
+    need = recorded + 80
+    base, mock = line
+    _limited(mock, remaining=need * 3, insight_date="20261209", followers=need, blocks=0, reaches=0)
+    result = broadcast_daily(
+        API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
+    )
+    assert result["status"] == "sent" and result["quota"] == "running-low" and result["alert"] == "sent"
+    assert [request["path"] for request in mock.requests] == ["/v2/bot/message/broadcast", "/v2/bot/message/push"]
+    assert mock.requests[0]["auth"] == f"Bearer {TOKEN}"
+    assert mock.requests[1]["auth"] == f"Bearer {MAINTAINER}"
+    assert "已發送" in mock.requests[1]["body"]["messages"][0]["text"]
+    assert "還能再發 2 天" in mock.requests[1]["body"]["messages"][0]["text"]
+
+
+def test_the_last_day_of_the_japan_month_does_not_warn_when_today_fits(day: date, line: tuple[str, MockLine]) -> None:
+    now = datetime(2026, 12, 31, 12, tzinfo=TOKYO)
+    recorded = _recorded()
+    need = recorded + 10
+    base, mock = line
+    _limited(mock, remaining=need + 5, insight_date="20261230", followers=need, blocks=0, reaches=0)
+    result = broadcast_daily(
+        API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
+    )
+    assert result["status"] == "sent" and "quota" not in result
+    assert [request["path"] for request in mock.requests] == ["/v2/bot/message/broadcast"]
+
+
+def test_a_quota_outage_does_not_broadcast(day: date, line: tuple[str, MockLine]) -> None:
+    base, mock = line
+    mock.quota_status = 500
+    with pytest.raises(RuntimeError, match="HTTP 500") as error:
+        broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base)
+    assert TOKEN not in str(error.value)
+    assert mock.requests == []
+    assert sql("select 1 from app.line_broadcasts where day = %s", (day,)) == []
+
+
+def test_weekly_report_uses_the_maintainer_account(line: tuple[str, MockLine]) -> None:
+    # 15:30 UTC is 00:30 the next day in Japan and 23:30 the same day in Taipei, so the two calendars differ.
+    now = datetime(2026, 12, 1, 15, 30, tzinfo=UTC)
+    sent_day = date(2026, 11, 24)  # inside the Taipei week, outside a week that ended on the Japan date
+    base, mock = line
+    mock.quota = {"type": "limited", "value": 3000}
+    mock.consumption = {"totalUsage": 600}
+    mock.insight["20261201"] = {"status": "ready", "followers": 120, "targetedReaches": 100, "blocks": 5}
+    mock.insight["20261124"] = {"status": "ready", "followers": 110, "targetedReaches": 90, "blocks": 4}
+    mock.delivery["20261125"] = {"status": "ready", "apiBroadcast": 98}
+    sql(
+        "insert into app.line_broadcasts (day, retry_key, url, sent_at) values (%s, %s, '/news/x/', now())",
+        (sent_day, uuid.uuid4()),
+    )
+    try:
+        dry = deliver_weekly(
+            API_DB_URL, TOKEN, Maintainer(MAINTAINER, MAINTAINER_USER), base=base, now=now, dry_run=True
+        )
+        assert dry["status"] == "dry-run" and mock.requests == []
+        assert "12 月 1 日" in dry["text"] and "+10" in dry["text"]
+        assert "11 月 24 日 已發送，API 群發 98" in dry["text"]
+        assert str(project_month_end(600, date(2026, 12, 2))) in dry["text"]
+        assert "預估會超過上限" in dry["text"]
+        result = deliver_weekly(API_DB_URL, TOKEN, Maintainer(MAINTAINER, MAINTAINER_USER), base=base, now=now)
+        assert result["status"] == "sent"
+        [push] = [request for request in mock.requests if request["path"] == "/v2/bot/message/push"]
+        assert push["auth"] == f"Bearer {MAINTAINER}" and push["body"]["to"] == MAINTAINER_USER
+        assert all(request["auth"] != f"Bearer {TOKEN}" for request in mock.requests)
+        assert any(read["auth"] == f"Bearer {TOKEN}" and "date=20261201" in read["path"] for read in mock.reads)
+        missed = deliver_weekly(API_DB_URL, TOKEN, None, base=base, now=now)
+        assert missed["status"] == "alert-failed" and missed["alert"] == "unconfigured"
+    finally:
+        sql("delete from app.line_broadcasts where day = %s", (sent_day,))
+
+
+def test_the_weekly_job_needs_the_reader_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GUTHUB_DATABASE_URL", API_DB_URL)
+    monkeypatch.delenv("GUTHUB_LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+    assert maintenance.main(["line-weekly"]) == 1
+    assert maintenance.main(["line-weekly", "--dry-run"]) == 1

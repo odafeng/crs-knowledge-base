@@ -128,12 +128,15 @@ jobs:
           [ "$SEARCH" = true ] && SECRETS="$SECRETS,GUTHUB_VOYAGE_API_KEY=voyage-api-key:latest"
           # Home-page feedback is mailed to the admins as it arrives (G15 #350), with the comment digest's Resend key;
           # COMMENT_DIGEST_ENABLED says api-runtime can read it. Without it, feedback waits for the admin page.
-          [ "$DIGEST" = true ] && SECRETS="$SECRETS,GUTHUB_RESEND_API_KEY=resend-api-key:latest" \
-            && ENV="$ENV@GUTHUB_SITE_ORIGIN=${SITE_ORIGIN}"
+          [ "$DIGEST" = true ] && SECRETS="$SECRETS,GUTHUB_RESEND_API_KEY=resend-api-key:latest"
           # Who follows the LINE account (G17): the webhook needs the channel secret (Secret Manager line-channel-secret,
           # readable by api-runtime) to check LINE's signature, and the access token to read the friend's name.
           [ "$LINE_WEBHOOK" = true ] \
             && SECRETS="$SECRETS,GUTHUB_LINE_CHANNEL_SECRET=line-channel-secret:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest"
+          # Reply links and the comment digest use the reader site. Set the origin once.
+          if [ "$DIGEST" = true ] || [ "$LINE_WEBHOOK" = true ]; then
+            ENV="$ENV@GUTHUB_SITE_ORIGIN=${SITE_ORIGIN}"
+          fi
           # Profile pictures (D6 #354): every new picture passes a vision check with the Anthropic key, which api-runtime
           # must be able to read (anthropic-api-key). Without it uploads answer 503 and nothing unchecked is stored.
           [ "$AVATARS" = true ] && SECRETS="$SECRETS,GUTHUB_ANTHROPIC_API_KEY=anthropic-api-key:latest"
@@ -191,15 +194,20 @@ jobs:
       # LINE daily broadcast (G3 #114, ADR-0022): 07:00 Taiwan time, only on days with something new, at most once.
       # It reaches every follower of the account behind the token, so enable it only in the environment whose site
       # readers use (LINE_ENABLED=true there) and point LINE_SITE_ORIGIN at the site those readers should open.
+      # Quota alerts use the Paper Watch maintainer account when PAPER_WATCH_LINE_NOTIFY=true (api-runtime must be
+      # allowed to read those two secrets). They are never sent with the reader official-account token.
       - name: Deploy the LINE daily job
         if: vars.LINE_ENABLED == 'true'
         env:
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
+          LINE_NOTIFY: ${{ vars.PAPER_WATCH_LINE_NOTIFY }}
         run: |
+          SECRETS=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest
+          [ "$LINE_NOTIFY" = true ] && SECRETS="$SECRETS,GUTHUB_MAINTAINER_LINE_TOKEN=paper-watch-line-token:latest,GUTHUB_MAINTAINER_LINE_USER_ID=paper-watch-line-user-id:latest"
           gcloud run jobs deploy line-daily --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --command=python --args=-m,guthub_api.maintenance,line-daily \
-            --set-secrets=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest \
+            --set-secrets="$SECRETS" \
             --set-env-vars="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME},GUTHUB_SITE_ORIGIN=$SITE_ORIGIN" \
             --max-retries=2 --task-timeout=300
           gcloud run jobs add-iam-policy-binding line-daily --project="$PROJECT" --region="$REGION" \
@@ -211,6 +219,32 @@ jobs:
             gcloud scheduler jobs update http line-daily-0700 "${ARGS[@]}"
           else
             gcloud scheduler jobs create http line-daily-0700 "${ARGS[@]}"
+          fi
+
+      # Monday LINE stats (ADR-0044): 08:00 Taiwan time, after that morning's broadcast, same gate as line-daily.
+      # The report is pushed with the Paper Watch maintainer account, never the reader official-account token.
+      - name: Deploy the LINE weekly job
+        if: vars.LINE_ENABLED == 'true'
+        env:
+          LINE_NOTIFY: ${{ vars.PAPER_WATCH_LINE_NOTIFY }}
+        run: |
+          SECRETS=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest
+          [ "$LINE_NOTIFY" = true ] && SECRETS="$SECRETS,GUTHUB_MAINTAINER_LINE_TOKEN=paper-watch-line-token:latest,GUTHUB_MAINTAINER_LINE_USER_ID=paper-watch-line-user-id:latest"
+          gcloud run jobs deploy line-weekly --project="$PROJECT" --region="$REGION" \
+            --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
+            --command=python --args=-m,guthub_api.maintenance,line-weekly \
+            --set-secrets="$SECRETS" \
+            --set-env-vars="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME}" \
+            --max-retries=1 --task-timeout=300
+          gcloud run jobs add-iam-policy-binding line-weekly --project="$PROJECT" --region="$REGION" \
+            --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none
+          ARGS=(--project="$PROJECT" --location="$REGION" --schedule="0 8 * * 1" --time-zone="Asia/Taipei"
+            --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/line-weekly:run"
+            --http-method=POST --oauth-service-account-email="$WORKER_RUNTIME")
+          if gcloud scheduler jobs describe line-weekly-0800 --project="$PROJECT" --location="$REGION" >/dev/null 2>&1; then
+            gcloud scheduler jobs update http line-weekly-0800 "${ARGS[@]}"
+          else
+            gcloud scheduler jobs create http line-weekly-0800 "${ARGS[@]}"
           fi
 
       # Daily comment digest email (G8 #119, ADR-0022): 07:30 Taiwan time, one email per follower and day, naming no

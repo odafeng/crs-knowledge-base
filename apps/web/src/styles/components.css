@@ -791,3 +791,8 @@
 .alerts__status:empty {
   display: none;
 }
+.line-weekly {
+  white-space: pre-wrap;
+  font-size: var(--text-sm);
+  line-height: 1.7;
+}

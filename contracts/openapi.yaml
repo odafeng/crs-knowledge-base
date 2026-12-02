@@ -1460,8 +1460,9 @@ paths:
   /line/webhook:
     post:
       operationId: lineWebhook
-      summary: Events from the GutHub LINE official account (G17); follow stores the friend's display name,
-        unfollow deletes it.
+      summary: Events from the GutHub LINE official account (G17). Follow stores the friend's display name and
+        unfollow deletes it. A text message of 今日, 今天 or 摘要 is answered with the morning roundup; the text is
+        not stored.
       security: []
       requestBody:
         required: true
@@ -1479,11 +1480,12 @@ paths:
         '503': {$ref: '#/components/responses/Unavailable'}
       description: 'Signed by LINE, not by a session: X-Line-Signature must be the base64 HMAC-SHA256 of the raw body
         with the channel secret, or the call is refused with 401 before the body is read. 503 when no channel secret
-        is configured.'
+        is configured. The answer is 200 before any profile read or reply, and inbound message text is never stored.'
   /admin/line-followers:
     get:
       operationId: listLineFollowers
-      summary: Current friends of the LINE official account, newest first.
+      summary: Current friends of the LINE official account, newest first, plus the weekly LINE stats when the channel
+        token is configured.
       security:
       - BearerAuth: []
       responses:
@@ -1497,7 +1499,8 @@ paths:
         '422': {$ref: '#/components/responses/InvalidRequest'}
         '503': {$ref: '#/components/responses/Unavailable'}
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
-        permission. LINE user ids are never returned.'
+        permission. LINE user ids are never returned. stats is null without a channel token; otherwise it is counts
+        only (followers, the last seven broadcasts, this month''s quota).'
       x-required-permission: comments:moderate
   /me/avatar:
     put:
@@ -1662,7 +1665,8 @@ components:
       properties: {}
     LineWebhookBody:
       type: object
-      description: LINE's webhook payload; only follow and unfollow events are used.
+      description: LINE's webhook payload. Follow and unfollow update the friend list. A text of 今日, 今天 or 摘要
+        is replied to. Nothing else is stored.
       properties:
         events: {type: array, items: {type: object}}
     LineWebhookAck:
@@ -1674,7 +1678,7 @@ components:
     LineFollowers:
       type: object
       additionalProperties: false
-      required: [total, items]
+      required: [total, items, stats]
       properties:
         total: {type: integer, minimum: 0}
         items:
@@ -1687,6 +1691,66 @@ components:
             properties:
               displayName: {type: [string, 'null'], description: Null when LINE did not return a profile.}
               followedAt: {type: string, format: date-time}
+        stats:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LineWeeklyStats'
+    LineWeeklyStats:
+      type: object
+      additionalProperties: false
+      description: Monday LINE figures for the maintainer. Counts only; no friend is named.
+      required: [summary, followers, broadcasts, quota]
+      properties:
+        summary: {type: string, minLength: 1, description: The same text the Monday job sends the maintainer.}
+        followers:
+          type: object
+          additionalProperties: false
+          required: [current, previous]
+          properties:
+            current:
+              oneOf:
+              - type: 'null'
+              - $ref: '#/components/schemas/LineFollowerCounts'
+            previous:
+              oneOf:
+              - type: 'null'
+              - $ref: '#/components/schemas/LineFollowerCounts'
+        broadcasts:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items:
+            type: object
+            additionalProperties: false
+            required: [day, status, apiBroadcast]
+            properties:
+              day: {type: string, format: date}
+              status: {type: string, enum: [sent, claimed, none]}
+              apiBroadcast:
+                type: [integer, 'null']
+                minimum: 0
+                description: Messaging API broadcasts LINE counted for the morning this day was sent, or null.
+        quota:
+          type: object
+          additionalProperties: false
+          required: [available, limited, used, remaining, limit, projected, month]
+          properties:
+            available: {type: boolean, description: False when the quota endpoints could not be read.}
+            limited: {type: boolean}
+            used: {type: [integer, 'null'], minimum: 0}
+            remaining: {type: [integer, 'null'], minimum: 0}
+            limit: {type: [integer, 'null'], minimum: 0}
+            projected: {type: [integer, 'null'], minimum: 0, description: Straight-line month-end use, Japan time.}
+            month: {type: string, pattern: '^[0-9]{4}-[0-9]{2}$', description: The Japan-time billing month.}
+    LineFollowerCounts:
+      type: object
+      additionalProperties: false
+      required: [date, followers, targetedReaches, blocks]
+      properties:
+        date: {type: string, format: date, description: Japan-time date the insight figures are for.}
+        followers: {type: integer, minimum: 0}
+        targetedReaches: {type: integer, minimum: 0}
+        blocks: {type: integer, minimum: 0}
     FeedbackRequest:
       type: object
       additionalProperties: false
