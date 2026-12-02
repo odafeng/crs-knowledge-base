@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { findEntries, searchIndex, type SearchEntry } from "./search";
-import type { News, NewsEvent, Paper, Topic } from "./site";
+import {
+  domainBySlug,
+  type News,
+  type NewsEvent,
+  type Paper,
+  type Topic,
+} from "./site";
 
 const topic = {
   key: "mCRC-MSI-H",
@@ -49,6 +55,26 @@ describe("searchIndex", () => {
       "/news/niche2-five-year/",
       "/papers/niche2/",
     ]);
+  });
+
+  it("names a paper filed by specialty alone by its specialty, never 'undefined' (H14)", () => {
+    const filed = {
+      ...paper,
+      id: "fistula",
+      slug: "fistula",
+      topic: "not-a-topic",
+      primaryDomain: "anorectal-diseases",
+      studyType: "Meta-analysis",
+    } as unknown as Paper;
+    const story = { ...news, id: "fistula-news", paperId: "fistula" } as News;
+    const entries = searchIndex([filed], [story], [topic]);
+    const specialty = domainBySlug("anorectal-diseases")?.labelZh;
+    expect(specialty).toBeTruthy();
+    expect(entries.map((e) => e.meta)).toEqual([
+      `最新消息 · ${specialty}`,
+      `${specialty} · Meta-analysis`,
+    ]);
+    for (const entry of entries) expect(entry.text).not.toContain("undefined");
   });
 
   it("includes published NewsEvent briefs with specialty domain labels", () => {
