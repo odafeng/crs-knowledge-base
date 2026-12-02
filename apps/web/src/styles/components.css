@@ -284,7 +284,7 @@
   box-shadow: var(--shadow-2);
   font-size: var(--text-sm);
 }
-.search-results ul {
+.search-results :is(ul, ol) {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -303,11 +303,25 @@
 .search-results a:hover {
   text-decoration: underline;
 }
-.search-results span {
+.search-results ul span {
   display: block;
   color: var(--ink-3);
   font-size: var(--text-xs);
   margin-block-start: 0.125rem;
+}
+.search-results li p {
+  margin-block-start: var(--space-1);
+  color: var(--ink-2);
+  line-height: 1.6;
+}
+.search-results__group {
+  margin-block: var(--space-3) 0;
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+.search-results__note {
+  color: var(--ink-3);
+  font-size: var(--text-xs);
 }
 
 /* Tiles: structured index grid for topics, drugs, tumor board */

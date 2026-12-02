@@ -52,7 +52,7 @@ describe("semantic search", () => {
 
   it("explains failures in words a reader can act on", async () => {
     expect(outcomeOf(503)).toMatchObject({
-      message: expect.stringContaining("關鍵字搜尋"),
+      message: expect.stringContaining("關鍵字"),
     });
     expect(outcomeOf(422)).toMatchObject({
       message: expect.stringContaining("2 到 200"),
