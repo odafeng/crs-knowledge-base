@@ -316,6 +316,8 @@ jobs:
           LINE_NOTIFY: ${{ vars.PAPER_WATCH_LINE_NOTIFY }}
           REVALIDATE: ${{ vars.REVALIDATE_ENABLED }}
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
+          # Same switch as the content-requests job: production only. content-trigger exists only there.
+          CONTENT_REQUESTS: ${{ vars.CONTENT_REQUESTS_ENABLED }}
         run: |
           ARGS=--scheduled; [ "$GUTHUB_ENV_NAME" = staging ] && ARGS=--scheduled,--dry-run
           SECRETS=GUTHUB_CONTENT_DATABASE_URL=guthub-content-database-url:latest,ANTHROPIC_API_KEY=anthropic-api-key:latest,GH_TOKEN=paper-watch-github-token:latest
@@ -340,18 +342,13 @@ jobs:
             gcloud scheduler jobs create http paper-watch-daily "${ARGS[@]}"
           fi
           # paper-review.yml starts the production job with an args override. roles/run.invoker
-          # cannot do that. content-trigger exists only in guthub-prod (runbook-cutover); staging
-          # has no such account, and binding a missing one fails the whole deploy. Skip when it
-          # is absent. A describe error other than "not found" still fails the step.
-          TRIGGER="content-trigger@${PROJECT}.iam.gserviceaccount.com"
-          if gcloud iam service-accounts describe "$TRIGGER" --project="$PROJECT" >"$RUNNER_TEMP/trigger-sa.txt" 2>&1; then
+          # cannot do that. content-trigger exists only where content-requests does
+          # (CONTENT_REQUESTS_ENABLED, production). deployer cannot describe service accounts, so
+          # the same flag decides: staging skips the binding, production always applies it.
+          if [ "$CONTENT_REQUESTS" = true ]; then
             gcloud run jobs add-iam-policy-binding paper-watch --project="$PROJECT" --region="$REGION" \
-              --member="serviceAccount:$TRIGGER" --role="roles/run.jobsExecutorWithOverrides" --format=none
-          elif grep -q -E 'NOT_FOUND|does not exist' "$RUNNER_TEMP/trigger-sa.txt"; then
-            echo "content-trigger is not in $PROJECT; paper-review.yml targets production only, so the override binding is skipped."
-          else
-            cat "$RUNNER_TEMP/trigger-sa.txt" >&2
-            exit 1
+              --member="serviceAccount:content-trigger@${PROJECT}.iam.gserviceaccount.com" \
+              --role="roles/run.jobsExecutorWithOverrides" --format=none
           fi
 
       # Search index (H3 #125): embeds new or changed content daily, after Paper Watch. It writes as the content owner,
