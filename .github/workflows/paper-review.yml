@@ -1,0 +1,69 @@
+name: Review papers
+
+# Start the Paper Watch Cloud Run job for papers the maintainer names.
+# The job still classifies and runs the provenance gate, then opens a held [New Paper]
+# issue. This workflow does not add the `accepted` label and does not publish.
+#
+# Security: content-trigger may execute paper-watch with overrides on that job only
+# (granted in deploy.yml). The jobs.run API can replace container args and env; it cannot
+# replace the entrypoint. This workflow never sends env, task count, or timeout.
+# review_dispatch.py builds the body and allowlists the args: --review plus numeric PMIDs,
+# or --review-doi plus DOI strings, and one known topic.
+on:
+  workflow_dispatch:
+    inputs:
+      pmids:
+        description: 'PubMed IDs (spaces or commas). Leave empty when sending DOIs.'
+        required: false
+        type: string
+      dois:
+        description: 'Congress-abstract DOIs (spaces or commas). Each needs a data/congress-abstracts file.'
+        required: false
+        type: string
+      topic:
+        description: 'Topic key (mCRC-RAS-wt), label (topic:ras-wt), or slug (ras-wt)'
+        required: true
+        type: string
+
+concurrency:
+  group: kb-main-writes
+  cancel-in-progress: false
+
+jobs:
+  start-review:
+    runs-on: ubuntu-latest
+    environment: content
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REVIEW_PMIDS: ${{ inputs.pmids }}
+      REVIEW_DOIS: ${{ inputs.dois }}
+      REVIEW_TOPIC: ${{ inputs.topic }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/392767072259/locations/global/workloadIdentityPools/github/providers/github-oidc
+          service_account: content-trigger@guthub-prod.iam.gserviceaccount.com
+          token_format: access_token
+
+      - name: Build the allowlisted request
+        working-directory: scripts
+        run: python review_dispatch.py > "$RUNNER_TEMP/paper-watch-run.json"
+
+      - name: Start Paper Watch
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$RUNNER_TEMP/paper-watch-run.json" \
+            https://run.googleapis.com/v2/projects/guthub-prod/locations/asia-northeast1/jobs/paper-watch:run >/dev/null

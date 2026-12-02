@@ -25,6 +25,8 @@ COPY newsroom ./newsroom
 COPY contracts/taxonomy.json ./contracts/taxonomy.json
 COPY import_content.py content_writer.py ./
 COPY worker ./worker
+# Maintainer-supplied congress abstracts. --review-doi checks numbers against these files.
+COPY data/congress-abstracts ./data/congress-abstracts
 RUN mkdir -p data docs && chown -R 65532:65532 data docs
 
 ENV PYTHONUNBUFFERED=1

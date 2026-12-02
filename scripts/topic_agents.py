@@ -351,6 +351,12 @@ def build_paper_prompt(paper):
         )
     if note := specialty_note(paper):
         parts.append(note)
+    if paper.get("source") == "conference_abstract":
+        parts.append(
+            "\n**這是會議摘要，不是同儕審查全文**："
+            "期刊欄位是摘要所刊登的增刊。只能依下方摘要原文評分與起草，"
+            "studyType 不要寫成已有同儕審查全文的論文。"
+        )
     if paper.get("maintainer_requested"):
         parts.append(
             "\n**維護者已指定這篇送人工審核**：照實評分，但不論 score 多少，"

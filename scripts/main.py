@@ -19,6 +19,7 @@ from config import (
     save_tracked_dois,
     tracking_key,
 )
+from congress_abstracts import CongressAbstractError, load_congress_paper
 from content_store import content_session
 from create_issues import create_issues
 from digest import accepted_digests, finish, picked
@@ -239,6 +240,34 @@ def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int
     return opened
 
 
+def review_dois(dois: list[str], topic: str, dry_run: bool = False) -> int:
+    """Classify congress abstracts the maintainer names and open a held review issue for each.
+
+    Same gate as ``review_requested``: classification and provenance both run, and nothing is
+    published. The abstract checked by the gate is the file under data/congress-abstracts/,
+    not a publisher page. Every candidate is marked as a conference abstract.
+    """
+    papers = []
+    for doi in dois:
+        paper = load_congress_paper(doi)
+        paper.update(topic=topic, maintainer_requested=True)
+        paper["abstract_status"] = abstract_status(paper.get("abstract", ""))
+        papers.append(paper)
+
+    classify_all(papers, dry_run=dry_run)  # fills in each paper's score and entry in place
+    for paper in papers:
+        score = paper.get("ai_score")
+        paper["gate_reasons"] = [
+            f"會議摘要（非同儕審查全文），維護者指定送審（AI 評分 {score if score is not None else '—'}/5）",
+            *evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons,
+        ]
+    opened = create_issues(papers, dry_run=dry_run)
+    if not dry_run:
+        update_tracking(papers, [], date.today().isoformat())
+    USAGE.report()
+    return opened
+
+
 def review_picks(dry_run: bool = False) -> bool:
     """Send the papers ticked on accepted digest issues to review (#218). Returns False if anything failed.
 
@@ -440,6 +469,7 @@ Examples:
   python main.py --bootstrap --topic generic-CRS      # Seed new topic with 2-year history
   python main.py --reldate 60 --topic generic-CRS     # One-off catch-up over the last 60 days
   python main.py --review 42811047 --topic generic-CRS  # Send a tracked paper to review again
+  python main.py --review-doi 10.1016/j.annonc.2026.08.1044 --topic mCRC-RAS-wt  # Congress abstract
   python main.py --backfill 12 --topic endoscopy       # Fill a thin specialty with up to 12 older papers
         """,
     )
@@ -450,6 +480,12 @@ Examples:
     parser.add_argument("--reldate", type=int, help="PubMed window in days for a one-off catch-up scan")
     parser.add_argument(
         "--review", nargs="+", metavar="PMID", help="Classify these papers and open a review issue for each"
+    )
+    parser.add_argument(
+        "--review-doi",
+        nargs="+",
+        metavar="DOI",
+        help="Classify congress abstracts (Crossref metadata + data/congress-abstracts file) and open a review issue",
     )
     parser.add_argument(
         "--backfill", type=int, metavar="N", help="Publish up to N older papers in --topic as backfill (not news)"
@@ -463,6 +499,18 @@ Examples:
             parser.error("--backfill needs --topic")
         since = args.since or date.today().year - 5
         run_backfill(args.topic, args.backfill, since, args.max_candidates or 4 * args.backfill, dry_run=args.dry_run)
+        return
+
+    if args.review and args.review_doi:
+        parser.error("pass either --review or --review-doi")
+    if args.review_doi:
+        if not args.topic:
+            parser.error("--review-doi needs --topic")
+        try:
+            review_dois(args.review_doi, args.topic, dry_run=args.dry_run)
+        except CongressAbstractError as exc:
+            print(f"[Review] {exc}", file=sys.stderr)
+            sys.exit(1)
         return
 
     if args.review:

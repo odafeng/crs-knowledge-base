@@ -8,5 +8,8 @@ contracts/*
 !worker
 !import_content.py
 !content_writer.py
+!data
+data/*
+!data/congress-abstracts
 **/__pycache__
 **/.pytest_cache

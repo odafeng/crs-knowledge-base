@@ -149,6 +149,18 @@ _BANNERS = {
     "accepted": ("#ebf8ff", "#2b6cb0", "AI 整理，已經人工確認後發布。"),
 }
 
+# Same wording as the hand-written ESMO 2025 pages (bw-ctdna-2025, bw-subseq-2025): a supplement
+# abstract is not a peer-reviewed full text, whatever Crossref's article type says.
+_CONFERENCE_NOTE = "This is a conference abstract. No peer-reviewed journal full text is available."
+_CONFERENCE_BANNERS = {
+    "auto": (
+        "#fffbeb",
+        "#b7791f",
+        "AI 自動整理，未經人工審核。數字已比對會議摘要，這不是同儕審查全文。",
+    ),
+    "accepted": ("#ebf8ff", "#2b6cb0", "AI 整理，已經人工確認後發布。來源是會議摘要，不是同儕審查全文。"),
+}
+
 _DOC_STYLE = """body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 800px; margin: 0 auto; padding: 16px; line-height: 1.7; color: #1a202c; background: #fff; }
 h1 { font-size: 1.3rem; color: #1a365d; border-bottom: 2px solid #3182ce; padding-bottom: 8px; }
 h2 { font-size: 1.1rem; color: #2c5282; margin-top: 24px; }
@@ -167,7 +179,8 @@ _CHECK_LABELS = {"verified": "✓ 摘要中找到", "not_found": "✗ 摘要中�
 def render_doc_page(paper: dict, entry: dict) -> str:
     """Detail page for a published paper. Every model-written string is escaped."""
     e = html.escape
-    bg, fg, banner = _BANNERS[entry["review"]["status"]]
+    conference = paper.get("source") == "conference_abstract"
+    bg, fg, banner = (_CONFERENCE_BANNERS if conference else _BANNERS)[entry["review"]["status"]]
     checks = check_evidence(paper.get("ai_evidence") or [], paper.get("abstract", ""))
     evidence_rows = "\n".join(
         f"<tr><td>{e(c.claim)}</td><td>{e(c.quote or c.url or '—')}</td><td>{_CHECK_LABELS.get(c.status, c.status)}</td></tr>"
@@ -192,6 +205,7 @@ def render_doc_page(paper: dict, entry: dict) -> str:
 <h1>{title}</h1>
 
 <div class="banner" style="background:{bg};color:{fg}">{banner}</div>
+{"" if not conference else f'<div class="note"><strong>Note:</strong> {e(_CONFERENCE_NOTE)}</div>'}
 
 <div class="meta">
 <strong>Journal:</strong> <em>{e(entry["journal"])}</em> {entry["year"] or ""}<br>
@@ -220,7 +234,7 @@ def render_doc_page(paper: dict, entry: dict) -> str:
 {evidence_rows}
 </table>
 
-<details><summary>PubMed 摘要</summary>
+<details><summary>{"會議摘要" if conference else "PubMed 摘要"}</summary>
 <p>{e(paper.get("abstract") or "")}</p>
 </details>
 

@@ -35,7 +35,14 @@ ISSUE_PAYLOAD_FIELDS = (
     "ai_suggested_js",
     "ai_suggested_filename",
     "ai_evidence",
+    # Kept so an accepted congress abstract is still rendered as one, not as a PubMed full text.
+    "source",
 )
+
+
+_SOURCE_LABELS = {
+    "conference_abstract": "CONFERENCE ABSTRACT（會議摘要，非同儕審查全文）",
+}
 
 
 def format_issue_body(paper: dict) -> str:
@@ -67,9 +74,17 @@ def format_issue_body(paper: dict) -> str:
         lines.append("> 核對無誤後加上 `accepted` label，bot 會直接發布這筆（標示為已人工確認）。")
         lines.append("")
 
+    if paper.get("source") == "conference_abstract":
+        lines += [
+            "> [!WARNING]",
+            "> **會議摘要，不是同儕審查全文。** 數字只依維護者放入 repo 的增刊摘要核對。",
+            "",
+        ]
+
     lines.append(f"**Topic**: `{paper.get('topic', '')}`")
     lines.append(f"**Relevance Score**: {score}/5" if score is not None else "**Relevance Score**: N/A (parse failed)")
-    lines.append(f"**Source**: {paper.get('source', 'pubmed').upper()}")
+    source = paper.get("source", "pubmed")
+    lines.append(f"**Source**: {_SOURCE_LABELS.get(source, str(source).upper())}")
     lines.append(f"**Journal**: {paper.get('journal', '')} | **Year**: {paper.get('year', '')}")
 
     if paper.get("doi"):
