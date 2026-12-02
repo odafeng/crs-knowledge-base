@@ -509,6 +509,7 @@ export function sitemapPages(
     ["/topics/", null],
     ["/mcrc/", null],
     ["/robotic/", roboticReviewed],
+    ["/conferences/", null],
     ["/subscribe/", null],
     ["/about/", null],
     ...TAXONOMY_DOMAINS.map((domain): [string, string | null] => {

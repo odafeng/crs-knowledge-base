@@ -1,0 +1,50 @@
+name: Refresh conferences
+
+# The 研討會 page's dates (H16 #372). Monthly, the meetings that ended, are not announced or were last checked
+# 90 days ago are looked up again on their societies' own sites; see scripts/refresh_conferences.py. The site reads
+# the file from GitHub, so this commit reaches it within the hour, without a deploy.
+on:
+  schedule:
+    - cron: '0 2 1 * *' # the 1st of each month, 10:00 Taipei
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print what would change without committing
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-conferences
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install "anthropic>=2.8.0,<3"
+
+      - name: Refresh conference dates
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python scripts/refresh_conferences.py $DRY_RUN
+
+      - name: Commit if changed
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git config user.name "paper-watch[bot]"
+          git config user.email "bot@users.noreply.github.com"
+          git add apps/web/src/lib/conferences.json
+          git diff --cached --quiet || git commit -m "data(conferences): refresh conference dates [auto]"
+          git push

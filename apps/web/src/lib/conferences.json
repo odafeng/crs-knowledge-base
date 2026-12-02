@@ -1,0 +1,258 @@
+{
+  "$comment": "研討會 page (H16 #372). Dates and places only as each society's own site states them; source is the page they were read on. scripts/refresh_conferences.py updates this monthly; the site reads it from GitHub.",
+  "conferences": [
+    {
+      "key": "asco-gi",
+      "name": "ASCO Gastrointestinal Cancers Symposium",
+      "society": "American Society of Clinical Oncology",
+      "start": "2027-01-21",
+      "end": "2027-01-23",
+      "place": "美國・舊金山",
+      "url": "https://www.asco.org/gi",
+      "source": "https://www.asco.org/gi",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "ecco",
+      "name": "ECCO Congress",
+      "society": "European Crohn's and Colitis Organisation",
+      "start": "2027-03-03",
+      "end": "2027-03-06",
+      "place": "丹麥・哥本哈根",
+      "url": "https://www.ecco-ibd.eu/ecco27",
+      "source": "https://www.ecco-ibd.eu/ecco27",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "sages",
+      "name": "SAGES Annual Meeting",
+      "society": "Society of American Gastrointestinal and Endoscopic Surgeons",
+      "start": "2027-04-06",
+      "end": "2027-04-09",
+      "place": "美國・拉斯維加斯",
+      "url": "https://www.sages2027.org/",
+      "source": "https://www.sages2027.org/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "esge-days",
+      "name": "ESGE Days",
+      "society": "European Society of Gastrointestinal Endoscopy",
+      "start": "2027-04-29",
+      "end": "2027-05-01",
+      "place": "葡萄牙・里斯本",
+      "url": "https://esgedays.org/",
+      "source": "https://esgedays.org/general-information/future-esge-days-congresses",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "ddw",
+      "name": "Digestive Disease Week (DDW)",
+      "society": "AASLD, AGA, ASGE, SSAT",
+      "start": "2027-05-15",
+      "end": "2027-05-18",
+      "place": "美國・華盛頓特區",
+      "url": "https://ddw.org/",
+      "source": "https://ddw.org/register/host-city-travel-arrangements/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "ascrs",
+      "name": "ASCRS Annual Scientific Meeting / Tripartite Colorectal Meeting",
+      "society": "American Society of Colon and Rectal Surgeons",
+      "start": "2027-05-22",
+      "end": "2027-05-25",
+      "place": "美國・紐奧良",
+      "url": "https://fascrs.org/Web/Web/Events/2027-Tripartite-Colorectal-Meeting.aspx?hkey=c127c048-a6de-454c-a3f7-98e04bffc901",
+      "source": "https://fascrs.org/Web/Web/Events/2027-Tripartite-Colorectal-Meeting.aspx?hkey=c127c048-a6de-454c-a3f7-98e04bffc901",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "asco",
+      "name": "ASCO Annual Meeting",
+      "society": "American Society of Clinical Oncology",
+      "start": "2027-06-04",
+      "end": "2027-06-08",
+      "place": "美國・芝加哥",
+      "url": "https://www.asco.org/annual-meeting",
+      "source": "https://www.asco.org/annual-meeting",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "eaes",
+      "name": "EAES Annual Congress",
+      "society": "European Association for Endoscopic Surgery",
+      "start": "2027-06-15",
+      "end": "2027-06-18",
+      "place": "德國・杜塞道夫",
+      "url": "https://eaes.eu/eaes-annual-congress/general-information/",
+      "source": "https://eaes.eu/eaes-annual-congress/general-information/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "srs",
+      "name": "SRS Annual Meeting",
+      "society": "Society of Robotic Surgery",
+      "start": "2027-06-23",
+      "end": "2027-06-27",
+      "place": "義大利・羅馬",
+      "url": "https://srsrome2027.com/",
+      "source": "https://srsrome2027.com/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "acpgbi",
+      "name": "ACPGBI Annual Meeting",
+      "society": "Association of Coloproctology of Great Britain and Ireland",
+      "start": "2027-06-28",
+      "end": "2027-06-30",
+      "place": "英國・布萊頓",
+      "url": "https://www.acpgbi.org.uk/events/1829/acpgbi_2027_annual_meeting_brighton",
+      "source": "https://www.acpgbi.org.uk/events/1829/acpgbi_2027_annual_meeting_brighton",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "esmo-gi",
+      "name": "ESMO Gastrointestinal Cancers Congress",
+      "society": "European Society for Medical Oncology",
+      "start": "2027-06-30",
+      "end": "2027-07-03",
+      "place": "西班牙・巴塞隆納",
+      "url": "https://www.esmo.org/meeting-calendar/esmo-gastrointestinal-cancers-congress-2027",
+      "source": "https://www.esmo.org/meeting-calendar/esmo-gastrointestinal-cancers-congress-2027",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "kscp-icrs",
+      "name": "International Colorectal Research Summit (iCRS)",
+      "society": "Korean Society of Coloproctology",
+      "start": "2027-08-27",
+      "end": "2027-08-29",
+      "place": null,
+      "url": "https://www.icrs-kscp.org/",
+      "source": "https://www.colon.or.kr/event_schedule/index.kin?gubun=1&tabs=3",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "apdw",
+      "name": "Asian Pacific Digestive Week (APDW)",
+      "society": "Asian Pacific Digestive Week Federation",
+      "start": "2027-09-02",
+      "end": "2027-09-05",
+      "place": "香港",
+      "url": "https://www.apdwcongress.org/",
+      "source": "https://www.apdwcongress.org/events.html",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "esmo",
+      "name": "ESMO Congress",
+      "society": "European Society for Medical Oncology",
+      "start": "2027-09-17",
+      "end": "2027-09-21",
+      "place": "西班牙・巴塞隆納",
+      "url": "https://www.esmo.org/meeting-calendar/esmo-congress-2027",
+      "source": "https://www.esmo.org/meeting-calendar/esmo-congress-2027",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "acs-cc",
+      "name": "ACS Clinical Congress",
+      "society": "American College of Surgeons",
+      "start": "2027-10-16",
+      "end": "2027-10-19",
+      "place": "美國・聖地牙哥",
+      "url": "https://www.facs.org/for-medical-professionals/conferences-and-meetings/clinical-congress-2027/",
+      "source": "https://www.facs.org/for-medical-professionals/conferences-and-meetings/clinical-congress-2027/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "ueg-week",
+      "name": "UEG Week",
+      "society": "United European Gastroenterology",
+      "start": "2027-10-16",
+      "end": "2027-10-19",
+      "place": "丹麥・哥本哈根",
+      "url": "https://ueg.eu/week",
+      "source": "https://ueg.eu/week",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "esso",
+      "name": "ESSO Congress",
+      "society": "European Society of Surgical Oncology",
+      "start": "2027-11-10",
+      "end": "2027-11-12",
+      "place": "奧地利・維也納",
+      "url": "https://esso46.essoweb.org/",
+      "source": "https://esso46.essoweb.org/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "apfcp",
+      "name": "APFCP Congress",
+      "society": "Asia Pacific Federation of Coloproctology",
+      "start": "2027-11-16",
+      "end": "2027-11-19",
+      "place": "澳洲・雪梨",
+      "url": "https://apfcp2027.org/",
+      "source": "https://apfcp2027.org/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "crsa",
+      "name": "CRSA Worldwide Congress",
+      "society": "Clinical Robotic Surgery Association",
+      "start": null,
+      "end": null,
+      "place": null,
+      "url": "https://clinicalrobotics.com/events/",
+      "source": "https://clinicalrobotics.com/events/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "elsa",
+      "name": "ELSA Congress",
+      "society": "Endoscopic and Laparoscopic Surgeons of Asia",
+      "start": null,
+      "end": null,
+      "place": null,
+      "url": "https://elsasociety.org/",
+      "source": "https://elsasociety.org/events/list/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "eras",
+      "name": "ERAS World Congress",
+      "society": "ERAS Society",
+      "start": null,
+      "end": null,
+      "place": "德國・柏林",
+      "url": "https://erassociety.org/congress/",
+      "source": "https://erassociety.org/congress/",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "escp",
+      "name": "ESCP Scientific Meeting",
+      "society": "European Society of Coloproctology",
+      "start": null,
+      "end": null,
+      "place": "瑞士・日內瓦",
+      "url": "https://www.escp.eu.com/conference-and-events/geneva-2027-22nd-scientific-meeting",
+      "source": "https://www.escp.eu.com/conference-and-events/geneva-2027-22nd-scientific-meeting/venue",
+      "checked": "2026-12-02"
+    },
+    {
+      "key": "iasgo",
+      "name": "IASGO World Congress",
+      "society": "International Association of Surgeons, Gastroenterologists and Oncologists",
+      "start": null,
+      "end": null,
+      "place": null,
+      "url": "https://iasgo.net/",
+      "source": "https://iasgo.net/",
+      "checked": "2026-12-02"
+    }
+  ]
+}

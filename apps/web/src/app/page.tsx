@@ -33,6 +33,12 @@ import {
   listPapers,
   listTopics,
 } from "@/lib/content";
+import {
+  dateRange,
+  loadConferences,
+  taipeiToday,
+  upcoming,
+} from "@/lib/conferences";
 import { buildRecentTicker } from "@/lib/daily";
 import { drugCounts, drugPath } from "@/lib/drugs";
 import {
@@ -75,6 +81,7 @@ export const metadata: Metadata = {
 export default async function Home() {
   // Rendered per request so `next build` never calls the API; API reads stay cached for 300 s (lib/content.ts).
   await connection();
+  const conferences = await loadConferences();
   const [papers, news, topics, daily, eventPage] = await Promise.all([
     listPapers(),
     listNews(),
@@ -321,6 +328,32 @@ export default async function Home() {
                   count: section.cards.length,
                 }))}
               />
+            </section>
+            <section
+              className="rail-section"
+              aria-labelledby="conferences-title"
+            >
+              <div className="rail-head">
+                <h2 className="rail-title" id="conferences-title">
+                  近期研討會
+                </h2>
+                <Link href="/conferences/">全部研討會</Link>
+              </div>
+              <ul className="conf-rail">
+                {upcoming(conferences, taipeiToday())
+                  .slice(0, 3)
+                  .map((c) => (
+                    <li key={c.key}>
+                      <a href={c.url} target="_blank" rel="noopener">
+                        {c.name}
+                      </a>
+                      <span>
+                        {dateRange(c.start!, c.end!)}
+                        {c.place ? ` · ${c.place}` : ""}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
             </section>
             <section className="rail-section" aria-labelledby="board-title">
               <h2 className="rail-title" id="board-title">

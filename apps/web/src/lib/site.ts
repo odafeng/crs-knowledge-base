@@ -361,7 +361,14 @@ export function findingText(html: string): string {
 // --- navigation (templates/base.html.j2) ------------------------------------------------------------------------
 
 export type Area =
-  "home" | "news" | "papers" | "topics" | "subscribe" | "forum" | "about";
+  | "home"
+  | "news"
+  | "papers"
+  | "topics"
+  | "conferences"
+  | "subscribe"
+  | "forum"
+  | "about";
 
 export const NAV: ReadonlyArray<
   readonly [label: string, href: string, area: Area]
@@ -369,6 +376,7 @@ export const NAV: ReadonlyArray<
   ["最新消息", "/news/", "news"],
   ["文獻", "/updates/", "papers"],
   ["主題", "/topics/", "topics"],
+  ["研討會", "/conferences/", "conferences"],
   ["訂閱", "/subscribe/", "subscribe"],
   // Members only (ADR-0022); everyone else sees how to join.
   ["論壇", "/forum/", "forum"],
@@ -402,6 +410,7 @@ export function areaOf(path: string): Area | null {
     ].some((prefix) => path.startsWith(prefix))
   )
     return "topics";
+  if (path.startsWith("/conferences/")) return "conferences";
   if (path.startsWith("/subscribe/")) return "subscribe";
   if (path.startsWith("/forum/")) return "forum";
   if (path.startsWith("/about/")) return "about";

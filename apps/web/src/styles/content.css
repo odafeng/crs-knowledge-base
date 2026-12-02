@@ -894,3 +894,75 @@
     padding-block-start: 0.75rem;
   }
 }
+
+/* Conferences (H16 #372) */
+.conf-month {
+  margin-block-start: var(--space-6);
+}
+.conf-month h2 {
+  font-size: var(--text-lg);
+  margin-block-end: var(--space-2);
+}
+.conf-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-block-start: 1px solid var(--line);
+}
+.conf-list li {
+  padding-block: var(--space-3);
+  border-block-end: 1px solid var(--line);
+}
+.conf-list h3 {
+  margin-block: var(--space-1);
+  font-size: var(--text-base);
+}
+.conf-list h3 a {
+  text-decoration: none;
+}
+.conf-list h3 a:hover {
+  text-decoration: underline;
+}
+.conf-list__when {
+  color: var(--brand);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.conf-list__now {
+  display: inline-block;
+  margin-inline-start: var(--space-2);
+  padding: 0.0625rem 0.4375rem;
+  border-radius: var(--radius-chip);
+  background: var(--tint);
+  font-size: 0.75rem;
+}
+.conf-list__meta,
+.conf-note {
+  color: var(--ink-3);
+  font-size: var(--text-sm);
+}
+.conf-note {
+  margin-block-start: var(--space-6);
+}
+.conf-rail {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+}
+.conf-rail li {
+  padding-block: var(--space-2);
+  border-block-end: 1px solid var(--line);
+}
+.conf-rail li:last-child {
+  border-block-end: 0;
+}
+.conf-rail a {
+  font-weight: 600;
+  text-decoration: none;
+}
+.conf-rail span {
+  display: block;
+  color: var(--ink-3);
+  font-size: var(--text-xs);
+}

@@ -43,6 +43,12 @@ export async function TopicIndex({
         </p>
       </header>
       {groups.length > 1 && (
+        // The mobile tab bar has no room for 研討會, so the browsing hub links it (H16 #372).
+        <p className="page__more">
+          <Link href="/conferences/">國際研討會的日期與地點 →</Link>
+        </p>
+      )}
+      {groups.length > 1 && (
         <section className="page__section" aria-labelledby="group-specialties">
           <h2 id="group-specialties">八大專科領域</h2>
           <ul className="tile-grid">
