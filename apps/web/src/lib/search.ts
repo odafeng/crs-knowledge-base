@@ -58,7 +58,13 @@ export function searchIndex(
 ): SearchEntry[] {
   const label = (key: string) => topics.find((t) => t.key === key)?.label;
   const paperById = (id: string) => papers.find((p) => p.id === id);
-  const topicOfPaper = (id: string) => label(paperById(id)?.topic ?? "");
+  // Papers filed by specialty alone have no topic label; their primary specialty names them instead.
+  const placeOf = (paper: Paper | undefined) =>
+    paper &&
+    (label(paper.topic) ??
+      domainBySlug(domainsOfPaper(paper)[0] ?? "")?.labelZh);
+  const meta = (...parts: (string | undefined)[]) =>
+    parts.filter(Boolean).join(" · ");
   return [
     ...events.map((event) => {
       const primary = event.primaryDomain
@@ -83,7 +89,7 @@ export function searchIndex(
     ...news.map((n) => ({
       path: newsPath(n),
       title: headline(n),
-      meta: `最新消息 · ${topicOfPaper(n.paperId)}`,
+      meta: meta("最新消息", placeOf(paperById(n.paperId))),
       text: [
         headline(n),
         n.dek,
@@ -96,7 +102,7 @@ export function searchIndex(
     ...papers.map((p) => ({
       path: paperPath(p),
       title: paperTitle(p),
-      meta: `${label(p.topic)} · ${p.studyType}`,
+      meta: meta(placeOf(p), p.studyType),
       text: [
         p.id,
         p.regimen,
@@ -109,6 +115,7 @@ export function searchIndex(
         p.result,
         p.bottomLine,
       ]
+        .filter(Boolean)
         .join(" ")
         .toLowerCase(),
     })),
