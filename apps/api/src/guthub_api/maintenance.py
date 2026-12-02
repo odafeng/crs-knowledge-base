@@ -3,6 +3,7 @@
 python -m guthub_api.maintenance purge-deleted-authors
 python -m guthub_api.maintenance announce-news
 python -m guthub_api.maintenance line-daily [--dry-run] [--date YYYY-MM-DD]
+python -m guthub_api.maintenance line-weekly [--dry-run]
 python -m guthub_api.maintenance comment-digest [--dry-run] [--date YYYY-MM-DD] [--sample-to ADDRESS]
 
 purge-deleted-authors clears the private author mapping of comments and forum posts deleted more than 90 days ago and removes
@@ -11,7 +12,10 @@ daily. announce-news pushes stories published in the last two days to subscribed
 (guthub_api.announce, C5 #95); it also needs GUTHUB_VAPID_PRIVATE_KEY and GUTHUB_VAPID_SUBJECT. Both connect as
 guthub_api through GUTHUB_DATABASE_URL, like the API. line-daily broadcasts the day's pick to the GutHub LINE account
 (guthub_api.line, G3 #114) with GUTHUB_LINE_CHANNEL_ACCESS_TOKEN; --dry-run prints it without sending. It runs at 07:00
-and sends what went public the day before, since Paper Watch publishes at 16:00. comment-digest emails each follower
+and sends what went public the day before, since Paper Watch publishes at 16:00. It reads the monthly quota first and
+skips rather than exceeding it. line-weekly runs Mondays at 08:00 and pushes follower, broadcast and quota counts to
+the maintainer. Both alerts use GUTHUB_MAINTAINER_LINE_TOKEN and GUTHUB_MAINTAINER_LINE_USER_ID (the Paper Watch LINE
+account); they never push with the reader account token. comment-digest emails each follower
 how many comments others published the day before on the papers they follow (guthub_api.digest, G8 #119) with
 GUTHUB_RESEND_API_KEY; --dry-run counts and previews without sending, --sample-to mails one made-up digest to the
 given address instead (to check the key) and touches no reader's data. The same run mails new home-page feedback to
@@ -22,7 +26,8 @@ import argparse
 import json
 import logging
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
+from typing import Any
 
 import psycopg
 
@@ -30,7 +35,7 @@ from guthub_api.announce import announce_news, web_push
 from guthub_api.daily import TAIPEI
 from guthub_api.digest import send_digests, send_sample
 from guthub_api.feedback import send_feedback_digest
-from guthub_api.line import broadcast_daily
+from guthub_api.line import Maintainer, broadcast_daily, deliver_weekly, line_day
 from guthub_api.settings import Settings
 
 logger = logging.getLogger("guthub_api.maintenance")
@@ -38,9 +43,19 @@ logger = logging.getLogger("guthub_api.maintenance")
 DUE = "deleted_at < now() - interval '90 days'"
 
 
-def line_day(now: datetime) -> date:
-    """The day line-daily reports on: the day before the run, so the 07:00 message carries the 16:00 papers (#114)."""
-    return now.astimezone(TAIPEI).date() - timedelta(days=1)
+def _maintainer(settings: Settings) -> Maintainer | None:
+    token, user = settings.maintainer_line_token, settings.maintainer_line_user_id
+    if token is None or user is None:
+        return None
+    return Maintainer(token.get_secret_value(), user.get_secret_value())
+
+
+def _failed(result: dict[str, Any]) -> bool:
+    status = result.get("status")
+    if status == "failed" or status == "alert-failed":
+        return True
+    # A skipped broadcast with no maintainer push must still fail the job, so the job-failure email fires.
+    return status == "quota-short" and result.get("alert") != "sent"
 
 
 def purge_deleted_authors(url: str) -> dict[str, int]:
@@ -58,8 +73,12 @@ def purge_deleted_authors(url: str) -> dict[str, int]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job", choices=["purge-deleted-authors", "announce-news", "line-daily", "comment-digest"])
-    parser.add_argument("--dry-run", action="store_true", help="line-daily, comment-digest: print, send nothing")
+    parser.add_argument(
+        "job", choices=["purge-deleted-authors", "announce-news", "line-daily", "line-weekly", "comment-digest"]
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="line-daily, line-weekly, comment-digest: print, send nothing"
+    )
     parser.add_argument(
         "--date",
         type=date.fromisoformat,
@@ -82,6 +101,18 @@ def main(argv: list[str] | None = None) -> int:
             args.date or line_day(datetime.now(TAIPEI)),
             settings.site_origin,
             None if args.dry_run or token is None else token.get_secret_value(),
+            maintainer=None if args.dry_run else _maintainer(settings),
+        )
+    elif args.job == "line-weekly":
+        token = settings.line_channel_access_token
+        if token is None:
+            print("GUTHUB_LINE_CHANNEL_ACCESS_TOKEN is required", file=sys.stderr)
+            return 1
+        result = deliver_weekly(
+            url,
+            token.get_secret_value(),
+            None if args.dry_run else _maintainer(settings),
+            dry_run=args.dry_run,
         )
     elif args.job == "comment-digest":
         key = settings.resend_api_key
@@ -108,10 +139,11 @@ def main(argv: list[str] | None = None) -> int:
         result = announce_news(url, web_push(settings.vapid_private_key.get_secret_value(), settings.vapid_subject))
     else:
         result = purge_deleted_authors(url)
-    # One JSON line, so Cloud Logging can parse it; no identifiers, only counts.
+    # One JSON line, so Cloud Logging can parse it; no identifiers, only counts. Never a token.
     print(json.dumps({"job": args.job, **result}, ensure_ascii=False))
     # A digest that could not be sent stays claimed but unsent, so the job's retry sends it; fail to trigger that.
-    return 1 if result.get("status") == "failed" else 0
+    # A quota skip that could not reach the maintainer fails too, so the job-failure email is the backup alert.
+    return 1 if _failed(result) else 0
 
 
 if __name__ == "__main__":

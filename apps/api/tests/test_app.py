@@ -62,6 +62,15 @@ def test_deployed_environments_require_a_database(monkeypatch: pytest.MonkeyPatc
         Settings(environment=environment)  # pyright: ignore[reportArgumentType]
 
 
+def test_maintainer_line_credentials_stay_out_of_repr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GUTHUB_MAINTAINER_LINE_TOKEN", "maintainer-token-value")
+    monkeypatch.setenv("GUTHUB_MAINTAINER_LINE_USER_ID", "U" + "ab" * 16)
+    settings = Settings()
+    assert settings.maintainer_line_token is not None and settings.maintainer_line_user_id is not None
+    assert "maintainer-token-value" not in repr(settings)
+    assert "abab" not in repr(settings)
+
+
 def test_settings_reject_unknown_environment() -> None:
     with pytest.raises(ValidationError):
         Settings(environment="prod")  # pyright: ignore[reportArgumentType]

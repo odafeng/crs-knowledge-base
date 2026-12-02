@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     # Who follows the account (G17): the channel secret that signs LINE's webhook calls (Secret Manager
     # line-channel-secret). Unset: the webhook answers 503 and nothing is recorded.
     line_channel_secret: SecretStr | None = None
+    # Maintainer alerts for a skipped or thin LINE quota, and the Monday stats (ADR-0044). The Paper Watch
+    # account (Secret Manager paper-watch-line-token and paper-watch-line-user-id), never the reader official
+    # account. Unset: a skipped broadcast fails the job so the job-failure email still fires.
+    maintainer_line_token: SecretStr | None = None
+    maintainer_line_user_id: SecretStr | None = None
     # Profile pictures (D6 #354): the Anthropic key for the vision check every new picture passes (Secret Manager
     # anthropic-api-key). Unset: uploads answer 503 and no unchecked picture is ever stored.
     anthropic_api_key: SecretStr | None = None

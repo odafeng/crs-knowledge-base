@@ -35,7 +35,7 @@ Cloud Run 服務與排程 jobs 皆由 GitHub environment 變數控制（`PAPER_W
 - `content-requests`：處理文獻、新聞與 Newsroom 事件頁的管理員撤下按鈕與 GitHub Issue 人工請求（Single Content Writer，ADR-0021）。
 - `search-index`：每日 01:30 更新 Voyage AI 語意向量索引。
 - `purge-deleted-authors`：每日 03:30 清除已刪除超過 90 天之留言／論壇作者對應與帳號。
-- `line-daily`（07:00）、`comment-digest`（07:30）、`announce-news`（每 30 分鐘，視 `PUSH_ENABLED`）、`regulatory-watch`（每週一 09:00，視 `REGULATORY_WATCH_ENABLED`）。
+- `line-daily`（07:00）、`line-weekly`（每週一 08:00，視 `LINE_ENABLED`）、`comment-digest`（07:30）、`announce-news`（每 30 分鐘，視 `PUSH_ENABLED`）、`regulatory-watch`（每週一 09:00，視 `REGULATORY_WATCH_ENABLED`）。
 
 ## 建置工作如何追蹤
 

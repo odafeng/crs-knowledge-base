@@ -190,7 +190,42 @@ Cloud Scheduler 每個帳單帳戶有 3 個免費排程，超過後每個每月 
 3. 先乾跑看訊息內容，不會發送：`gcloud run jobs execute line-daily --args=-m,guthub_api.maintenance,line-daily,--dry-run`（job 部署後）或在本機執行 `python -m guthub_api.maintenance line-daily --dry-run --date <有新內容的日期>`。
 4. **guthub.tw 上線後**，在 GitHub environment `production`（不是 repository 變數）設定 `LINE_ENABLED=true`，再執行一次 Deploy production。會建立 `line-daily` job 與每天 07:00 的排程。token 只放在 `guthub-prod`，staging 沒有，所以不要在 `staging` environment 開啟。
 
-broadcast 會送給這個帳號的**所有**追蹤者，所以只在給讀者用的帳號啟用；不要把 Paper Watch 通知維護者用的既有帳號 token 放進來。訊息按收件人計算，超過每月額度時 LINE 回 429，job 失敗告警會通知。
+broadcast 會送給這個帳號的**所有**追蹤者，所以只在給讀者用的帳號啟用；不要把 Paper Watch 通知維護者用的既有帳號 token 放進來。
+
+## LINE 配額、今日回覆與每週統計（ADR-0044）
+
+讀者帳號是中用量：每月 3,000 則免費訊息，**不能加購**。超過時 LINE 回 429。額度以日本時間每月 1 日 0 時重設，不是台北時間。
+
+`line-daily` 發送前會先看剩餘則數。不夠這一次（人數取網站好友名單與 LINE 統計的較大值）就跳過，狀態是 `quota-short`，不讓它打到 429。剩不到大約 3 天、而且那些天還在這個日本時間月份裡，仍會發送，並通知維護者配額偏低。
+
+讀者傳「今日」、「今天」或「摘要」時，webhook 用免費的 Reply API 回當天晨間摘要（跟 07:00 那則同一份）。其他文字不回，留給 Official Account Manager 的自動回覆，避免回兩次。訊息內容不進資料庫。
+
+每週一 08:00（台北時間，在當天 07:00 的推播之後）`line-weekly` 把好友數（含一週變化）、近 7 日推播與本月用量推給維護者。同一份也出現在 `/admin/line/`。
+
+維護者通知走 Paper Watch 那組帳號，**不要**用讀者官方帳號的 token。部署在 `LINE_ENABLED=true` 且 GitHub environment 的 `PAPER_WATCH_LINE_NOTIFY=true` 時，把這兩個既有 secret 掛上 job：
+
+- `paper-watch-line-token` → `GUTHUB_MAINTAINER_LINE_TOKEN`
+- `paper-watch-line-user-id` → `GUTHUB_MAINTAINER_LINE_USER_ID`
+
+`line-daily` 與 `line-weekly` 跑在 `api-runtime`，Paper Watch 跑在 `worker-runtime`。若 `api-runtime` 還不能讀這兩個 secret，要另外授權：
+
+```sh
+for S in paper-watch-line-token paper-watch-line-user-id; do
+  gcloud secrets add-iam-policy-binding "$S" --project=$P \
+    --member=serviceAccount:api-runtime@$P.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+done
+```
+
+沒有這組 secret 時，配額不足或週報送不出去會讓 job 失敗，既有的 Cloud Run job 失敗告警會寄信。那個備援同樣不經過讀者官方帳號。
+
+上線步驟（不要在這個 PR 直接部署正式環境）：
+
+1. 確認 `guthub-prod` 已有 `paper-watch-line-token` 與 `paper-watch-line-user-id`（沒有就先建立，內容是維護者自己的 LINE，不是 `@742rxviu`）。
+2. 把上面的 `secretAccessor` 給 `api-runtime`。
+3. 在 GitHub environment `production`（不是 repository 變數，也不是 staging）設 `PAPER_WATCH_LINE_NOTIFY=true`。`LINE_ENABLED` 維持 true。
+4. Official Account Manager 不要對「今日」「今天」「摘要」設自動回覆。
+5. 手動跑 Deploy production，並在審核時核准。workflow 會更新 `line-daily`（排程仍是每天 07:00，訊息格式不變），並建立 `line-weekly` 與排程 `line-weekly-0800`（每週一 08:00，`Asia/Taipei`）。
+6. 乾跑確認沒有真的推播：`gcloud run jobs execute line-weekly --project=$P --region=asia-northeast1 --args=-m,guthub_api.maintenance,line-weekly,--dry-run`。用手機傳「今日」給官方帳號，確認回覆；打開 `/admin/line/` 看每週統計。
 
 ## 告警
 

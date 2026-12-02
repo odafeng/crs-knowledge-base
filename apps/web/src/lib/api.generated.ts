@@ -1128,8 +1128,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Events from the GutHub LINE official account (G17); follow stores the friend's display name, unfollow deletes it.
-         * @description Signed by LINE, not by a session: X-Line-Signature must be the base64 HMAC-SHA256 of the raw body with the channel secret, or the call is refused with 401 before the body is read. 503 when no channel secret is configured.
+         * Events from the GutHub LINE official account (G17). Follow stores the friend's display name and unfollow deletes it. A text message of 今日, 今天 or 摘要 is answered with the morning roundup; the text is not stored.
+         * @description Signed by LINE, not by a session: X-Line-Signature must be the base64 HMAC-SHA256 of the raw body with the channel secret, or the call is refused with 401 before the body is read. 503 when no channel secret is configured. The answer is 200 before any profile read or reply, and inbound message text is never stored.
          */
         post: operations["lineWebhook"];
         delete?: never;
@@ -1146,8 +1146,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Current friends of the LINE official account, newest first.
-         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. LINE user ids are never returned.
+         * Current friends of the LINE official account, newest first, plus the weekly LINE stats when the channel token is configured.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. LINE user ids are never returned. stats is null without a channel token; otherwise it is counts only (followers, the last seven broadcasts, this month's quota).
          */
         get: operations["listLineFollowers"];
         put?: never;
@@ -1231,7 +1231,7 @@ export interface components {
             avatar: string;
         };
         GooglePictureRequest: Record<string, never>;
-        /** @description LINE's webhook payload; only follow and unfollow events are used. */
+        /** @description LINE's webhook payload. Follow and unfollow update the friend list. A text of 今日, 今天 or 摘要 is replied to. Nothing else is stored. */
         LineWebhookBody: {
             events?: Record<string, never>[];
         };
@@ -1247,6 +1247,46 @@ export interface components {
                 /** Format: date-time */
                 followedAt: string;
             }[];
+            stats: null | components["schemas"]["LineWeeklyStats"];
+        };
+        /** @description Monday LINE figures for the maintainer. Counts only; no friend is named. */
+        LineWeeklyStats: {
+            /** @description The same text the Monday job sends the maintainer. */
+            summary: string;
+            followers: {
+                current: null | components["schemas"]["LineFollowerCounts"];
+                previous: null | components["schemas"]["LineFollowerCounts"];
+            };
+            broadcasts: {
+                /** Format: date */
+                day: string;
+                /** @enum {string} */
+                status: "sent" | "claimed" | "none";
+                /** @description Messaging API broadcasts LINE counted for the morning this day was sent, or null. */
+                apiBroadcast: number | null;
+            }[];
+            quota: {
+                /** @description False when the quota endpoints could not be read. */
+                available: boolean;
+                limited: boolean;
+                used: number | null;
+                remaining: number | null;
+                limit: number | null;
+                /** @description Straight-line month-end use */
+                projected: number | null;
+                /** @description The Japan-time billing month. */
+                month: string;
+            };
+        };
+        LineFollowerCounts: {
+            /**
+             * Format: date
+             * @description Japan-time date the insight figures are for.
+             */
+            date: string;
+            followers: number;
+            targetedReaches: number;
+            blocks: number;
         };
         FeedbackRequest: {
             /** @description Trimmed; line breaks allowed. */
