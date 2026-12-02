@@ -339,13 +339,20 @@ jobs:
           else
             gcloud scheduler jobs create http paper-watch-daily "${ARGS[@]}"
           fi
-          # paper-review.yml starts this job with an args override. roles/run.invoker cannot
-          # do that. This role adds run.jobs.runWithOverrides and is bound only to paper-watch,
-          # so content-trigger still cannot override content-requests or change the job image.
-          # The workflow's body is built by review_dispatch.py (args only, no env).
-          gcloud run jobs add-iam-policy-binding paper-watch --project="$PROJECT" --region="$REGION" \
-            --member="serviceAccount:content-trigger@${PROJECT}.iam.gserviceaccount.com" \
-            --role="roles/run.jobsExecutorWithOverrides" --format=none
+          # paper-review.yml starts the production job with an args override. roles/run.invoker
+          # cannot do that. content-trigger exists only in guthub-prod (runbook-cutover); staging
+          # has no such account, and binding a missing one fails the whole deploy. Skip when it
+          # is absent. A describe error other than "not found" still fails the step.
+          TRIGGER="content-trigger@${PROJECT}.iam.gserviceaccount.com"
+          if gcloud iam service-accounts describe "$TRIGGER" --project="$PROJECT" >"$RUNNER_TEMP/trigger-sa.txt" 2>&1; then
+            gcloud run jobs add-iam-policy-binding paper-watch --project="$PROJECT" --region="$REGION" \
+              --member="serviceAccount:$TRIGGER" --role="roles/run.jobsExecutorWithOverrides" --format=none
+          elif grep -q -E 'NOT_FOUND|does not exist' "$RUNNER_TEMP/trigger-sa.txt"; then
+            echo "content-trigger is not in $PROJECT; paper-review.yml targets production only, so the override binding is skipped."
+          else
+            cat "$RUNNER_TEMP/trigger-sa.txt" >&2
+            exit 1
+          fi
 
       # Search index (H3 #125): embeds new or changed content daily, after Paper Watch. It writes as the content owner,
       # so it needs guthub-content-database-url, which exists once the content writers run on Cloud Run

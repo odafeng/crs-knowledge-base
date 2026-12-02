@@ -123,4 +123,7 @@ def test_deploy_grants_override_execution_only_on_paper_watch():
     requests = text.split("Deploy the content requests job", 1)[1]
     assert "roles/run.jobsExecutorWithOverrides" in paper
     assert "roles/run.jobsExecutorWithOverrides" not in requests
-    assert "serviceAccount:content-trigger@${PROJECT}.iam.gserviceaccount.com" in paper
+    assert 'TRIGGER="content-trigger@${PROJECT}.iam.gserviceaccount.com"' in paper
+    # Staging has no content-trigger. The binding runs only after describe succeeds.
+    assert paper.index("iam service-accounts describe") < paper.index("roles/run.jobsExecutorWithOverrides")
+    assert "NOT_FOUND|does not exist" in paper
