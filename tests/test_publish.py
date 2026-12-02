@@ -94,6 +94,17 @@ class TestPublishPaper:
         entry = publish_paper(_paper(), "accepted", TODAY, kb)
         assert "已經人工確認" in (kb.root / entry["file"]).read_text()
 
+    def test_a_conference_abstract_is_stored_as_an_abstract_and_labelled_on_the_page(self, kb):
+        paper = _paper(id="conf-abs-2026")
+        paper["source"] = "conference_abstract"
+        paper["topic"] = "mCRC-RAS-wt"
+        entry = publish_paper(paper, "accepted", TODAY, kb)
+        assert entry["source"] == "abstract"
+        page = (kb.root / entry["file"]).read_text()
+        assert "No peer-reviewed journal full text is available." in page
+        assert "會議摘要" in page
+        assert validate_data(kb.load(), kb.root) == []
+
     @pytest.mark.parametrize(
         ("overrides", "message"),
         [
@@ -351,7 +362,7 @@ class TestWorkflowContract:
         assert "github.event.issue.user.type == 'Bot'" in text
 
     def test_kb_writers_share_concurrency_group(self):
-        for name in ("paper-watch.yml", "paper-accept.yml", "unpublish.yml"):
+        for name in ("paper-watch.yml", "paper-accept.yml", "unpublish.yml", "paper-review.yml"):
             assert "group: kb-main-writes" in (ROOT / ".github" / "workflows" / name).read_text(), name
 
     def test_unpublish_inputs_not_interpolated_in_shell(self):

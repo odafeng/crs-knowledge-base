@@ -339,6 +339,13 @@ jobs:
           else
             gcloud scheduler jobs create http paper-watch-daily "${ARGS[@]}"
           fi
+          # paper-review.yml starts this job with an args override. roles/run.invoker cannot
+          # do that. This role adds run.jobs.runWithOverrides and is bound only to paper-watch,
+          # so content-trigger still cannot override content-requests or change the job image.
+          # The workflow's body is built by review_dispatch.py (args only, no env).
+          gcloud run jobs add-iam-policy-binding paper-watch --project="$PROJECT" --region="$REGION" \
+            --member="serviceAccount:content-trigger@${PROJECT}.iam.gserviceaccount.com" \
+            --role="roles/run.jobsExecutorWithOverrides" --format=none
 
       # Search index (H3 #125): embeds new or changed content daily, after Paper Watch. It writes as the content owner,
       # so it needs guthub-content-database-url, which exists once the content writers run on Cloud Run

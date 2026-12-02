@@ -40,6 +40,7 @@ BACKEND_PATHS: tuple[str, ...] = (
     "contracts/taxonomy.json",
     "import_content.py",
     "content_writer.py",
+    "data/congress-abstracts",
     ".github/workflows/deploy.yml",
     ".github/workflows/deploy-staging.yml",
 )

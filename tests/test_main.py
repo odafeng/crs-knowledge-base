@@ -172,6 +172,81 @@ class TestReviewRequested:
             main.main()
 
 
+ABSTRACT = "Patients received panitumumab. The response rate was 40%. Median OS was 20.1 months."
+
+
+class TestReviewDois:
+    """A congress abstract not in PubMed is classified and held. It is never published from this path."""
+
+    def _classify(self, papers, dry_run=False):
+        for paper in papers:
+            paper.update(
+                ai_score=2,
+                ai_analysis="",
+                ai_parse_failed=False,
+                ai_suggested_js={"id": "hsu-2026", "studyType": "Post-hoc analysis", "result": "40%"},
+                ai_evidence=[],
+            )
+        return []
+
+    def test_a_low_score_still_opens_a_held_issue_and_does_not_publish(self):
+        from unittest.mock import patch
+
+        loaded = {
+            "doi": "10.1016/j.annonc.2026.08.1044",
+            "title": "857P",
+            "abstract": ABSTRACT,
+            "source": "conference_abstract",
+            "journal": "Ann Oncol",
+            "year": "2026",
+        }
+        with (
+            patch("main.load_congress_paper", return_value=dict(loaded)),
+            patch("main.classify_all", side_effect=self._classify),
+            patch("main.create_issues") as issues,
+            patch("main.update_tracking"),
+            patch("main.publish_paper") as publish,
+        ):
+            from main import review_dois
+
+            review_dois(["10.1016/j.annonc.2026.08.1044"], "mCRC-RAS-wt")
+
+        (held,) = issues.call_args.args
+        assert held[0]["source"] == "conference_abstract"
+        assert held[0]["topic"] == "mCRC-RAS-wt"
+        assert held[0]["abstract"] == ABSTRACT
+        assert held[0]["gate_reasons"][0].startswith("會議摘要（非同儕審查全文）")
+        publish.assert_not_called()
+
+    def test_a_missing_abstract_file_stops_before_classification(self):
+        from unittest.mock import patch
+
+        import pytest
+
+        from congress_abstracts import CongressAbstractError
+
+        with (
+            patch("main.load_congress_paper", side_effect=CongressAbstractError("沒有摘要檔")),
+            patch("main.classify_all") as classify,
+            patch("main.create_issues") as issues,
+        ):
+            from main import review_dois
+
+            with pytest.raises(CongressAbstractError):
+                review_dois(["10.1016/j.annonc.2026.08.1044"], "mCRC-RAS-wt")
+        classify.assert_not_called()
+        issues.assert_not_called()
+
+    def test_review_doi_needs_a_topic(self, monkeypatch):
+        import pytest
+
+        import main
+
+        monkeypatch.setattr("sys.argv", ["main.py", "--review-doi", "10.1016/j.annonc.2026.08.1044"])
+        with pytest.raises(SystemExit):
+            main.main()
+
+
 DIGEST = {"number": 7, "body": "", "author": {"login": "owner"}}
 
 
