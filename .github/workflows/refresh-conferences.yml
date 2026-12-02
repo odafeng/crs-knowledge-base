@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: refresh-conferences
@@ -39,6 +40,18 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
         run: python scripts/refresh_conferences.py $DRY_RUN
+
+      # A link to a domain the entry did not already use is never published by itself (it could come from text
+      # injected into a page the search read); a person checks it and adds the domain.
+      - name: Raise links to new sites
+        if: ${{ hashFiles('new-conference-sites.md') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "[H16] 研討會：官網換了網域，需要確認"
+        run: |
+          { echo "每月自動更新找到下一屆，但連結不在原本的官網網域，所以沒有上架。確認是官方網站後，把 conferences.json 該筆的 url 或 source 換成新網域。"; echo; cat new-conference-sites.md; } > body.md
+          OPEN=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$OPEN" ]; then gh issue comment "$OPEN" --body-file body.md; else gh issue create --title "$TITLE" --body-file body.md; fi
 
       - name: Commit if changed
         if: ${{ !inputs.dry_run }}

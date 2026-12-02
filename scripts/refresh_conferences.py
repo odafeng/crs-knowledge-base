@@ -3,8 +3,11 @@
 Once a month, every meeting whose edition has ended, whose next dates are not announced, or whose entry was last
 checked more than CHECK_AGAIN_DAYS ago is looked up again: Claude searches the web and reads the society's own pages,
 then a second call turns its findings into one record. A record is accepted only when its source is a page the
-search actually returned or read, its dates are well formed, and the meeting has not ended. Anything else leaves the
-entry as it was, except that an ended edition becomes "not announced" rather than staying on the page.
+search actually returned or read, both its links stay on the society's own site (the domains already in the entry),
+its dates are well formed, and the meeting has not ended. Anything else leaves the entry as it was, except that an
+ended edition becomes "not announced" rather than staying on the page. A page read during the search could carry
+injected text, so a link to a new site is never published by itself: it is listed in NEW_SITES for the workflow to
+raise as an issue, and a person adds the new domain.
 
 The site reads apps/web/src/lib/conferences.json from GitHub, so the workflow's commit reaches it within the hour.
 
@@ -18,12 +21,16 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 FILE = Path(__file__).resolve().parent.parent / "apps/web/src/lib/conferences.json"
 MODEL = "claude-fable-5-2"  # config.CLASSIFY_MODEL; not imported so this runs with only the anthropic package
 CHECK_AGAIN_DAYS = 90
 MAX_SPAN_DAYS = 14  # a longer "meeting" is a misread calendar
 MAX_CONTINUATIONS = 6
+NEW_SITES = Path("new-conference-sites.md")
+# Suffixes under which a society's domain takes three labels (www.acpgbi.org.uk -> acpgbi.org.uk).
+TWO_LEVEL_SUFFIXES = {"org.uk", "co.uk", "ac.uk", "or.kr", "co.kr", "com.au", "org.au", "or.jp", "co.jp", "org.tw"}
 
 RESEARCH = (
     "Today is {today}. Find the next edition of this medical meeting that has not ended yet:\n"
@@ -80,7 +87,14 @@ def _same_page(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
-def accept(found: dict[str, Any], seen: set[str], today: date) -> str | None:
+def site(url: str) -> str:
+    """The registrable domain of a URL: sages2027.org, esmo.org, acpgbi.org.uk."""
+    labels = (urlparse(url).hostname or "").lower().split(".")
+    keep = 3 if ".".join(labels[-2:]) in TWO_LEVEL_SUFFIXES else 2
+    return ".".join(labels[-keep:])
+
+
+def accept(found: dict[str, Any], seen: set[str], today: date, sites: set[str]) -> str | None:
     """Why a found record cannot be used, or None when it can."""
     if not found["announced"]:
         return "not announced"
@@ -97,6 +111,9 @@ def accept(found: dict[str, Any], seen: set[str], today: date) -> str | None:
             return f"{key} is not an https URL"
     if not any(_same_page(found["source"], url) for url in seen):
         return "source is not a page the search returned or read"
+    for key in ("url", "source"):
+        if site(found[key]) not in sites:
+            return f"new site: {found[key]}"
     if found["place"] is not None and not found["place"].strip():
         return "empty place"
     return None
@@ -152,7 +169,7 @@ def refresh(entry: dict[str, Any], client: Any, today: date) -> dict[str, Any]:
     except Exception as error:  # one meeting's failure must not stop the others
         print(f"  {entry['key']}: lookup failed ({error}); left as it was")
         return entry
-    problem = accept(found, seen, today)
+    problem = accept(found, seen, today, {site(entry["url"]), site(entry["source"])})
     if problem is None:
         return entry | {
             "start": found["start"],
@@ -163,6 +180,12 @@ def refresh(entry: dict[str, Any], client: Any, today: date) -> dict[str, Any]:
             "checked": today.isoformat(),
         }
     print(f"  {entry['key']}: {problem}")
+    if problem.startswith("new site:"):
+        with NEW_SITES.open("a") as out:
+            out.write(
+                f"- {entry['name']}: {problem.removeprefix('new site: ')}"
+                f" ({found['start']} – {found['end']}, {found['place']}；來源 {found['source']})\n"
+            )
     if ended:  # an edition that is over must not stay listed with its old dates
         return entry | {"start": None, "end": None, "place": None, "checked": today.isoformat()}
     return entry
