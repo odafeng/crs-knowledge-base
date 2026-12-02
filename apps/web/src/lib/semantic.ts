@@ -36,7 +36,7 @@ export function outcomeOf(status: number | null, hits?: SemanticHit[]) {
     status === 422
       ? "請輸入 2 到 200 個字的問題。"
       : status === 503
-        ? "語意搜尋暫時無法使用，請改用關鍵字搜尋。"
+        ? "語意搜尋暫時無法使用，請換個關鍵字再試。"
         : status === null
           ? "搜尋失敗，請檢查網路後再試一次。"
           : "暫時無法搜尋，請稍後再試。";
