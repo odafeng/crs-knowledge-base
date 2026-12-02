@@ -14,6 +14,7 @@ import nh3
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 
 from guthub_api.db import Conn, get_conn
+from guthub_api.search_terms import alternatives
 from guthub_api.taxonomy import DOMAIN_ORDER, DomainSlug
 
 # Contract TopicKey enum, in the contract's (and site's) display order.
@@ -472,12 +473,12 @@ select * from (
   left join app.domains pd on pd.slug = e.primary_domain
   where lower(
           concat_ws(' ', e.headline, e.what_happened, e.why_it_matters, e.clinical_relevance, e.evidence_limitations)
-        ) like %(pattern)s
-     or (pd.slug is not null and (lower(pd.label_zh) like %(pattern)s or lower(pd.label_en) like %(pattern)s))
+        ) like any(%(patterns)s)
+     or (pd.slug is not null and (lower(pd.label_zh) like any(%(patterns)s) or lower(pd.label_en) like any(%(patterns)s)))
      or exists (
        select 1 from app.domains sd
        where sd.slug = any(e.secondary_domains)
-         and (lower(sd.label_zh) like %(pattern)s or lower(sd.label_en) like %(pattern)s)
+         and (lower(sd.label_zh) like any(%(patterns)s) or lower(sd.label_en) like any(%(patterns)s))
      )
   union all
   select 'news' as kind, n.id, '/news/' || n.id || '/' as path,
@@ -488,11 +489,11 @@ select * from (
   join app.papers p on p.id = n.paper_id
   join app.topics t on t.key = p.topic_key
   left join app.domains td on td.slug = t.domain_slug
-  where n.search_text like %(pattern)s
-     or (td.slug is not null and (lower(td.label_zh) like %(pattern)s or lower(td.label_en) like %(pattern)s))
+  where n.search_text like any(%(patterns)s)
+     or (td.slug is not null and (lower(td.label_zh) like any(%(patterns)s) or lower(td.label_en) like any(%(patterns)s)))
      or exists (
        select 1 from app.paper_domains pd join app.domains d on d.slug = pd.domain_slug
-       where pd.paper_id = p.id and (lower(d.label_zh) like %(pattern)s or lower(d.label_en) like %(pattern)s)
+       where pd.paper_id = p.id and (lower(d.label_zh) like any(%(patterns)s) or lower(d.label_en) like any(%(patterns)s))
      )
   union all
   select 'paper', p.id, '/papers/' || p.slug || '/', p.regimen || '（' || p.journal || ' ' || p.year || '）',
@@ -500,11 +501,11 @@ select * from (
   from app.public_papers p
   join app.topics t on t.key = p.topic_key
   left join app.domains td on td.slug = t.domain_slug
-  where p.search_text like %(pattern)s
-     or (td.slug is not null and (lower(td.label_zh) like %(pattern)s or lower(td.label_en) like %(pattern)s))
+  where p.search_text like any(%(patterns)s)
+     or (td.slug is not null and (lower(td.label_zh) like any(%(patterns)s) or lower(td.label_en) like any(%(patterns)s)))
      or exists (
        select 1 from app.paper_domains pd join app.domains d on d.slug = pd.domain_slug
-       where pd.paper_id = p.id and (lower(d.label_zh) like %(pattern)s or lower(d.label_en) like %(pattern)s)
+       where pd.paper_id = p.id and (lower(d.label_zh) like any(%(patterns)s) or lower(d.label_en) like any(%(patterns)s))
      )
 ) hits
 order by rank, sort_date desc, sort_id
@@ -521,10 +522,11 @@ def search(
     cursor: Cursor = None,
 ) -> dict[str, Any]:
     offset = _offset(cursor)
-    escaped = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    if len(escaped) < 2:
+    if len(q.strip()) < 2:
         raise HTTPException(status_code=422, detail="Search needs at least two characters")
-    rows = db.execute(SEARCH_QUERY, {"pattern": f"%{escaped}%", "limit": limit + 1, "offset": offset}).fetchall()
+    # The query and its synonyms (H13); any of them matching is a hit.
+    patterns = ["%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for t in alternatives(q)]
+    rows = db.execute(SEARCH_QUERY, {"patterns": patterns, "limit": limit + 1, "offset": offset}).fetchall()
     hits = [
         {
             "kind": row["kind"],

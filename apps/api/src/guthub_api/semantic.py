@@ -27,6 +27,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
 from guthub_api.auth import current_user
 from guthub_api.db import Conn, get_conn
+from guthub_api.search_terms import semantic_query
 
 VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
 MODEL = "voyage-4"  # must match scripts/search_index.py: vectors of different models are not comparable
@@ -165,7 +166,7 @@ def semantic_search(query: Query, db: Db, request: Request, response: Response) 
         raise HTTPException(status_code=503, detail="Semantic search is paused until tomorrow")
     tokens = 0  # what the call cost; the reservation is settled to it whatever happens
     try:
-        vector, tokens = embed(query.query)
+        vector, tokens = embed(semantic_query(query.query))  # synonyms help the model with local names (H13)
     except (requests.RequestException, KeyError, IndexError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="Semantic search is unavailable") from exc
     finally:

@@ -1,0 +1,40 @@
+{
+  "$comment": "Search synonyms and variant characters (H13 #364). Canonical copy; apps/api/src/guthub_api/search_terms.json and apps/web/src/lib/search-terms.json must match it (tests/test_search_terms.py). Variants are folded first, then a query equal to any group member also matches the rest of its group. Write group members lowercase and already folded. The first group that holds a term wins.",
+  "version": 1,
+  "variants": {
+    "廔": "瘻",
+    "瘺": "瘻",
+    "瘜肉": "息肉",
+    "便祕": "便秘"
+  },
+  "groups": [
+    [
+      "肛瘻",
+      "肛門瘻管",
+      "肛周瘻管",
+      "肛門周圍瘻管",
+      "anal fistula",
+      "perianal fistula",
+      "fistula-in-ano"
+    ],
+    ["瘻管", "瘻", "fistula"],
+    ["吻合口滲漏", "吻合處滲漏", "吻合口瘻", "吻合口漏", "anastomotic leak"],
+    ["大腸直腸癌", "結直腸癌", "結腸直腸癌", "大腸癌", "colorectal cancer"],
+    ["克隆氏症", "克隆氏病", "克隆病", "克隆症", "crohn"],
+    ["潰瘍性結腸炎", "潰瘍性大腸炎", "ulcerative colitis"],
+    [
+      "大便失禁",
+      "糞便失禁",
+      "肛門失禁",
+      "fecal incontinence",
+      "faecal incontinence"
+    ],
+    ["造口", "造瘻", "人工肛門", "ostomy"],
+    ["膿瘍", "膿腫", "abscess"],
+    ["痔瘡", "痔", "hemorrhoid", "haemorrhoid"],
+    ["便秘", "constipation"],
+    ["息肉", "polyp"],
+    ["憩室炎", "diverticulitis"],
+    ["肛裂", "anal fissure"]
+  ]
+}

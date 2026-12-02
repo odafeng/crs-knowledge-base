@@ -14,6 +14,7 @@ import {
   type Paper,
   type Topic,
 } from "./site";
+import { expandQuery, fold } from "./search-terms";
 
 export type SearchEntry = {
   path: string;
@@ -114,12 +115,16 @@ export function searchIndex(
   ];
 }
 
-/** Every whitespace-separated term must appear. Returns null until the query has two characters. */
+/** Every whitespace-separated term must appear, as itself or a synonym (search-terms.ts). Returns null until the query
+ * has two characters. */
 export function findEntries(
   index: readonly SearchEntry[],
   query: string,
 ): SearchEntry[] | null {
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (terms.join("").length < 2) return null;
-  return index.filter((entry) => terms.every((t) => entry.text.includes(t)));
+  if (query.trim().replace(/\s+/g, "").length < 2) return null;
+  const terms = expandQuery(query);
+  return index.filter((entry) => {
+    const text = fold(entry.text);
+    return terms.every((alts) => alts.some((t) => text.includes(t)));
+  });
 }

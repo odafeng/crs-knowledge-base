@@ -106,3 +106,49 @@ describe("findEntries", () => {
     expect(findEntries(index, "kras")).toEqual([]);
   });
 });
+
+describe("findEntries with synonyms (H13)", () => {
+  const index: SearchEntry[] = [
+    {
+      path: "/anal/",
+      title: "",
+      meta: "",
+      text: "克隆氏症複雜肛瘻：部分瘻管切除",
+    },
+    { path: "/peri/", title: "", meta: "", text: "肛周瘻管型克隆氏症 eq-5d" },
+    { path: "/leak/", title: "", meta: "", text: "術後吻合口滲漏率" },
+    {
+      path: "/hemo/",
+      title: "",
+      meta: "",
+      text: "痔瘡手術 stapled hemorrhoidopexy",
+    },
+  ];
+  const paths = (query: string) =>
+    findEntries(index, query)?.map((e) => e.path);
+
+  it("folds variant characters, so 廔 and 瘺 find 瘻", () => {
+    expect(paths("廔管")).toEqual(["/anal/", "/peri/"]);
+    expect(paths("瘺管")).toEqual(["/anal/", "/peri/"]);
+  });
+
+  it("finds 肛瘻 for 肛門廔管 and for the English name", () => {
+    expect(paths("肛門廔管")).toEqual(["/anal/", "/peri/"]);
+    expect(paths("Anal  Fistula")).toEqual(["/anal/", "/peri/"]);
+    expect(paths("anastomotic leak")).toEqual(["/leak/"]);
+  });
+
+  it("still requires every term when a query has several", () => {
+    expect(paths("肛門廔管 eq-5d")).toEqual(["/peri/"]);
+    expect(paths("hemorrhoid stapled")).toEqual(["/hemo/"]);
+  });
+
+  it("folds variants in the indexed text as well", () => {
+    expect(
+      findEntries(
+        [{ path: "/x/", title: "", meta: "", text: "直腸陰道廔管" }],
+        "瘻管",
+      )?.map((e) => e.path),
+    ).toEqual(["/x/"]);
+  });
+});
