@@ -80,6 +80,27 @@ def test_classifier_and_repair_prompts_offer_a_phaseless_rct() -> None:
     assert "`RCT`" in _build_repair_prompt({"topic": "anorectal-diseases"}, ["x"])
 
 
+def test_relevance_rubric_scores_clinical_value_not_retrospective_design() -> None:
+    # A retrospective study is not an automatic 2. Design is stated; sample and decision value set the score.
+    prompt = build_system_prompt("mCRC-RAS-wt")
+    assert "回顧性小樣本" not in prompt
+    assert "不可只因為是回溯性" in prompt
+    assert "全國或多中心登錄" in prompt
+    score4 = prompt.split("- 4 = ", 1)[1].split("\n", 1)[0]
+    assert "回溯性真實世界研究" in score4
+    assert "直接回答本主題的關鍵臨床問題" in score4
+    assert "隨機對照試驗與統合分析" in prompt
+    assert "Practice-changing" in prompt
+    assert "寫明研究設計與資料來源" in prompt
+    # Surgical topics still cap small uncontrolled series. That cap is sample and control, not the design label.
+    surgery = build_system_prompt("robotic-surgery")
+    assert "score <= 2" in surgery
+    assert "扣的是樣本與對照，不是回溯性本身" in surgery
+    from config import RELEVANCE_THRESHOLD
+
+    assert RELEVANCE_THRESHOLD == 3
+
+
 def test_specialty_journal_papers_may_score_a_retrospective_study_three() -> None:
     # ADR-0035 (#329): the note reaches both the classifier and self-repair, whichever spelling the journal has.
     from classify import _build_repair_prompt
