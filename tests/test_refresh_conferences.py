@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 import refresh_conferences as rc
 
 TODAY = date(2027, 2, 1)
@@ -28,6 +30,14 @@ FOUND = {
     "url": "https://www.asco.org/gi",
     "source": "https://www.asco.org/gi/2028",
 }
+
+
+@pytest.fixture(autouse=True)
+def official_page(monkeypatch):
+    """The source page as the script fetches it again; by default it shows ASCO GI 2028's dates."""
+    page = {"text": "ASCO Gastrointestinal Cancers Symposium January 20 - 22, 2028 Moscone West, San Francisco"}
+    monkeypatch.setattr(rc, "fetch_text", lambda url: page["text"])
+    return page
 
 
 class Block(SimpleNamespace):
@@ -136,3 +146,23 @@ def test_the_shipped_file_parses_and_every_entry_has_the_fields_the_script_uses(
     data = json.loads(Path(rc.FILE).read_text())
     for entry in data["conferences"]:
         assert set(ENTRY) <= set(entry), entry.get("key")
+
+
+def test_dates_the_source_page_does_not_show_are_refused(official_page) -> None:
+    """A model can cite the society's page for dates it read elsewhere; the page itself must show them."""
+    official_page["text"] = "ASCO GI 2028: more information will follow soon. San Francisco."
+    new = rc.refresh(ENTRY, FakeClient(FOUND, read="https://www.asco.org/gi/2028"), TODAY)
+    assert new["start"] is None  # not published; the ended edition still leaves
+
+
+def test_shows_dates_reads_the_ways_congress_sites_write_them() -> None:
+    d = date.fromisoformat
+    assert rc.shows_dates("16–19 November 2027, ICC Sydney", d("2027-11-16"), d("2027-11-19"))
+    assert rc.shows_dates("May 22–25, 2027 New Orleans, LA", d("2027-05-22"), d("2027-05-25"))
+    assert rc.shows_dates("Call for Abstracts 28 – 30 Jun 2027 Brighton Centre", d("2027-06-28"), d("2027-06-30"))
+    assert rc.shows_dates("from 30 June to 3 July 2027, in Barcelona", d("2027-06-30"), d("2027-07-03"))
+    assert rc.shows_dates("2027년 8월 27일~8월 29일 iCRS 2027", d("2027-08-27"), d("2027-08-29"))
+    assert rc.shows_dates("startDate: 2027-04-29", d("2027-04-29"), d("2027-05-01"))
+    assert not rc.shows_dates("ESCP 2027 Geneva. More information will follow soon!", d("2027-09-22"), d("2027-09-24"))
+    assert not rc.shows_dates("May 12–15, 2027", d("2027-05-22"), d("2027-05-25"))
+    assert not rc.shows_dates("June 22–25, 2027", d("2027-05-22"), d("2027-05-25"))
