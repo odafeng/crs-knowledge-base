@@ -143,6 +143,14 @@ describe("conference cards, year map and calendars", () => {
     expect(ics).toContain("DTSTART;VALUE=DATE:20270121");
     expect(ics).toContain("DTEND;VALUE=DATE:20270124");
     const unfolded = ics.replace(/\r\n /g, "");
+    const injected = toIcs(
+      [{ ...gi, place: "台北\rDTSTART:19700101\r\nX:1" }],
+      "2026-12-02",
+    );
+    expect(injected.replace(/\r\n /g, "")).toContain(
+      "LOCATION:台北\\nDTSTART:19700101\\nX:1",
+    );
+    expect(injected.match(/^DTSTART/gm)).toHaveLength(1);
     expect(unfolded).toContain("Congress\\; 胃腸道腫瘤年會\\, 巴塞隆納");
     const encoder = new TextEncoder();
     for (const line of ics.split("\r\n")) {
@@ -169,5 +177,9 @@ describe("conferences.json", () => {
     expect(wellFormed({ ...good, start: "Jan 21" })).toBe(false);
     expect(wellFormed(meeting("tba", null, null))).toBe(true);
     expect(wellFormed({ ...good, field: "dermatology" })).toBe(false);
+    expect(wellFormed({ ...good, place: "台北\r\nDTSTART:19700101" })).toBe(
+      false,
+    );
+    expect(wellFormed({ ...good, name: "A\u0007B" })).toBe(false);
   });
 });

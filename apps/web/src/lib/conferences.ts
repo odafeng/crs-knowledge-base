@@ -37,8 +37,9 @@ export const CONFERENCES: readonly Conference[] =
 const LIVE_URL =
   "https://raw.githubusercontent.com/odafeng/crs-knowledge-base/main/apps/web/src/lib/conferences.json";
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const CONTROL = /[\u0000-\u001f\u007f]/g;
 const isText = (v: unknown): v is string =>
-  typeof v === "string" && v.trim() !== "";
+  typeof v === "string" && v.trim() !== "" && !v.match(CONTROL);
 const isHttps = (v: unknown) => isText(v) && v.startsWith("https://");
 
 /** An entry the pages can show: an official source for every date, and dates in pairs. A place may lag the dates. */
@@ -223,8 +224,13 @@ export function googleCalendarUrl(conference: Conference): string | null {
   return `https://calendar.google.com/calendar/render?${params}`;
 }
 
+/** iCalendar TEXT: every kind of line break becomes \n and other control characters go, so no value can start a
+ * property of its own. */
 const icsText = (value: string) =>
-  value.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, "\\n");
+  value
+    .replace(/[\\;,]/g, (c) => `\\${c}`)
+    .replace(/\r\n|\r|\n/g, "\\n")
+    .replace(CONTROL, "");
 
 const encoder = new TextEncoder();
 

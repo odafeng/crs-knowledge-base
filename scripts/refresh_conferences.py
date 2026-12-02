@@ -32,6 +32,7 @@ MAX_SPAN_DAYS = 14  # a longer "meeting" is a misread calendar
 MAX_CONTINUATIONS = 6
 NEW_SITES = Path("new-conference-sites.md")
 _HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UNSAFE = re.compile(r"[\s\x00-\x1f\x7f\\@]")
 
 RESEARCH = (
@@ -138,8 +139,8 @@ def accept(found: dict[str, Any], seen: set[str], today: date, hosts: set[str]) 
     for key in ("url", "source"):
         if not on_known_host(found[key], hosts):
             return f"new site: {clean(found[key])}"
-    if found["place"] is not None and not found["place"].strip():
-        return "empty place"
+    if found["place"] is not None and (not found["place"].strip() or _CONTROL.search(found["place"])):
+        return "empty place or control characters in it"
     return None
 
 

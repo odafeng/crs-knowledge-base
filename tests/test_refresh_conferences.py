@@ -94,6 +94,8 @@ def test_accept_refuses_records_the_page_could_not_show_honestly() -> None:
     assert rc.accept(FOUND | {"start": "Jan 20"}, seen, TODAY, sites) == "dates not in YYYY-MM-DD"
     assert rc.accept(FOUND | {"start": "2027-01-01", "end": "2027-01-03"}, seen, TODAY, sites) == "already ended"
     assert rc.accept(FOUND | {"url": "http://asco.org"}, seen, TODAY, sites) == "url is not a plain https URL"
+    injected = FOUND | {"place": "美國\r\nDTSTART:19700101"}
+    assert rc.accept(injected, seen, TODAY, sites) == "empty place or control characters in it"
 
 
 def test_a_link_to_a_new_site_is_never_published_but_raised(tmp_path, monkeypatch) -> None:
