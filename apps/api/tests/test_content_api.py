@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 from psycopg.types.json import Jsonb
 
+from guthub_api import search_terms
 from guthub_api.content import TOPIC_ORDER, clean
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.settings import Settings
@@ -356,6 +357,14 @@ def test_search_finds_papers_and_news_with_site_paths(client: TestClient) -> Non
     assert any(h["kind"] == "paper" and h["id"] == paper["id"] for h in domain_hits)
     en_hits = all_pages(client, "/search", q="Colorectal Oncology")
     assert any(h["kind"] == "paper" and h["id"] == paper["id"] for h in en_hits)
+
+
+def test_search_matches_a_synonym_of_the_query(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H13: a query in a synonym group finds text that holds any member of the group."""
+    paper = next(iter(RAW_PAPERS.values()))
+    monkeypatch.setattr(search_terms, "GROUPS", [[paper["id"].lower(), "zz 同義詞"]])
+    hits = all_pages(client, "/search", q="ZZ  同義詞")
+    assert any(h["kind"] == "paper" and h["id"] == paper["id"] for h in hits)
 
 
 def test_search_treats_wildcards_literally(client: TestClient) -> None:
