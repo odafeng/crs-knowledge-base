@@ -895,55 +895,396 @@
   }
 }
 
-/* Conferences (H16 #372) */
-.conf-month {
-  margin-block-start: var(--space-6);
+/* Conferences (H16 #372). Field hues sit beside the brand navy; each has a dark-mode partner. */
+.conf-page {
+  --conf-colorectal: #1a3a7e;
+  --conf-oncology: #8f2542;
+  --conf-gi: #1f6b55;
+  --conf-mis: #8a5a12;
+  --conf-surgery: #5b6478;
 }
-.conf-month h2 {
-  font-size: var(--text-lg);
+:root[data-theme="dark"] .conf-page {
+  --conf-colorectal: #8fb0ff;
+  --conf-oncology: #f08aa6;
+  --conf-gi: #6fd0b0;
+  --conf-mis: #e6b45c;
+  --conf-surgery: #aab3c7;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .conf-page {
+    --conf-colorectal: #8fb0ff;
+    --conf-oncology: #f08aa6;
+    --conf-gi: #6fd0b0;
+    --conf-mis: #e6b45c;
+    --conf-surgery: #aab3c7;
+  }
+}
+.conf-page [data-field="colorectal"] {
+  --hue: var(--conf-colorectal);
+}
+.conf-page [data-field="oncology"] {
+  --hue: var(--conf-oncology);
+}
+.conf-page [data-field="gi"] {
+  --hue: var(--conf-gi);
+}
+.conf-page [data-field="mis"] {
+  --hue: var(--conf-mis);
+}
+.conf-page [data-field="surgery"] {
+  --hue: var(--conf-surgery);
+}
+
+/* The year map: the masthead's navy field, always dark, so its lane colours are the dark-mode partners. */
+.conf-map {
+  --label-w: 6.5rem;
+  --conf-colorectal: #8fb0ff;
+  --conf-oncology: #f08aa6;
+  --conf-gi: #6fd0b0;
+  --conf-mis: #e6b45c;
+  --conf-surgery: #aab3c7;
+  margin: var(--space-6) 0 var(--space-4);
+  padding: var(--space-4) var(--space-5) var(--space-5);
+  background: var(--field);
+  color: #e8edf8;
+  border-radius: var(--radius-panel);
+  overflow-x: auto;
+}
+.conf-map__caption {
+  margin-block-end: var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: #c3cde6;
+}
+.conf-map__grid {
+  position: relative;
+}
+.conf-map__month-short {
+  display: none;
+}
+.conf-map__months {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  margin-inline-start: var(--label-w);
+  font-size: var(--text-xs);
+  color: #9fb0d6;
+  font-variant-numeric: tabular-nums;
+}
+.conf-map__months > span {
+  padding-inline-start: var(--space-1);
+  border-inline-start: 1px solid rgb(255 255 255 / 0.14);
+  white-space: nowrap;
+}
+.conf-map__lane {
+  display: grid;
+  grid-template-columns: var(--label-w) 1fr;
+  align-items: center;
+  min-height: 2.25rem;
+  transition: opacity 160ms ease;
+}
+.conf-map__lane[data-dim] {
+  opacity: 0.25;
+}
+.conf-map__label {
+  font-size: var(--text-xs);
+  color: var(--hue);
+  font-weight: 600;
+}
+.conf-map__track {
+  position: relative;
+  height: 1.5rem;
+  background: repeating-linear-gradient(
+    to right,
+    rgb(255 255 255 / 0.07) 0 1px,
+    transparent 1px calc(100% / 12)
+  );
+  border-block-end: 1px solid rgb(255 255 255 / 0.1);
+}
+.conf-map__bar {
+  position: absolute;
+  inset-block: 0.3rem;
+  min-width: 6px;
+  border-radius: 3px;
+  background: var(--hue);
+}
+.conf-map__bar:hover,
+.conf-map__bar:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+.conf-map__now {
+  position: absolute;
+  inset-block: 1.1rem 0;
+  inset-inline-start: calc(
+    var(--label-w) + (100% - var(--label-w)) * var(--at)
+  );
+  border-inline-start: 1px dashed #ffffff;
+  padding-inline-start: 0.25rem;
+  font-size: 0.6875rem;
+  color: #ffffff;
+  pointer-events: none;
+}
+
+/* On a phone the whole year still fits: months as numbers, a narrower label column. */
+@media (max-width: 639px) {
+  .conf-map {
+    --label-w: 4.75rem;
+    padding-inline: var(--space-3);
+  }
+  .conf-map__month-long {
+    display: none;
+  }
+  .conf-map__month-short {
+    display: inline;
+  }
+  .conf-map__months > span {
+    padding-inline-start: 2px;
+  }
+  .conf-map__label {
+    font-size: 0.75rem;
+  }
+}
+
+/* Field filters */
+.conf-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   margin-block-end: var(--space-2);
 }
-.conf-list {
+.conf-filter button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.25rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.conf-filter button::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--hue, var(--ink-3));
+}
+.conf-filter button span {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.conf-filter button[aria-pressed="true"] {
+  border-color: var(--hue, var(--brand));
+  background: var(--tint);
+  color: var(--ink);
+  font-weight: 600;
+}
+.conf-filter button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Month groups and cards */
+.conf-month {
+  display: grid;
+  gap: var(--space-3);
+  margin-block-start: var(--space-8);
+}
+.conf-month__title {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-variant-numeric: tabular-nums;
+}
+.conf-cards {
+  display: grid;
+  gap: var(--space-3);
   margin: 0;
   padding: 0;
   list-style: none;
-  border-block-start: 1px solid var(--line);
 }
-.conf-list li {
-  padding-block: var(--space-3);
-  border-block-end: 1px solid var(--line);
+.conf-card {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-inline-start: 4px solid var(--hue);
+  border-radius: var(--radius-card);
+  scroll-margin-block-start: calc(var(--header-h) + var(--space-4));
 }
-.conf-list h3 {
-  margin-block: var(--space-1);
-  font-size: var(--text-base);
+.conf-card:target {
+  box-shadow: 0 0 0 2px var(--hue);
 }
-.conf-list h3 a {
+.conf-card__date {
+  display: grid;
+  align-content: start;
+  margin: 0;
+}
+.conf-card__days {
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--hue);
+}
+.conf-card__weekday {
+  font-size: var(--text-xs);
+  color: var(--ink-3);
+}
+.conf-card__body {
+  min-width: 0;
+}
+.conf-card__body p {
+  margin: 0;
+}
+.conf-card__field {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--hue);
+}
+.conf-card__name {
+  margin: var(--space-1) 0;
+  font-size: var(--text-lg);
+  line-height: 1.35;
+}
+.conf-card__name a {
+  color: var(--ink);
   text-decoration: none;
 }
-.conf-list h3 a:hover {
+.conf-card__name a:hover {
+  color: var(--brand);
   text-decoration: underline;
 }
-.conf-list__when {
-  color: var(--brand);
+.conf-card__society {
+  font-size: var(--text-sm);
+  color: var(--ink-3);
+}
+.conf-card__body .conf-card__place {
+  margin-block-start: var(--space-1);
   font-size: var(--text-sm);
   font-weight: 600;
+  color: var(--ink-2);
 }
-.conf-list__now {
-  display: inline-block;
-  margin-inline-start: var(--space-2);
-  padding: 0.0625rem 0.4375rem;
+.conf-card__side {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+.conf-card__side p {
+  margin: 0;
+}
+.conf-card__countdown {
+  font-size: var(--text-sm);
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.conf-card__countdown[data-live] {
+  padding: 0.0625rem 0.5rem;
   border-radius: var(--radius-chip);
-  background: var(--tint);
-  font-size: 0.75rem;
+  background: var(--rose-wash);
+  color: var(--rose);
+  font-weight: 600;
 }
-.conf-list__meta,
-.conf-note {
+.conf-card__actions {
+  display: flex;
+  gap: var(--space-4);
+  font-size: var(--text-sm);
+}
+.conf-card__actions a {
+  color: var(--brand);
+  font-weight: 600;
+  text-decoration: none;
+}
+.conf-card__actions a:hover {
+  text-decoration: underline;
+}
+@media (min-width: 768px) {
+  .conf-month {
+    grid-template-columns: 9rem minmax(0, 1fr);
+    align-items: start;
+  }
+  .conf-month__title {
+    position: sticky;
+    inset-block-start: calc(var(--header-h) + var(--space-4));
+  }
+  .conf-card {
+    grid-template-columns: 6.5rem minmax(0, 1fr) auto;
+  }
+  .conf-card__side {
+    grid-column: 3;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+}
+
+/* Meetings without dates, and the calendar subscription */
+.conf-pending {
+  margin-block-start: var(--space-10);
+}
+.conf-pending h2,
+.conf-subscribe h2 {
+  font-size: var(--text-lg);
+}
+.conf-pending__lead {
   color: var(--ink-3);
   font-size: var(--text-sm);
 }
-.conf-note {
-  margin-block-start: var(--space-6);
+.conf-pending ul {
+  display: grid;
+  gap: var(--space-2) var(--space-6);
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
 }
+.conf-pending li {
+  display: grid;
+  padding: var(--space-3) 0 var(--space-3) var(--space-3);
+  border-inline-start: 2px dashed var(--hue);
+  font-size: var(--text-sm);
+}
+.conf-pending li a {
+  font-weight: 600;
+  text-decoration: none;
+}
+.conf-pending li span {
+  color: var(--ink-3);
+  font-size: var(--text-xs);
+}
+.conf-subscribe {
+  margin-block-start: var(--space-10);
+  padding: var(--space-5);
+  background: var(--tint);
+  border-radius: var(--radius-panel);
+}
+.conf-subscribe p {
+  max-width: 40rem;
+  color: var(--ink-2);
+}
+.conf-subscribe .btn {
+  margin-block-start: var(--space-3);
+}
+.conf-subscribe .conf-subscribe__note {
+  margin-block-start: var(--space-4);
+  font-size: var(--text-xs);
+  color: var(--ink-3);
+}
+@media (prefers-reduced-motion: reduce) {
+  .conf-map__lane {
+    transition: none;
+  }
+}
+
 .conf-rail {
   margin: 0;
   padding: 0;

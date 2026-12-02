@@ -4,10 +4,21 @@
 // read it from GitHub (the repository is public) so its commits reach the site within the hour, without a deploy.
 import data from "./conferences.json";
 
+/** The lanes of the year map and the page's filters, in the order a colorectal surgeon reads them. */
+export const FIELDS = {
+  colorectal: "大腸直腸外科",
+  oncology: "腫瘤",
+  gi: "消化與內視鏡",
+  mis: "微創與機器人",
+  surgery: "外科綜合",
+} as const;
+export type Field = keyof typeof FIELDS;
+
 export type Conference = {
   key: string;
   name: string;
   society: string;
+  field: Field;
   /** ISO dates; null until the society announces them. */
   start: string | null;
   end: string | null;
@@ -20,7 +31,8 @@ export type Conference = {
   checked: string;
 };
 
-export const CONFERENCES: readonly Conference[] = data.conferences;
+export const CONFERENCES: readonly Conference[] =
+  data.conferences as Conference[];
 
 const LIVE_URL =
   "https://raw.githubusercontent.com/odafeng/crs-knowledge-base/main/apps/web/src/lib/conferences.json";
@@ -34,6 +46,7 @@ export function wellFormed(value: unknown): value is Conference {
   if (typeof value !== "object" || value === null) return false;
   const c = value as Record<string, unknown>;
   if (![c.key, c.name, c.society].every(isText)) return false;
+  if (typeof c.field !== "string" || !(c.field in FIELDS)) return false;
   if (!isHttps(c.url) || !isHttps(c.source)) return false;
   if (!isText(c.checked) || !ISO.test(c.checked)) return false;
   if (c.place !== null && !isText(c.place)) return false;
@@ -133,4 +146,128 @@ export function byMonth(
     groups.set(month, [...(groups.get(month) ?? []), conference]);
   }
   return [...groups];
+}
+
+const DAY = 86_400_000;
+const utc = (iso: string) => Date.parse(`${iso}T00:00:00Z`);
+const compact = (iso: string) => iso.replaceAll("-", "");
+const nextDay = (iso: string) =>
+  new Date(utc(iso) + DAY).toISOString().slice(0, 10);
+
+/** Whole days from today to the first day; 0 on the day itself. */
+export function daysUntil(start: string, today: string): number {
+  return Math.round((utc(start) - utc(today)) / DAY);
+}
+
+const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
+
+/** 週四 for 2027-01-21. */
+export function weekday(iso: string): string {
+  return `週${WEEKDAYS[new Date(utc(iso)).getUTCDay()]}`;
+}
+
+/** The day numbers on a card under its starting month: 21–23, or 30–7/3 when the meeting runs into the next month. */
+export function dayRange(start: string, end: string): string {
+  const [, m1, d1] = parts(start);
+  const [, m2, d2] = parts(end);
+  if (start === end) return `${d1}`;
+  return m1 === m2 ? `${d1}–${d2}` : `${d1}–${m2}/${d2}`;
+}
+
+/** Where a meeting sits on a year map that starts on the first day of `from`'s month and runs twelve months. */
+export function mapSpan(
+  conference: Conference,
+  from: string,
+): { left: number; width: number } | null {
+  if (!conference.start || !conference.end) return null;
+  const [year, month] = parts(from);
+  const begin = Date.UTC(year, month - 1, 1);
+  const finish = Date.UTC(year, month + 11, 1);
+  const start = utc(conference.start);
+  const end = utc(conference.end) + DAY;
+  if (end <= begin || start >= finish) return null;
+  const total = finish - begin;
+  const left = ((Math.max(start, begin) - begin) / total) * 100;
+  const right = ((Math.min(end, finish) - begin) / total) * 100;
+  return { left, width: right - left };
+}
+
+/** Where a day sits on the year map, in percent: today's marker. */
+export function mapPoint(day: string, from: string): number {
+  const [year, month] = parts(from);
+  const begin = Date.UTC(year, month - 1, 1);
+  return ((utc(day) - begin) / (Date.UTC(year, month + 11, 1) - begin)) * 100;
+}
+
+/** The twelve month labels of the year map, starting at `from`'s month. */
+export function mapMonths(from: string): string[] {
+  const [year, month] = parts(from);
+  return Array.from({ length: 12 }, (_, i) => {
+    const m = ((month - 1 + i) % 12) + 1;
+    return m === 1 || i === 0
+      ? `${year + Math.floor((month - 1 + i) / 12)}年${m}月`
+      : `${m}月`;
+  });
+}
+
+/** A Google Calendar link that adds the meeting as an all-day event. */
+export function googleCalendarUrl(conference: Conference): string | null {
+  if (!conference.start || !conference.end) return null;
+  const params = new URLSearchParams({
+    action: "TEMPLATE",
+    text: conference.name,
+    dates: `${compact(conference.start)}/${compact(nextDay(conference.end))}`,
+    details: `${conference.society}\n${conference.url}`,
+  });
+  if (conference.place) params.set("location", conference.place);
+  return `https://calendar.google.com/calendar/render?${params}`;
+}
+
+const icsText = (value: string) =>
+  value.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, "\\n");
+
+const encoder = new TextEncoder();
+
+/** RFC 5545 folds lines longer than 75 bytes; Chinese text reaches that quickly. Never splits a character. */
+function fold(line: string): string {
+  const out: string[] = [];
+  let current = "";
+  for (const char of line) {
+    const limit = out.length === 0 ? 75 : 74; // continuation lines start with a space
+    if (encoder.encode(current + char).length > limit) {
+      out.push(current);
+      current = "";
+    }
+    current += char;
+  }
+  out.push(current);
+  return out.join("\r\n ");
+}
+
+/** Every announced meeting as an iCalendar feed, for a reader's calendar to subscribe to. */
+export function toIcs(list: readonly Conference[], stamp: string): string {
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//GutHub//Conferences//ZH-TW",
+    "CALSCALE:GREGORIAN",
+    "X-WR-CALNAME:GutHub 國際研討會",
+  ];
+  for (const c of list) {
+    if (!c.start || !c.end) continue;
+    lines.push(
+      "BEGIN:VEVENT",
+      `UID:${c.key}-${c.start}@guthub.tw`,
+      `DTSTAMP:${compact(stamp)}T000000Z`,
+      `DTSTART;VALUE=DATE:${compact(c.start)}`,
+      `DTEND;VALUE=DATE:${compact(nextDay(c.end))}`,
+      `SUMMARY:${icsText(c.name)}`,
+      ...(c.place ? [`LOCATION:${icsText(c.place)}`] : []),
+      `DESCRIPTION:${icsText(`${c.society}\n${c.url}`)}`,
+      `URL:${c.url}`,
+      "END:VEVENT",
+    );
+  }
+  lines.push("END:VCALENDAR");
+  return lines.map(fold).join("\r\n") + "\r\n";
 }
