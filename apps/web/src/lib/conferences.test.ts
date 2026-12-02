@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   wellFormed,
+  dayRange,
+  daysUntil,
+  googleCalendarUrl,
+  mapMonths,
+  mapPoint,
+  mapSpan,
+  toIcs,
+  weekday,
   byMonth,
   CONFERENCES,
   dateRange,
@@ -19,6 +27,7 @@ const meeting = (
   key,
   name: key.toUpperCase(),
   society: "Society",
+  field: "colorectal",
   start,
   end,
   place: start ? "美國・芝加哥" : null,
@@ -81,6 +90,75 @@ describe("conferences (H16)", () => {
   });
 });
 
+describe("conference cards, year map and calendars", () => {
+  const gi = meeting("asco-gi", "2027-01-21", "2027-01-23");
+
+  it("shows the day numbers under the starting month", () => {
+    expect(dayRange("2027-01-21", "2027-01-23")).toBe("21–23");
+    expect(dayRange("2027-06-30", "2027-07-03")).toBe("30–7/3");
+    expect(weekday("2027-01-21")).toBe("週四");
+    expect(daysUntil("2027-01-21", "2026-12-02")).toBe(50);
+  });
+
+  it("places meetings on a twelve-month map from this month", () => {
+    expect(mapMonths("2026-12-02")).toEqual([
+      "2026年12月",
+      "2027年1月",
+      "2月",
+      "3月",
+      "4月",
+      "5月",
+      "6月",
+      "7月",
+      "8月",
+      "9月",
+      "10月",
+      "11月",
+    ]);
+    const span = mapSpan(gi, "2026-12-02")!;
+    expect(span.left).toBeGreaterThan(100 / 12);
+    expect(span.left).toBeLessThan(200 / 12);
+    expect(span.width).toBeGreaterThan(0);
+    expect(
+      mapSpan(meeting("far", "2028-03-01", "2028-03-03"), "2026-12-02"),
+    ).toBeNull();
+    expect(mapPoint("2026-12-01", "2026-12-02")).toBe(0);
+  });
+
+  it("adds an all-day event to Google Calendar, ending the day after the last day", () => {
+    const url = new URL(googleCalendarUrl(gi)!);
+    expect(url.searchParams.get("dates")).toBe("20270121/20270124");
+    expect(url.searchParams.get("location")).toBe("美國・芝加哥");
+    expect(googleCalendarUrl(meeting("tba", null, null))).toBeNull();
+  });
+
+  it("writes a valid iCalendar feed with escaped text and folded lines", () => {
+    const long = {
+      ...gi,
+      name: "ESMO Gastrointestinal Cancers Congress; 胃腸道腫瘤年會, 巴塞隆納",
+    };
+    const ics = toIcs([long, meeting("tba", null, null)], "2026-12-02");
+    expect(ics.startsWith("BEGIN:VCALENDAR\r\n")).toBe(true);
+    expect(ics.match(/BEGIN:VEVENT/g)).toHaveLength(1);
+    expect(ics).toContain("DTSTART;VALUE=DATE:20270121");
+    expect(ics).toContain("DTEND;VALUE=DATE:20270124");
+    const unfolded = ics.replace(/\r\n /g, "");
+    const injected = toIcs(
+      [{ ...gi, place: "台北\rDTSTART:19700101\r\nX:1" }],
+      "2026-12-02",
+    );
+    expect(injected.replace(/\r\n /g, "")).toContain(
+      "LOCATION:台北\\nDTSTART:19700101\\nX:1",
+    );
+    expect(injected.match(/^DTSTART/gm)).toHaveLength(1);
+    expect(unfolded).toContain("Congress\\; 胃腸道腫瘤年會\\, 巴塞隆納");
+    const encoder = new TextEncoder();
+    for (const line of ics.split("\r\n")) {
+      expect(encoder.encode(line).length).toBeLessThanOrEqual(75);
+    }
+  });
+});
+
 describe("conferences.json", () => {
   it("holds only well-formed entries, one per meeting series", () => {
     const keys = CONFERENCES.map((c) => c.key);
@@ -98,5 +176,10 @@ describe("conferences.json", () => {
     expect(wellFormed({ ...good, place: "" })).toBe(false);
     expect(wellFormed({ ...good, start: "Jan 21" })).toBe(false);
     expect(wellFormed(meeting("tba", null, null))).toBe(true);
+    expect(wellFormed({ ...good, field: "dermatology" })).toBe(false);
+    expect(wellFormed({ ...good, place: "台北\r\nDTSTART:19700101" })).toBe(
+      false,
+    );
+    expect(wellFormed({ ...good, name: "A\u0007B" })).toBe(false);
   });
 });

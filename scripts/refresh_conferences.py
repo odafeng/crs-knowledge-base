@@ -3,7 +3,7 @@
 Once a month, every meeting whose edition has ended, whose next dates are not announced, or whose entry was last
 checked more than CHECK_AGAIN_DAYS ago is looked up again: Claude searches the web and reads the society's own pages,
 then a second call turns its findings into one record. A record is accepted only when its source is a page the
-search actually returned or read, both its links are plain https URLs on a host the entry already uses (or a subdomain
+search actually returned or read, that page, fetched again here, shows the dates itself, both its links are plain https URLs on a host the entry already uses (or a subdomain
 of one),
 its dates are well formed, and the meeting has not ended. Anything else leaves the entry as it was, except that an
 ended edition becomes "not announced" rather than staying on the page. A page read during the search could carry
@@ -17,9 +17,11 @@ Usage:
   python scripts/refresh_conferences.py --dry-run  # print what would change
 """
 
+import html
 import json
 import re
 import sys
+import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,22 @@ MAX_SPAN_DAYS = 14  # a longer "meeting" is a misread calendar
 MAX_CONTINUATIONS = 6
 NEW_SITES = Path("new-conference-sites.md")
 _HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+MONTHS = [
+    ("january", "jan"),
+    ("february", "feb"),
+    ("march", "mar"),
+    ("april", "apr"),
+    ("may", "may"),
+    ("june", "jun"),
+    ("july", "jul"),
+    ("august", "aug"),
+    ("september", "sep"),
+    ("october", "oct"),
+    ("november", "nov"),
+    ("december", "dec"),
+]
+BROWSER = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko)"}
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UNSAFE = re.compile(r"[\s\x00-\x1f\x7f\\@]")
 
 RESEARCH = (
@@ -138,9 +156,46 @@ def accept(found: dict[str, Any], seen: set[str], today: date, hosts: set[str]) 
     for key in ("url", "source"):
         if not on_known_host(found[key], hosts):
             return f"new site: {clean(found[key])}"
-    if found["place"] is not None and not found["place"].strip():
-        return "empty place"
+    if found["place"] is not None and (not found["place"].strip() or _CONTROL.search(found["place"])):
+        return "empty place or control characters in it"
     return None
+
+
+def fetch_text(url: str) -> str:
+    """The visible text of a page, scripts' data included (some congress sites render dates from embedded JSON)."""
+    request = urllib.request.Request(url, headers=BROWSER)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        body = response.read(3_000_000)
+        declared = response.headers.get_content_charset() or re.search(rb'charset=["\']?([\w-]+)', body[:4096])
+        charset = declared if isinstance(declared, str) else (declared.group(1).decode() if declared else "utf-8")
+        try:
+            raw = body.decode(charset, "replace")
+        except LookupError:
+            raw = body.decode("utf-8", "replace")
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw)))
+
+
+def shows_dates(text: str, start: date, end: date) -> bool:
+    """The page states these dates itself: near the year, the starting month by name and both day numbers, or the
+    first day written as a date (2027-08-27, 2027.08.27, 2027/08/27, 2027년 8월 27일, 2027年8月27日). A model's answer can cite a page it never read
+    the dates on; this is what stops that."""
+    low = text.lower()
+    for numeric in (f"{start:%Y-%m-%d}", f"{start:%Y.%m.%d}", f"{start:%Y/%m/%d}"):
+        if numeric in low:
+            return True
+    # 2027년 8월 27일, 2027年8月27日
+    if re.search(rf"{start.year}\s*[년年]\s*0?{start.month}\s*[월月]\s*0?{start.day}(?!\d)", low):
+        return True
+    months = [m for m in MONTHS[start.month - 1]] + [m for m in MONTHS[end.month - 1]]
+    for found in re.finditer(str(start.year), low):
+        window = low[max(0, found.start() - 90) : found.end() + 20]
+        if not any(re.search(rf"\b{m}", window) for m in months[:2]):
+            continue
+        if start.month != end.month and not any(re.search(rf"\b{m}", window) for m in months[2:]):
+            continue
+        if re.search(rf"(?<!\d){start.day}(?!\d)", window) and re.search(rf"(?<!\d){end.day}(?!\d)", window):
+            return True
+    return False
 
 
 def research(client: Any, entry: dict[str, Any], today: date) -> tuple[str, set[str]]:
@@ -194,6 +249,15 @@ def refresh(entry: dict[str, Any], client: Any, today: date) -> dict[str, Any]:
         print(f"  {entry['key']}: lookup failed ({error}); left as it was")
         return entry
     problem = accept(found, seen, today, {host(entry["url"]), host(entry["source"])})
+    if problem is None:
+        try:
+            page = fetch_text(clean(found["source"]) or "")
+        except Exception as error:  # an unreadable page proves nothing
+            problem = f"source page could not be read ({error})"
+        else:
+            start, end = date.fromisoformat(found["start"]), date.fromisoformat(found["end"])
+            if not shows_dates(page, start, end):
+                problem = "the source page does not show these dates"
     if problem is None:
         return entry | {
             "start": found["start"],
