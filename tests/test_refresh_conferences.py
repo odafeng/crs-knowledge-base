@@ -93,7 +93,7 @@ def test_accept_refuses_records_the_page_could_not_show_honestly() -> None:
     assert rc.accept(FOUND | {"end": "2028-02-22"}, seen, TODAY, sites) == "dates out of order or too far apart"
     assert rc.accept(FOUND | {"start": "Jan 20"}, seen, TODAY, sites) == "dates not in YYYY-MM-DD"
     assert rc.accept(FOUND | {"start": "2027-01-01", "end": "2027-01-03"}, seen, TODAY, sites) == "already ended"
-    assert rc.accept(FOUND | {"url": "http://asco.org"}, seen, TODAY, sites) == "url is not an https URL"
+    assert rc.accept(FOUND | {"url": "http://asco.org"}, seen, TODAY, sites) == "url is not a plain https URL"
 
 
 def test_a_link_to_a_new_site_is_never_published_but_raised(tmp_path, monkeypatch) -> None:
@@ -105,10 +105,29 @@ def test_a_link_to_a_new_site_is_never_published_but_raised(tmp_path, monkeypatc
     assert "asco-gi-2028.example" in (tmp_path / "new.md").read_text()
 
 
-def test_site_is_the_registrable_domain() -> None:
-    assert rc.site("https://www.acpgbi.org.uk/events/1829") == "acpgbi.org.uk"
-    assert rc.site("https://esso46.essoweb.org/") == "essoweb.org"
-    assert rc.site("https://www.colon.or.kr/event_schedule/") == "colon.or.kr"
+def test_only_plain_https_urls_survive() -> None:
+    assert rc.clean("https://www.ACPGBI.org.uk/events/1829") == "https://www.acpgbi.org.uk/events/1829"
+    for trick in (
+        "https://asco.org@evil.example/",
+        "https://evil.example\\@asco.org/",
+        "https://asco.org:8443/",
+        "https://user:pw@asco.org/",
+        "https://asco.org /x",
+        "https://asco.org/\x00",
+        "http://asco.org/",
+        "javascript:alert(1)",
+        "https://localhost/",
+    ):
+        assert rc.clean(trick) is None, trick
+
+
+def test_a_new_host_must_be_the_same_host_or_a_subdomain() -> None:
+    hosts = {"asco.org", "essoweb.org"}
+    assert rc.on_known_host("https://www.asco.org/gi", hosts)
+    assert rc.on_known_host("https://esso47.essoweb.org/", hosts)
+    assert not rc.on_known_host("https://asco.org.evil.example/", hosts)
+    assert not rc.on_known_host("https://notasco.org/", hosts)
+    assert not rc.on_known_host("https://co.uk/", {"acpgbi.org.uk"})
 
 
 def test_the_shipped_file_parses_and_every_entry_has_the_fields_the_script_uses() -> None:

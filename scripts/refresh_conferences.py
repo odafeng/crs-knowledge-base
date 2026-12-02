@@ -3,11 +3,12 @@
 Once a month, every meeting whose edition has ended, whose next dates are not announced, or whose entry was last
 checked more than CHECK_AGAIN_DAYS ago is looked up again: Claude searches the web and reads the society's own pages,
 then a second call turns its findings into one record. A record is accepted only when its source is a page the
-search actually returned or read, both its links stay on the society's own site (the domains already in the entry),
+search actually returned or read, both its links are plain https URLs on a host the entry already uses (or a subdomain
+of one),
 its dates are well formed, and the meeting has not ended. Anything else leaves the entry as it was, except that an
 ended edition becomes "not announced" rather than staying on the page. A page read during the search could carry
 injected text, so a link to a new site is never published by itself: it is listed in NEW_SITES for the workflow to
-raise as an issue, and a person adds the new domain.
+raise as an issue, and a person adds the new host.
 
 The site reads apps/web/src/lib/conferences.json from GitHub, so the workflow's commit reaches it within the hour.
 
@@ -17,6 +18,7 @@ Usage:
 """
 
 import json
+import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -29,8 +31,8 @@ CHECK_AGAIN_DAYS = 90
 MAX_SPAN_DAYS = 14  # a longer "meeting" is a misread calendar
 MAX_CONTINUATIONS = 6
 NEW_SITES = Path("new-conference-sites.md")
-# Suffixes under which a society's domain takes three labels (www.acpgbi.org.uk -> acpgbi.org.uk).
-TWO_LEVEL_SUFFIXES = {"org.uk", "co.uk", "ac.uk", "or.kr", "co.kr", "com.au", "org.au", "or.jp", "co.jp", "org.tw"}
+_HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+_UNSAFE = re.compile(r"[\s\x00-\x1f\x7f\\@]")
 
 RESEARCH = (
     "Today is {today}. Find the next edition of this medical meeting that has not ended yet:\n"
@@ -87,14 +89,36 @@ def _same_page(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
-def site(url: str) -> str:
-    """The registrable domain of a URL: sages2027.org, esmo.org, acpgbi.org.uk."""
-    labels = (urlparse(url).hostname or "").lower().split(".")
-    keep = 3 if ".".join(labels[-2:]) in TWO_LEVEL_SUFFIXES else 2
-    return ".".join(labels[-keep:])
+def clean(url: Any) -> str | None:
+    """A plain https URL rebuilt from its parts, or None. No credentials, port, backslash, @, space or control
+    character, so the host compared below is the host a browser would open."""
+    if not isinstance(url, str) or _UNSAFE.search(url):
+        return None
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or port is not None or parsed.username or parsed.password:
+        return None
+    if not _HOST.match(host) or parsed.netloc.lower() != host:
+        return None
+    return f"https://{host}{parsed.path or '/'}" + (f"?{parsed.query}" if parsed.query else "")
 
 
-def accept(found: dict[str, Any], seen: set[str], today: date, sites: set[str]) -> str | None:
+def host(url: str) -> str:
+    """The host of a URL already in the file, without a leading www."""
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def on_known_host(url: str, hosts: set[str]) -> bool:
+    """The URL's host is one the entry already uses, or a subdomain of one. Fails closed on anything else."""
+    candidate = host(url)
+    return any(candidate == known or candidate.endswith("." + known) for known in hosts)
+
+
+def accept(found: dict[str, Any], seen: set[str], today: date, hosts: set[str]) -> str | None:
     """Why a found record cannot be used, or None when it can."""
     if not found["announced"]:
         return "not announced"
@@ -107,13 +131,13 @@ def accept(found: dict[str, Any], seen: set[str], today: date, sites: set[str]) 
     if end < today:
         return "already ended"
     for key in ("url", "source"):
-        if not isinstance(found[key], str) or not found[key].startswith("https://"):
-            return f"{key} is not an https URL"
+        if clean(found[key]) is None:
+            return f"{key} is not a plain https URL"
     if not any(_same_page(found["source"], url) for url in seen):
         return "source is not a page the search returned or read"
     for key in ("url", "source"):
-        if site(found[key]) not in sites:
-            return f"new site: {found[key]}"
+        if not on_known_host(found[key], hosts):
+            return f"new site: {clean(found[key])}"
     if found["place"] is not None and not found["place"].strip():
         return "empty place"
     return None
@@ -169,14 +193,14 @@ def refresh(entry: dict[str, Any], client: Any, today: date) -> dict[str, Any]:
     except Exception as error:  # one meeting's failure must not stop the others
         print(f"  {entry['key']}: lookup failed ({error}); left as it was")
         return entry
-    problem = accept(found, seen, today, {site(entry["url"]), site(entry["source"])})
+    problem = accept(found, seen, today, {host(entry["url"]), host(entry["source"])})
     if problem is None:
         return entry | {
             "start": found["start"],
             "end": found["end"],
             "place": found["place"],
-            "url": found["url"],
-            "source": found["source"],
+            "url": clean(found["url"]),
+            "source": clean(found["source"]),
             "checked": today.isoformat(),
         }
     print(f"  {entry['key']}: {problem}")
