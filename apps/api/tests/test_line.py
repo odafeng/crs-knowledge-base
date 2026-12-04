@@ -541,7 +541,8 @@ def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(
         [(rev_id,)] = sql(
             "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
             " clinical_relevance, evidence_limitations, created_by)"
-            " values (%s, 1, 'ARR-217 獲 FDA 快速審查資格', '用於復發轉移性大腸直腸癌', '早期藥物', '尚無療效數據',"
+            " values (%s, 1, 'ARR-217 獲 FDA 快速審查資格', '用於復發轉移性大腸直腸癌', '早期藥物', '臨床試驗中',"
+            " '尚無療效數據',"
             " 'test') returning id",
             (event_id,),
         )
