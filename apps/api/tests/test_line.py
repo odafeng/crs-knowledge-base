@@ -564,8 +564,9 @@ def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(
         ]
         assert sql("select day from app.line_broadcast_items where path = %s", (path,)) == [(the_day,)]
 
-        # Still inside a later window, it is not pushed again, but a reader asking for 今日 still gets it.
-        later = morning + timedelta(hours=12)
+        # A later run whose window still holds it (a rerun at 07:20) does not push it again, but a reader asking for
+        # 今日 still gets it.
+        later = morning + timedelta(minutes=20)
         with psycopg.connect(API_DB_URL) as conn:
             assert compose_window(conn, later, ORIGIN) is None
             assert "ARR-217" in reply_text(conn, ORIGIN, later)
