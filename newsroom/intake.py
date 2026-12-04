@@ -33,6 +33,15 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from newsroom.sources import CandidateEvent, make_dedup_key  # noqa: E402
+from newsroom.story import (  # noqa: E402
+    ExistingStory,
+    _attach_urls,
+    event_story_key,
+    load_existing_stories,
+    match_existing,
+    merge_story_events,
+)
 from taxonomy_registry import TaxonomyError, TaxonomyRegistry, load_registry  # noqa: E402
 
 MAX_PAYLOAD_BYTES = 64 * 1024
@@ -41,6 +50,44 @@ VALID_EVENT_TYPES = frozenset({"regulatory", "guideline", "trial", "society", "d
 _FENCED_JSON_RE = re.compile(r"```json[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
 _HTTPS_URL_RE = re.compile(r"^https://[^\s<>\"']+$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _item_event(item: dict[str, Any]) -> CandidateEvent:
+    meta = dict(item.get("raw_metadata") or {})
+    ev_type = str(item.get("event_type") or "clinical")
+    url = str(item["canonical_url"])
+    return CandidateEvent(
+        source_id="",
+        title=str(item["title"]),
+        canonical_url=url,
+        event_type=ev_type,
+        milestone_stage=str(meta.get("milestone_stage") or "announcement"),
+        dedup_key=str(item.get("dedup_key") or make_dedup_key(canonical_url=url, event_type=ev_type)),
+        published_at=item.get("published_at"),
+        event_date=item.get("event_date"),
+        effective_date=item.get("effective_date"),
+        external_id=item.get("external_id"),
+        primary_domain_hint=item.get("primary_domain_hint"),
+        secondary_domain_hints=tuple(item.get("secondary_domain_hints") or ()),
+        geography=str(meta.get("geography") or "global"),
+        raw_metadata=meta,
+    )
+
+
+def _merge_intake_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One item per story; extra outlet URLs stay on the winner's metadata."""
+    if len(items) <= 1:
+        return items
+    by_url = {_item_event(i).canonical_url: i for i in items}
+    merged = []
+    for ev in merge_story_events([_item_event(i) for i in items]):
+        item = dict(by_url.get(ev.canonical_url, items[0]))
+        item["canonical_url"] = ev.canonical_url
+        item["title"] = ev.title
+        item["raw_metadata"] = ev.raw_metadata
+        item["dedup_key"] = ev.dedup_key
+        merged.append(item)
+    return merged
 
 
 class IntakeValidationError(ValueError):
@@ -278,13 +325,25 @@ def ingest_batch(
 
         inserted = 0
         if status == "ingested":
-            for item in batch.items:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+
+            today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+            existing = load_existing_stories(conn, today)
+            for item in _merge_intake_items(list(batch.items)):
+                ev = _item_event(item)
+                hit = match_existing(ev, existing)
+                if hit:
+                    _attach_urls(conn, hit, ev)
+                    continue
+                story = event_story_key(ev)
+                meta = {**item["raw_metadata"], "story_key": story}
                 cur.execute(
                     "insert into app.news_candidates"
                     " (batch_id, external_id, dedup_key, canonical_url, title, event_type,"
                     "  published_at, event_date, effective_date, primary_domain_hint,"
-                    "  secondary_domain_hints, raw_metadata)"
-                    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                    "  secondary_domain_hints, raw_metadata, story_key)"
+                    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
                     " on conflict (dedup_key) do nothing",
                     (
                         batch_uuid,
@@ -298,10 +357,25 @@ def ingest_batch(
                         item["effective_date"],
                         item["primary_domain_hint"],
                         item["secondary_domain_hints"],
-                        Jsonb(item["raw_metadata"]),
+                        Jsonb(meta),
+                        story,
                     ),
                 )
                 inserted += cur.rowcount
+                if cur.rowcount:
+                    existing.append(
+                        ExistingStory(
+                            story_key=story,
+                            title=item["title"],
+                            canonical_url=item["canonical_url"],
+                            event_type=item["event_type"],
+                            published_at=item.get("published_at"),
+                            status="new",
+                            candidate_dedup_key=item["dedup_key"],
+                            extra="",
+                            urls=(item["canonical_url"],),
+                        )
+                    )
 
         return {
             "outcome": status,

@@ -218,8 +218,8 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             (event["id"], "auto")
         ]
 
-        bad, _ = _caller(_draft(numbers="12% 與 41%"))
-        blocked = run(
+        # A second intake of the same trial is the same story: attach it, do not draft it again.
+        noop = run(
             conn,
             flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
             today=TODAY,
@@ -233,13 +233,47 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             ],
             repo="o/inbox",
             fetcher=_fetcher,
+            model_caller=factory,
+        )
+        assert noop["draft"]["candidates"] == 0
+        assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
+
+        bad, _ = _caller(_draft(numbers="12% 與 41%"))
+        other_url = "https://journals.example.org/abscess-b-2026"
+        blocked = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+            today=TODAY,
+            poll=lambda: [
+                {
+                    "number": 9,
+                    "body": _body(
+                        [
+                            {
+                                "external_id": "abscess-b-2026",
+                                "title": "XYZ-441 stent for obstructing left-sided colon cancer, a cohort study",
+                                "canonical_url": other_url,
+                                "event_type": "trial",
+                                "published_at": "2026-11-28",
+                                "evidence_status": "peer_reviewed",
+                                "primary_domain_hint": "anorectal-diseases",
+                            }
+                        ],
+                        batch_id="radar-3",
+                    ),
+                    "user": {"login": "radar"},
+                    "author_association": "OWNER",
+                }
+            ],
+            repo="o/inbox",
+            fetcher=lambda url: SOURCE.encode() if url in (TRIAL_URL, other_url) else OTHER_SOURCE.encode(),
             model_caller=bad,
         )
         assert blocked["draft"]["counts"] == {"gate_hold": 1}
         (stopped,) = blocked["draft"]["rejections"]
-        assert stopped["url"] == TRIAL_URL and stopped["status"] == "gate_hold" and "41" in stopped["reason"]
+        assert stopped["url"] == other_url and stopped["status"] == "gate_hold" and "41" in stopped["reason"]
         reason = conn.execute(
-            "select status, rejection_reason from app.news_candidates where external_id = 'periqxa-dup'"
+            "select status, rejection_reason from app.news_candidates where external_id = 'abscess-b-2026'"
         ).fetchone()
         assert reason is not None and reason[0] == "rejected" and "41" in reason[1]
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
@@ -461,10 +495,10 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
     from newsroom.pipeline import collect_direct
     from newsroom.sources import CandidateEvent, SourceHealth, make_dedup_key
 
-    def news(url: str, published: str) -> Any:
+    def news(url: str, title: str, published: str) -> Any:
         return CandidateEvent(
             source_id="onclive",
-            title="FDA Grants Fast Track Designation to ARR-217 in R/R mCRC",
+            title=title,
             canonical_url=url,
             event_type="regulatory",
             milestone_stage="announcement",
@@ -479,7 +513,10 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
     def collect():
         health = [SourceHealth(source_id="onclive", ok=True, items_collected=2,
                                last_success_at="2026-12-04T00:00:00+00:00")]  # fmt: skip
-        return [news(fresh, "2026-12-03"), news(old, "2026-11-20")], health
+        return [
+            news(fresh, "FDA Grants Fast Track Designation to ARR-217 in R/R mCRC", "2026-12-03"),
+            news(old, "Medicare coverage update for an older colorectal assay", "2026-11-20"),
+        ], health
 
     with _connect() as conn, conn.transaction(force_rollback=True):
         conn.execute("update app.news_source_registry set last_success_at = null where id = 'onclive'")
@@ -494,3 +531,64 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
         )
         # A Fast Track story is a press release, not an approval, even though its event type is regulatory.
         assert rows == {fresh: "new:press_release", old: "rejected:press_release"}
+
+
+@needs_db
+def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
+    from newsroom.pipeline import collect_direct
+    from newsroom.sources import CandidateEvent, SourceHealth, make_dedup_key
+
+    def ev(source_id: str, title: str, url: str, published: str = "2026-12-03") -> Any:
+        return CandidateEvent(
+            source_id=source_id,
+            title=title,
+            canonical_url=url,
+            event_type="regulatory",
+            milestone_stage="announcement",
+            dedup_key=make_dedup_key(canonical_url=url, event_type="regulatory"),
+            published_at=published,
+            geography="us",
+            raw_metadata={"evidence_status": "press_release"},
+        )
+
+    onclive_url = "https://www.onclive.com/view/fda-grants-fast-track-designation-to-arr-217-in-r-r-mcrc"
+    targeted_url = "https://www.targetedonc.com/view/arr-217-fast-track-relapsed-mcrc"
+    onclive = ev("onclive", "FDA Grants Fast Track Designation to ARR-217 in R/R mCRC", onclive_url)
+    targeted = ev(
+        "targetedonc",
+        "ARR-217 Receives FDA Fast Track Designation in Relapsed Metastatic Colorectal Cancer",
+        targeted_url,
+        "2026-12-02",
+    )
+
+    def collect_both():
+        health = [
+            SourceHealth(source_id="onclive", ok=True, items_collected=1, last_success_at="2026-12-04T00:00:00+00:00"),
+            SourceHealth(
+                source_id="targetedonc", ok=True, items_collected=1, last_success_at="2026-12-04T00:00:00+00:00"
+            ),
+        ]
+        return [onclive, targeted], health
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute(
+            "update app.news_source_registry set last_success_at = null where id in ('onclive', 'targetedonc')"
+        )
+        out = collect_direct(conn, collect_both, date(2026, 12, 4))
+        # One story, two outlets: one new candidate. The earlier Targeted Oncology item is canonical
+        # (same authority, earlier date); OncLive is kept as a related URL.
+        assert out["candidates_inserted"] == 1
+        rows = list(
+            conn.execute(
+                "select canonical_url, status, raw_metadata from app.news_candidates"
+                " where canonical_url in (%s, %s) or raw_metadata->'related_urls' ? %s"
+                " or raw_metadata->'related_urls' ? %s",
+                (onclive_url, targeted_url, onclive_url, targeted_url),
+            ).fetchall()
+        )
+        assert len(rows) == 1
+        url, status, meta = rows[0]
+        assert status == "new"
+        assert url == targeted_url
+        assert onclive_url in (meta or {}).get("related_urls", [])
+        assert (meta or {}).get("story_key") == "drug:arr-217|fast-track"
