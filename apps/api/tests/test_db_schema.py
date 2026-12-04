@@ -46,6 +46,7 @@ TABLES = [
     "push_subscriptions",
     "push_announcements",
     "line_broadcasts",
+    "line_broadcast_items",
     "topic_subscriptions",
     "forum_posts",
     "forum_post_likes",

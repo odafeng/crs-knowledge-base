@@ -2,11 +2,20 @@
 
 Initial 6 direct sources (locked in ADR-0031):
 1. tw-nhi-tfda         — Taiwan NHI & TFDA (reuses scripts/regulatory_watch.py findings + announcement feeds)
-2. fda-oncology        — FDA Oncology Approvals (strictly filtered to colorectal / anal cancer)
+2. fda-oncology        — FDA drug and press-release feeds (strictly filtered to colorectal / anal cancer)
 3. ascrs-escp          — ASCRS / ESCP clinical guidelines & society updates
 4. clinicaltrials-gov  — ClinicalTrials.gov API v2 (distinguishes substantive milestones from routine edits)
 5. tw-crs-society      — Taiwan Society of Colon and Rectal Surgeons (crs.org.tw)
 6. eras-esge           — ERAS Society & ESGE (perioperative care, nutrition, and endoscopy)
+
+Added for colorectal news the six missed (N16):
+7.  onclive / cancernetwork / targetedonc — oncology trade news (FDA designations, approvals, trial readouts), kept only
+    when the item names colorectal, colon, rectal or anal cancer. Secondary reporting: press_release evidence ceiling.
+8.  prnewswire-health  — PR Newswire health releases, same colorectal filter. Company claims: press_release ceiling.
+9.  journals-online-first — Crossref works registered in the last days for NEJM, Lancet, Lancet Oncol, Lancet
+    Gastroenterol Hepatol, JCO, Nature Medicine, Annals of Oncology and JAMA Oncology, colorectal only, research only.
+GlobeNewswire answers 403 to every automated request (RSS included), so it is not polled; its colorectal releases
+reach the trade news above within hours.
 """
 
 from __future__ import annotations
@@ -42,6 +51,15 @@ _ENDO_RE = re.compile(r"\b(colonoscopy|esd|emr|eftr|polypectomy|endoscop)\b", re
 _NCT_RE = re.compile(r"\b(NCT\d{8})\b", re.IGNORECASE)
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s<>\"']+)", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]+>")
+# fda.gov answered 401 to most polls from Cloud Run while the bare "GutHub-Newsroom/1.0" agent was sent (N16). Send the
+# agent string crawlers use, still naming GutHub and a contact URL, and a feed reader's Accept headers; a feed that is
+# refused anyway is read from its archived copy (fetch_feed).
+REQUEST_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; GutHub-Newsroom/1.0; +https://guthub.tw)",
+    # HTML first: doi.org answers a feed-first Accept with Crossref metadata (406) instead of the article.
+    "Accept": "text/html, application/xhtml+xml, application/rss+xml, application/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.8,zh-TW;q=0.6",
+}
 
 
 class SSRFFetchError(ValueError):
@@ -64,7 +82,7 @@ class UpstreamHTTPError(RuntimeError):
 class SourceDefinition:
     id: str
     name: str
-    source_type: str  # regulatory | society | trial_registry | guideline | journal | intake_repo
+    source_type: str  # regulatory | society | trial_registry | guideline | journal | intake_repo | news | press_release
     base_url: str
     terms_reviewed_at: str  # YYYY-MM-DD
     poll_interval_minutes: int
@@ -72,6 +90,8 @@ class SourceDefinition:
     enabled: bool = False
     default_domains: tuple[str, ...] = ()
     geography: str = "global"
+    # More feeds read as the same source; the source fails only when every one of them fails.
+    extra_urls: tuple[str, ...] = ()
 
 
 INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
@@ -93,12 +113,14 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         name="US FDA Oncology Approvals",
         source_type="regulatory",
         base_url="https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/drugs/rss.xml",
-        terms_reviewed_at="2026-11-27",
+        terms_reviewed_at="2026-12-04",
         poll_interval_minutes=360,
         trust_tier="tier1",
         enabled=True,
         default_domains=("colorectal-oncology",),
         geography="us",
+        # Approvals such as Bacfenssi (2026-11-24) were announced as press releases, not in the drugs feed.
+        extra_urls=("https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml",),
     ),
     SourceDefinition(
         id="ascrs-escp",
@@ -150,7 +172,69 @@ INITIAL_SOURCES: tuple[SourceDefinition, ...] = (
         default_domains=("perioperative-care-nutrition", "endoscopy"),
         geography="eu",
     ),
+    SourceDefinition(
+        id="onclive",
+        name="OncLive（腸胃道腫瘤新聞）",
+        source_type="news",
+        base_url="https://www.onclive.com/rss.xml",
+        terms_reviewed_at="2026-12-04",
+        poll_interval_minutes=360,
+        trust_tier="tier2",
+        enabled=True,
+        default_domains=("colorectal-oncology",),
+    ),
+    SourceDefinition(
+        id="cancernetwork",
+        name="CancerNetwork（腸胃道腫瘤新聞）",
+        source_type="news",
+        base_url="https://www.cancernetwork.com/rss.xml",
+        terms_reviewed_at="2026-12-04",
+        poll_interval_minutes=360,
+        trust_tier="tier2",
+        enabled=True,
+        default_domains=("colorectal-oncology",),
+    ),
+    SourceDefinition(
+        id="targetedonc",
+        name="Targeted Oncology（腸胃道腫瘤新聞）",
+        source_type="news",
+        base_url="https://www.targetedonc.com/rss.xml",
+        terms_reviewed_at="2026-12-04",
+        poll_interval_minutes=360,
+        trust_tier="tier2",
+        enabled=True,
+        default_domains=("colorectal-oncology",),
+    ),
+    SourceDefinition(
+        id="prnewswire-health",
+        name="PR Newswire Health（腫瘤新聞稿）",
+        source_type="press_release",
+        base_url="https://www.prnewswire.com/rss/health-latest-news/health-latest-news-list.rss",
+        terms_reviewed_at="2026-12-04",
+        poll_interval_minutes=360,
+        trust_tier="tier3",
+        enabled=True,
+        default_domains=("colorectal-oncology",),
+    ),
+    SourceDefinition(
+        id="journals-online-first",
+        name="期刊線上搶先刊（Crossref：NEJM、Lancet、Lancet Oncol、JCO、Nature Medicine 等）",
+        source_type="journal",
+        base_url="https://api.crossref.org/works",
+        terms_reviewed_at="2026-12-04",
+        poll_interval_minutes=360,
+        trust_tier="tier1",
+        enabled=True,
+        default_domains=("colorectal-oncology",),
+    ),
 )
+
+# Sources added after the first six. Their first poll keeps what is at most FRESH_DAYS old as news instead of
+# baseline, so a source switched on the day of a story still carries it (N16).
+FRESH_ON_FIRST_POLL = frozenset(
+    {"onclive", "cancernetwork", "targetedonc", "prnewswire-health", "journals-online-first"}
+)
+FRESH_DAYS = 3
 
 
 @dataclass(frozen=True)
@@ -260,7 +344,7 @@ def safe_fetch(
 ) -> FetchResult:
     """Fetch an HTTPS resource with SSRF validation on every redirect hop, size caps, conditional GET, and retries."""
     current_url = url
-    headers = {"User-Agent": "GutHub-Newsroom/1.0 (+https://guthub.tw)", "Accept": "*/*"}
+    headers = dict(REQUEST_HEADERS)
     if etag:
         headers["If-None-Match"] = etag
     if last_modified:
@@ -418,7 +502,12 @@ def deduplicate_events(events: list[CandidateEvent]) -> list[CandidateEvent]:
 # --- Direct source adapters (initial 6 sources) --------------------------------------------------------------------
 
 
+_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
+
+
 def _strip_html(raw: str) -> str:
+    # Some feeds (onclive.com) escape their CDATA, so the marker reaches the text and would swallow it as one tag.
+    raw = _CDATA_RE.sub(lambda m: m.group(1), raw)
     return re.sub(r"\s+", " ", unescape(_TAG_RE.sub(" ", raw))).strip()
 
 
@@ -810,6 +899,218 @@ def parse_tscrs_news(list_html: bytes, *, base_url: str, fetch: Callable[[str], 
     return events
 
 
+# --- Oncology news, press releases and journal online-first (N16) ---------------------------------------------------
+
+_REGULATORY_NEWS_RE = re.compile(
+    r"\b(FDA|EMA|CHMP|European Commission|NMPA|PMDA|approv\w*|fast track|breakthrough therapy|priority review"
+    r"|orphan drug|accelerated approval|sNDA|sBLA|BLA|NDA|510\(k\)|de novo|clearance|label update)\b",
+    re.IGNORECASE,
+)
+_TRIAL_NEWS_RE = re.compile(
+    r"\b(phase\s*(?:[1-4]|i{1,3}v?|ib|ii/iii|1b|2b)|trial|randomi[sz]ed|results?)\b", re.IGNORECASE
+)
+_SAFETY_RE = re.compile(r"\b(boxed warning|safety communication|recall|clinical hold)\b", re.IGNORECASE)
+_US_RE = re.compile(r"\b(FDA|U\.S\.|US)\b")
+_EU_RE = re.compile(r"\b(EMA|CHMP|European Commission|EU)\b")
+_RSS_CONTENT = "{http://purl.org/rss/1.0/modules/content/}encoded"
+
+
+def _news_event_type(text: str) -> str:
+    if _SAFETY_RE.search(text):
+        return "safety"
+    if _REGULATORY_NEWS_RE.search(text):
+        return "regulatory"
+    if _TRIAL_NEWS_RE.search(text):
+        return "trial"
+    return "clinical"
+
+
+def _news_geography(text: str) -> str:
+    if _US_RE.search(text):
+        return "us"
+    if _EU_RE.search(text):
+        return "eu"
+    return "global"
+
+
+_OTHER_CANCER_RE = re.compile(
+    r"\b(endometri\w*|breast|lung|nsclc|sclc|prostat\w*|ovarian|cervical|bladder|urothelial|renal|melanoma|"
+    r"gastric|esophag\w*|pancrea\w*|hepato\w*|liver|biliary|cholangio\w*|head and neck|thyroid|glioma|"
+    r"leukemia|lymphoma|myeloma|sarcoma|solid tumou?rs?)\b",
+    re.IGNORECASE,
+)
+
+
+_CRC_NAMED_RE = re.compile(
+    r"\b(colorectal|colon|rectal|rectum|anal|mcrc|crc)\b|大腸直腸|結直腸|直腸癌|結腸癌|肛門癌", re.IGNORECASE
+)
+
+
+def _crc_news(title: str, summary: str) -> bool:
+    """Colorectal named outright in the title, or a CRC term with no other cancer named in the title.
+
+    dMMR/MSI-H also lead endometrial and pan-tumour stories, so those markers alone do not admit a title that
+    names another cancer."""
+    if _CRC_NAMED_RE.search(title):
+        return True
+    if _OTHER_CANCER_RE.search(title):
+        return False
+    return bool(_CRC_RE.search(f"{title} {summary}"))
+
+
+def parse_oncology_news_feed(xml_bytes: bytes, *, source_id: str, evidence_status: str) -> list[CandidateEvent]:
+    """Oncology trade news or press-release RSS, kept only when the title or summary names colorectal cancer.
+
+    Both report what someone else announced, so every item starts at the press_release evidence ceiling and the
+    event gate re-checks the draft against the article it re-fetches."""
+    root = ET.fromstring(xml_bytes)
+    events: list[CandidateEvent] = []
+    for item in root.findall(".//item"):
+        title = _strip_html(item.findtext("title") or "")
+        link = (item.findtext("link") or "").strip()
+        summary = _strip_html(item.findtext("description") or "")[:2000]
+        if not title or not link.startswith("https://"):
+            continue
+        if not _crc_news(title, summary):
+            continue
+        pub = _parse_iso_date(item.findtext("pubDate") or item.findtext("{http://purl.org/dc/elements/1.1/}date"))
+        canon = canonicalize_url(link)
+        ev_type = _news_event_type(title)
+        doi, nct = _extract_identifiers(f"{title} {summary}")
+        events.append(
+            CandidateEvent(
+                source_id=source_id,
+                title=title,
+                canonical_url=canon,
+                event_type=ev_type,
+                milestone_stage="announcement",
+                # Keyed by URL: a DOI or NCT number named in a news story must not merge it with the paper or trial.
+                dedup_key=make_dedup_key(canonical_url=canon, event_type=ev_type),
+                published_at=pub,
+                event_date=pub,
+                primary_domain_hint=_infer_specialty_hint(title, "colorectal-oncology"),
+                geography=_news_geography(title),
+                raw_metadata={
+                    "summary": summary[:500],
+                    "evidence_status": evidence_status,
+                    **({"doi": doi} if doi else {}),
+                    **({"nctId": nct} if nct else {}),
+                },
+            )
+        )
+    return deduplicate_events(events)
+
+
+# Journals read through Crossref (print and electronic ISSN of each; Crossref matches either).
+ONLINE_FIRST_JOURNALS: dict[str, tuple[str, ...]] = {
+    "New England Journal of Medicine": ("0028-4793", "1533-4406"),
+    "The Lancet": ("0140-6736", "1474-547X"),
+    "The Lancet Oncology": ("1470-2045", "1474-5488"),
+    "The Lancet Gastroenterology & Hepatology": ("2468-1253",),
+    "Journal of Clinical Oncology": ("0732-183X", "1527-7755"),
+    "Nature Medicine": ("1078-8956", "1546-170X"),
+    "Annals of Oncology": ("0923-7534", "1569-8041"),
+    "JAMA Oncology": ("2374-2437", "2374-2445"),
+}
+ONLINE_FIRST_DAYS = 3
+CROSSREF_MAILTO = "contact@guthub.tw"
+# Letters, replies, corrections and the like are registered as journal articles too; none of them is a new result.
+_NOT_RESEARCH_RE = re.compile(
+    r"(author'?s'?\s+reply|authors[’']\s+reply|^re:|\breply\b|correction|erratum|corrigendum|retraction|expression of"
+    r" concern|in brief|^comment|correspondence|editorial|letter)",
+    re.IGNORECASE,
+)
+_RESEARCH_TITLE_RE = re.compile(
+    r"\b(trial|phase|randomi[sz]ed|cohort|meta-analysis|guideline|consensus|study|analysis|registry)\b", re.IGNORECASE
+)
+
+
+def crossref_url(today: datetime | None = None, *, days: int = ONLINE_FIRST_DAYS) -> str:
+    """Works the journals above registered in the last `days` days, newest first."""
+    from datetime import timedelta
+
+    since = ((today or datetime.now(UTC)) - timedelta(days=days)).date().isoformat()
+    issns = [issn for group in ONLINE_FIRST_JOURNALS.values() for issn in group]
+    query = {
+        "filter": ",".join([*(f"issn:{i}" for i in issns), f"from-created-date:{since}", "type:journal-article"]),
+        "rows": "200",
+        "select": "DOI,title,created,container-title,abstract,URL",
+        "sort": "created",
+        "order": "desc",
+        "mailto": CROSSREF_MAILTO,
+    }
+    return f"https://api.crossref.org/works?{urllib.parse.urlencode(query)}"
+
+
+def parse_crossref_works(json_bytes: bytes, *, source_id: str = "journals-online-first") -> list[CandidateEvent]:
+    """Colorectal research papers among the works Crossref lists; the DOI link is what the draft re-fetches."""
+    data = json.loads(json_bytes.decode("utf-8"))
+    items = (data.get("message") or {}).get("items") or []
+    events: list[CandidateEvent] = []
+    for work in items:
+        doi = str(work.get("DOI") or "").strip().lower()
+        title = _strip_html(" ".join(work.get("title") or []))
+        abstract = _strip_html(str(work.get("abstract") or ""))
+        journal = _strip_html(" ".join(work.get("container-title") or []))
+        if not doi or not title or _NOT_RESEARCH_RE.search(title):
+            continue
+        if not _CRC_RE.search(f"{title} {abstract}"):
+            continue
+        # Without an abstract only a title that reads like research is kept; correspondence carries neither.
+        if not abstract and not _RESEARCH_TITLE_RE.search(title):
+            continue
+        created = _parse_iso_date(str((work.get("created") or {}).get("date-time") or ""))
+        canon = f"https://doi.org/{doi}"
+        ev_type = "trial" if re.search(r"\b(trial|phase|randomi[sz]ed)\b", title, re.IGNORECASE) else "clinical"
+        events.append(
+            CandidateEvent(
+                source_id=source_id,
+                title=f"{title}（{journal}）" if journal else title,
+                canonical_url=canon,
+                event_type=ev_type,
+                milestone_stage="publication",
+                dedup_key=make_dedup_key(
+                    canonical_url=canon, event_type=ev_type, milestone_stage="publication", doi=doi
+                ),
+                published_at=created,
+                event_date=created,
+                external_id=f"doi:{doi}",
+                primary_domain_hint=_infer_specialty_hint(title, "colorectal-oncology"),
+                geography="global",
+                raw_metadata={"doi": doi, "journal": journal, "evidence_status": "peer_reviewed"},
+            )
+        )
+    return deduplicate_events(events)
+
+
+def fetch_feed(url: str, fetch: Callable[[str], FetchResult]) -> bytes:
+    """A feed's body; one that refuses the request (401/403) is read from its latest archived copy instead."""
+    try:
+        return fetch(url).body
+    except UpstreamHTTPError as exc:
+        if exc.status not in _BLOCKED_STATUSES:
+            raise
+        try:
+            archived = fetch(WAYBACK_LATEST + url)
+        except Exception as archive_exc:
+            raise RuntimeError(f"{exc}; no archived copy: {archive_exc}") from archive_exc
+        return _gunzip_capped(archived.body)
+
+
+def _fda_items(src: SourceDefinition, fetch: Callable[[str], FetchResult]) -> list[CandidateEvent]:
+    """Every FDA feed of the source; it fails only when all of them fail, with each one's reason."""
+    items: list[CandidateEvent] = []
+    errors: list[str] = []
+    for url in (src.base_url, *src.extra_urls):
+        try:
+            items.extend(parse_fda_oncology_feed(fetch_feed(url, fetch)))
+        except Exception as exc:
+            errors.append(str(exc))
+    if len(errors) == 1 + len(src.extra_urls):
+        raise RuntimeError("; ".join(errors))
+    return deduplicate_events(items)
+
+
 def _infer_specialty_hint(text: str, default_domain: str) -> str:
     if _ENDO_RE.search(text):
         return "endoscopy"
@@ -850,12 +1151,18 @@ def collect_sources(
         try:
             if src.id == "tw-nhi-tfda":
                 items = parse_regulatory_watch_findings(regulatory_findings_fn() if regulatory_findings_fn else [])
+            elif src.id == "fda-oncology":
+                items = _fda_items(src, fetch_fn)
+            elif src.source_type in ("news", "press_release"):
+                items = parse_oncology_news_feed(
+                    fetch_fn(src.base_url).body, source_id=src.id, evidence_status="press_release"
+                )
+            elif src.id == "journals-online-first":
+                items = parse_crossref_works(fetch_fn(crossref_url()).body, source_id=src.id)
             else:
                 res = fetch_fn(src.base_url)
                 if res.not_modified:
                     items = []
-                elif src.id == "fda-oncology":
-                    items = parse_fda_oncology_feed(res.body)
                 elif src.id == "clinicaltrials-gov":
                     items = [ev for ev in parse_clinicaltrials_v2(res.body) if _ctgov_newsworthy(ev)]
                 elif src.id == "tw-crs-society":

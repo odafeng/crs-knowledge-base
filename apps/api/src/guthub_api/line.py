@@ -1,7 +1,8 @@
 """The daily LINE broadcast (G3 #114, ADR-0022) and the quota around it (ADR-0044).
 
-Runs as a Cloud Run job at 07:00 Taiwan time (maintenance line-daily) and sends the previous day's pick. Only days
-with something new are sent, never a fallback to an older item, and at most once a day: the job claims the day in
+Runs as a Cloud Run job at 07:00 Taiwan time (maintenance line-daily) and sends the pick from what went public in the
+past 24 hours (Newsroom events by when GutHub published them), leaving out every path an earlier morning already sent
+(app.line_broadcast_items). Only mornings with something new are sent, never a fallback to an older item, and at most once a day: the job claims the day in
 app.line_broadcasts with a retry key before sending and reuses that key on every retry, so LINE refuses a second
 delivery (it answers 409 for a key it has already accepted) even if the job died after LINE took the message but before
 sent_at was recorded.
@@ -38,7 +39,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from guthub_api.conference import season_on
-from guthub_api.daily import TAIPEI, Candidate, collect, item_text, pick_text, ranked
+from guthub_api.daily import TAIPEI, Candidate, collect, collect_window, item_text, pick_text, ranked
 
 LINE_API = "https://api.line.me"
 TIMEOUT = 30
@@ -48,6 +49,7 @@ ROUNDUP = 5
 LOW_MORE_DAYS = 3
 TOKYO = ZoneInfo("Asia/Tokyo")
 NOTHING_NEW = "今天還沒有新的整理。最新內容請看 https://guthub.tw"
+WINDOW = timedelta(hours=24)
 
 logger = logging.getLogger("guthub_api.line")
 
@@ -76,22 +78,49 @@ def roundup(season: str, day: date, picks: list[Candidate], origin: str) -> str:
 class Roundup:
     text: str
     path: str
+    paths: tuple[str, ...] = ()
 
 
-def compose(conn: Any, day: date, origin: str) -> Roundup | None:
-    """The morning roundup for `day`, or None when that day has nothing new. Shared with the free reply."""
-    picks = ranked(collect(conn, day))
+def _made(day: date, picks: list[Candidate], origin: str) -> Roundup | None:
     if not picks:
         return None
     pick = picks[0]
     season = season_on(day)
-    text = roundup(season, day, picks, origin) if season else message(pick, origin)
-    return Roundup(text, pick.path)
+    if season:
+        return Roundup(roundup(season, day, picks, origin), pick.path, tuple(p.path for p in picks[:ROUNDUP]))
+    return Roundup(message(pick, origin), pick.path, (pick.path,))
 
 
-def reply_text(conn: Any, origin: str, day: date) -> str:
-    """What a 今日 / 今天 / 摘要 reply says. Nothing new points at the site; the reader's words are not kept."""
-    made = compose(conn, day, origin)
+def compose(conn: Any, day: date, origin: str) -> Roundup | None:
+    """The morning roundup for `day`, or None when that day has nothing new. Used for an explicit --date."""
+    return _made(day, ranked(collect(conn, day)), origin)
+
+
+def pushed_paths(conn: Any) -> set[str]:
+    """Every site path a morning digest has already sent, including those sent before the per-item record."""
+    cur = conn.cursor(row_factory=dict_row)
+    rows = cur.execute(
+        "select path from app.line_broadcast_items union select url from app.line_broadcasts where sent_at is not null"
+    ).fetchall()
+    return {r["path"] for r in rows}
+
+
+def compose_window(conn: Any, now: datetime, origin: str, *, exclude_pushed: bool = True) -> Roundup | None:
+    """The morning roundup from what went public in the 24 hours before `now`, minus what was already pushed.
+
+    The heading keeps line_day(now), the day the 07:00 run has always reported on."""
+    picks = ranked(collect_window(conn, now - WINDOW, now))
+    if exclude_pushed:
+        done = pushed_paths(conn)
+        picks = [p for p in picks if p.path not in done]
+    return _made(line_day(now), picks, origin)
+
+
+def reply_text(conn: Any, origin: str, now: datetime) -> str:
+    """What a 今日 / 今天 / 摘要 reply says: the same past-24-hours roundup, already pushed or not.
+
+    Nothing new points at the site; the reader's words are not kept."""
+    made = compose_window(conn, now, origin, exclude_pushed=False)
     return made.text if made else NOTHING_NEW
 
 
@@ -519,7 +548,7 @@ def deliver_weekly(
 
 def broadcast_daily(
     url: str,
-    day: date,
+    day: date | None,
     origin: str,
     token: str | None,
     base: str = LINE_API,
@@ -527,19 +556,28 @@ def broadcast_daily(
     maintainer: Maintainer | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Send the day's pick. Without a token it is a dry run: it shows the text and records nothing.
+    """Send the morning pick. Without a token it is a dry run: it shows the text and records nothing.
+
+    With `day` None (the 07:00 job) it reads what went public in the 24 hours before `now` and leaves out every
+    path an earlier digest sent; the claim is still one per line_day. An explicit `day` sends that day's pick.
+    Every path a send carried goes into app.line_broadcast_items so the next window does not repeat it.
 
     A live send checks the quota first. quota-short skips without claiming the day, so a later run can still send.
     The alert goes to `maintainer` (the Paper Watch account). The reader token is only used to read quota and to broadcast.
     """
-    today_jst = (now if now is not None else datetime.now(TOKYO)).astimezone(TOKYO).date()
+    moment = now if now is not None else datetime.now(TAIPEI)
+    today_jst = moment.astimezone(TOKYO).date()
     with psycopg.connect(url, autocommit=True) as conn:
         cur = conn.cursor(row_factory=dict_row)
-        made = compose(conn, day, origin)
+        if day is None:
+            day = line_day(moment)
+            made = compose_window(conn, moment, origin)
+        else:
+            made = compose(conn, day, origin)
         if made is None:
             return {"status": "nothing-new"}
         if token is None:
-            return {"status": "dry-run", "text": made.text}
+            return {"status": "dry-run", "text": made.text, "url": made.path, "paths": list(made.paths)}
         plan = plan_broadcast(conn, base, token, today_jst)
         if plan.action == "short":
             alert = alert_maintainer(base, maintainer, quota_short_message(plan))
@@ -557,6 +595,11 @@ def broadcast_daily(
         if status not in (200, 409):
             raise RuntimeError(f"LINE broadcast failed with HTTP {status}")
         cur.execute("update app.line_broadcasts set sent_at = now() where day = %s", (day,))
+        for path in made.paths or (made.path,):
+            cur.execute(
+                "insert into app.line_broadcast_items (path, day) values (%s, %s) on conflict (path) do nothing",
+                (path, day),
+            )
         result: dict[str, Any] = {"status": "sent", "url": made.path}
         if plan.action == "low":
             result["quota"] = "running-low"

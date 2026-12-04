@@ -7,9 +7,10 @@ A day with nothing new has no pick, so nobody is sent an empty message. Plain-la
 entry's bottom line so every number shown can still be traced directly to a published entry.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, LiteralString
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -103,23 +104,62 @@ def _paper_copy(row: dict[str, Any]) -> tuple[str, str, str]:
 
 def collect(conn: Connection[Any], day: date) -> list[Candidate]:
     """Published Newsroom events, legacy news, and papers for `day`, by the same dates the site lists them with."""
+    return _collect(
+        conn,
+        "e.published_at = %(day)s",
+        "n.published_at = %(day)s",
+        "coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %(day)s",
+        {"day": day},
+        lambda _row: day,
+    )
+
+
+def collect_window(conn: Connection[Any], since: datetime, until: datetime) -> list[Candidate]:
+    """What went public in (since, until]: the LINE morning digest's past 24 hours.
+
+    A Newsroom event counts from when GutHub first published it, not the source's own date, so a Fast Track story
+    dated three days back that went up at 07:30 yesterday is still in this morning's window. Legacy news and papers
+    only carry a date, so every Taiwan day the window touches is read; the pushed-items record keeps a story the
+    previous morning already sent from coming back."""
+    first = since.astimezone(TAIPEI).date()
+    last = until.astimezone(TAIPEI).date()
+    return _collect(
+        conn,
+        "e.first_published_at > %(since)s and e.first_published_at <= %(until)s",
+        "n.published_at between %(first)s and %(last)s",
+        "coalesce(p.review_published_at, p.added_at, p.reviewed_at) between %(first)s and %(last)s",
+        {"since": since, "until": until, "first": first, "last": last},
+        lambda row: row["day"],
+    )
+
+
+def _collect(
+    conn: Connection[Any],
+    event_where: LiteralString,
+    news_where: LiteralString,
+    paper_where: LiteralString,
+    params: dict[str, Any],
+    day_of: Callable[[dict[str, Any]], date],
+) -> list[Candidate]:
     cur = conn.cursor(row_factory=dict_row)  # the API pool and the job may hand over connections with any row factory
     events = cur.execute(
-        "select id, category, headline, what_happened, why_it_matters"
-        " from app.public_news_events where published_at = %s order by id",
-        (day,),
+        "select e.id, e.category, e.headline, e.what_happened, e.why_it_matters,"
+        " coalesce((e.first_published_at at time zone 'Asia/Taipei')::date, e.published_at) as day"
+        f" from app.public_news_events e where {event_where} order by e.id",
+        params,
     ).fetchall()
     news = cur.execute(
-        "select n.id, n.headline, n.dek, n.body, p.bottom_line"
-        " from app.public_news n join app.public_papers p on p.id = n.paper_id where n.published_at = %s",
-        (day,),
+        "select n.id, n.headline, n.dek, n.body, p.bottom_line, n.published_at as day"
+        f" from app.public_news n join app.public_papers p on p.id = n.paper_id where {news_where}",
+        params,
     ).fetchall()
     papers = cur.execute(
-        "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.summary"
+        "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.summary,"
+        " coalesce(p.review_published_at, p.added_at, p.reviewed_at) as day"
         " from app.public_papers p"
         # A backfilled paper (K19) is listed today but is not new: never the pick or the LINE broadcast.
-        " where coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %s and not p.backfill",
-        (day,),
+        f" where {paper_where} and not p.backfill",
+        params,
     ).fetchall()
     event_candidates: list[Candidate] = [
         Candidate(
@@ -128,7 +168,7 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
             r["headline"],
             r["what_happened"],
             f"/news/events/{r['id']}/",
-            day,
+            day_of(r),
             r["why_it_matters"],
         )
         for r in events
@@ -143,7 +183,7 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
                 title,
                 conclusion,
                 f"/papers/{r['slug']}/",
-                day,
+                day_of(r),
                 meaning,
             )
         )
@@ -156,7 +196,7 @@ def collect(conn: Connection[Any], day: date) -> list[Candidate]:
                 "".join(r["headline"]),
                 str(r.get("dek") or "").strip() or r["bottom_line"],
                 f"/news/{r['id']}/",
-                day,
+                day_of(r),
                 _news_meaning(r.get("body")),
             )
             for r in news
