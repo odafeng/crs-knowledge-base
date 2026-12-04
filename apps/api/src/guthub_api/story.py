@@ -145,12 +145,12 @@ def titles_similar(a: str, b: str) -> bool:
 
 
 def same_story(title_a: str, title_b: str) -> bool:
+    """True only when both headlines share a strong identifier (drug code, DOI, or NCT).
+
+    Weak title similarity is too loose for the digest: conference-season papers with short
+    titles like "Drug 0" and "Drug 1" would otherwise collapse into one item."""
     ka, kb = story_key(title_a), story_key(title_b)
-    if ka and kb:
-        return ka == kb
-    if ka or kb:
-        return titles_similar(title_a, title_b)
-    return titles_similar(title_a, title_b)
+    return bool(ka and kb and ka == kb)
 
 
 def collapse_same_story(picks: list[Candidate], already_titles: list[str] | None = None) -> list[Candidate]:
