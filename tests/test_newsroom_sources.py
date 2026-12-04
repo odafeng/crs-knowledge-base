@@ -43,6 +43,11 @@ def test_initial_six_sources_have_terms_and_five_are_polled() -> None:
         "clinicaltrials-gov",
         "tw-crs-society",
         "eras-esge",
+        "onclive",
+        "cancernetwork",
+        "targetedonc",
+        "prnewswire-health",
+        "journals-online-first",
     ]
     for src in INITIAL_SOURCES:
         assert src.base_url.startswith("https://")

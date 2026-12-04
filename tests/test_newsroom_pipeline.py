@@ -454,3 +454,43 @@ def test_a_pdf_source_is_drafted_from_its_text(monkeypatch: pytest.MonkeyPatch) 
     assert pipeline.default_fetcher("https://example.org/x.pdf") == b"%PDF-1.7 binary"
     monkeypatch.setattr(pipeline, "fetch_primary_source", lambda url: b"<html>page</html>")
     assert pipeline.default_fetcher("https://example.org/") == b"<html>page</html>"
+
+
+@needs_db
+def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence_status() -> None:
+    from newsroom.pipeline import collect_direct
+    from newsroom.sources import CandidateEvent, SourceHealth, make_dedup_key
+
+    def news(url: str, published: str) -> Any:
+        return CandidateEvent(
+            source_id="onclive",
+            title="FDA Grants Fast Track Designation to ARR-217 in R/R mCRC",
+            canonical_url=url,
+            event_type="regulatory",
+            milestone_stage="announcement",
+            dedup_key=make_dedup_key(canonical_url=url, event_type="regulatory"),
+            published_at=published,
+            geography="us",
+            raw_metadata={"evidence_status": "press_release"},
+        )
+
+    fresh, old = "https://www.onclive.com/view/arr-217-test", "https://www.onclive.com/view/old-test"
+
+    def collect():
+        health = [SourceHealth(source_id="onclive", ok=True, items_collected=2,
+                               last_success_at="2026-12-04T00:00:00+00:00")]  # fmt: skip
+        return [news(fresh, "2026-12-03"), news(old, "2026-11-20")], health
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("update app.news_source_registry set last_success_at = null where id = 'onclive'")
+        out = collect_direct(conn, collect, date(2026, 12, 4))
+        assert out["sources"]["onclive"] == {"ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0}
+        rows = dict(
+            conn.execute(
+                "select canonical_url, status || ':' || (raw_metadata->>'evidence_status') from app.news_candidates"
+                " where canonical_url in (%s, %s)",
+                (fresh, old),
+            ).fetchall()
+        )
+        # A Fast Track story is a press release, not an approval, even though its event type is regulatory.
+        assert rows == {fresh: "new:press_release", old: "rejected:press_release"}

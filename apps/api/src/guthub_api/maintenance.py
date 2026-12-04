@@ -12,7 +12,8 @@ daily. announce-news pushes stories published in the last two days to subscribed
 (guthub_api.announce, C5 #95); it also needs GUTHUB_VAPID_PRIVATE_KEY and GUTHUB_VAPID_SUBJECT. Both connect as
 guthub_api through GUTHUB_DATABASE_URL, like the API. line-daily broadcasts the day's pick to the GutHub LINE account
 (guthub_api.line, G3 #114) with GUTHUB_LINE_CHANNEL_ACCESS_TOKEN; --dry-run prints it without sending. It runs at 07:00
-and sends what went public the day before, since Paper Watch publishes at 16:00. It reads the monthly quota first and
+and sends what went public in the 24 hours before it (Paper Watch publishes at 16:00, the Newsroom at 07:30, 12:30
+and 18:30), leaving out anything an earlier morning already sent (app.line_broadcast_items). It reads the monthly quota first and
 skips rather than exceeding it. line-weekly runs Mondays at 08:00 and pushes follower, broadcast and quota counts to
 the maintainer. Both alerts use GUTHUB_MAINTAINER_LINE_TOKEN and GUTHUB_MAINTAINER_LINE_USER_ID (the Paper Watch LINE
 account); they never push with the reader account token. comment-digest emails each follower
@@ -82,7 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--date",
         type=date.fromisoformat,
-        help="line-daily, comment-digest: the day to report on (default: yesterday, Taiwan)",
+        help="line-daily: send that day's pick instead of the past 24 hours; comment-digest: the day to report on"
+        " (default: yesterday, Taiwan)",
     )
     parser.add_argument("--sample-to", help="comment-digest: mail one made-up digest to this address and stop")
     args = parser.parse_args(argv)
@@ -98,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         result = broadcast_daily(
             url,
-            args.date or line_day(datetime.now(TAIPEI)),
+            args.date,  # None: the past 24 hours, minus what earlier mornings already sent
             settings.site_origin,
             None if args.dry_run or token is None else token.get_secret_value(),
             maintainer=None if args.dry_run else _maintainer(settings),

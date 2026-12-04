@@ -20,6 +20,8 @@ from guthub_api.line import (
     NOTHING_NEW,
     Maintainer,
     broadcast_daily,
+    compose,
+    compose_window,
     deliver_weekly,
     message,
     project_month_end,
@@ -37,6 +39,7 @@ TOKEN = "test-channel-token"
 MAINTAINER = "maintainer-line-token"
 MAINTAINER_USER = "U" + "ab" * 16
 TOKYO = ZoneInfo("Asia/Tokyo")
+TAIPEI = ZoneInfo("Asia/Taipei")
 
 
 def sql(statement: Any, params: Any = None) -> list[Any]:
@@ -358,9 +361,10 @@ def _limited(mock: MockLine, *, remaining: int, insight_date: str, followers: in
 
 
 def test_reply_text_is_the_morning_roundup_or_a_pointer_to_the_site(day: date) -> None:
+    morning = datetime(day.year, day.month, day.day, 7, tzinfo=TAIPEI) + timedelta(days=1)
     with psycopg.connect(API_DB_URL) as conn:
-        assert "五年追蹤" in reply_text(conn, ORIGIN, day)
-        assert reply_text(conn, ORIGIN, date(2001, 1, 1)) == NOTHING_NEW
+        assert "五年追蹤" in reply_text(conn, ORIGIN, morning)
+        assert reply_text(conn, ORIGIN, datetime(2001, 1, 2, 7, tzinfo=TAIPEI)) == NOTHING_NEW
 
 
 def test_quota_short_skips_and_alerts_the_maintainer(day: date, line: tuple[str, MockLine]) -> None:
@@ -516,3 +520,57 @@ def test_the_weekly_job_needs_the_reader_token(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.delenv("GUTHUB_LINE_CHANNEL_ACCESS_TOKEN", raising=False)
     assert maintenance.main(["line-weekly"]) == 1
     assert maintenance.main(["line-weekly", "--dry-run"]) == 1
+
+
+def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(line: tuple[str, MockLine]) -> None:
+    """A Fast Track story dated three days back that GutHub published at 07:30 yesterday is this morning's pick.
+
+    The old day-based read looked for events dated yesterday and missed it."""
+    run = uuid.uuid4().hex[:8]
+    the_day = date(2033, 3, 1 + int(run, 16) % 27)
+    event_id = f"win-{run}"
+    published = datetime(the_day.year, the_day.month, the_day.day, 7, 30, tzinfo=TAIPEI)
+    morning = datetime(the_day.year, the_day.month, the_day.day, 7, tzinfo=TAIPEI) + timedelta(days=1)
+    try:
+        sql(
+            "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
+            " review_status, published_at, first_published_at)"
+            " values (%s, %s, 'regulatory', 'us', 'press_release', 'low', 'published', 'reviewed', %s, %s)",
+            (event_id, f"dedup-{event_id}", the_day - timedelta(days=3), published),
+        )
+        [(rev_id,)] = sql(
+            "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
+            " clinical_relevance, evidence_limitations, created_by)"
+            " values (%s, 1, 'ARR-217 獲 FDA 快速審查資格', '用於復發轉移性大腸直腸癌', '早期藥物', '臨床試驗中',"
+            " '尚無療效數據',"
+            " 'test') returning id",
+            (event_id,),
+        )
+        sql("update app.news_events set current_revision_id = %s where id = %s", (rev_id, event_id))
+        path = f"/news/events/{event_id}/"
+        with psycopg.connect(API_DB_URL) as conn:
+            assert compose(conn, the_day, ORIGIN) is None  # the day-based read misses it
+            made = compose_window(conn, morning, ORIGIN)
+            assert made is not None and made.path == path
+            assert f"{the_day.month} 月 {the_day.day} 日" in made.text
+
+        dry = broadcast_daily(API_DB_URL, None, ORIGIN, None, now=morning)
+        assert dry["status"] == "dry-run" and dry["url"] == path
+
+        base, mock = line
+        assert broadcast_daily(API_DB_URL, None, ORIGIN, TOKEN, base, now=morning) == {"status": "sent", "url": path}
+        assert sql("select url from app.line_broadcasts where day = %s and sent_at is not null", (the_day,)) == [
+            (path,)
+        ]
+        assert sql("select day from app.line_broadcast_items where path = %s", (path,)) == [(the_day,)]
+
+        # A later run whose window still holds it (a rerun at 07:20) does not push it again, but a reader asking for
+        # 今日 still gets it.
+        later = morning + timedelta(minutes=20)
+        with psycopg.connect(API_DB_URL) as conn:
+            assert compose_window(conn, later, ORIGIN) is None
+            assert "ARR-217" in reply_text(conn, ORIGIN, later)
+        assert len(mock.requests) == 1
+    finally:
+        sql("delete from app.line_broadcasts where day = %s", (the_day,))
+        sql("delete from app.news_events where id = %s", (event_id,))

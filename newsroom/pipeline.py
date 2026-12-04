@@ -47,6 +47,8 @@ from newsroom.intake import IntakeValidationError, ingest_batch, parse_intake_bo
 from newsroom.publisher import NewsroomFlags, apply_review_action  # noqa: E402
 from newsroom.sources import (  # noqa: E402
     EVIDENCE_BY_TYPE,
+    FRESH_DAYS,
+    FRESH_ON_FIRST_POLL,
     CandidateEvent,
     SourceHealth,
     canonicalize_url,
@@ -100,9 +102,22 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
     return {"issues": len(issues), "outcomes": outcomes, "candidates_inserted": inserted, "invalid": invalid}
 
 
-def collect_direct(conn: Any, collect: Collector) -> dict[str, Any]:
+def _fresh_on_first_poll(ev: CandidateEvent, today: date) -> bool:
+    """A source added for its timeliness keeps what it published in the last few days on its first poll."""
+    if ev.source_id not in FRESH_ON_FIRST_POLL or not ev.published_at:
+        return False
+    try:
+        published = date.fromisoformat(ev.published_at[:10])
+    except ValueError:
+        return False
+    return 0 <= (today - published).days <= FRESH_DAYS
+
+
+def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> dict[str, Any]:
     """Insert new direct-source events as candidates beside the inbox ones and record each source's health."""
     from psycopg.types.json import Jsonb
+
+    today = today or datetime.now(TAIPEI).date()
 
     sync_source_registry(conn)
     events, health = collect()
@@ -129,11 +144,14 @@ def collect_direct(conn: Any, collect: Collector) -> dict[str, Any]:
         if canonicalize_url(ev.canonical_url) in known:
             stats["known"] += 1
             continue
-        baseline = ev.source_id not in polled_before
+        baseline = ev.source_id not in polled_before and not _fresh_on_first_poll(ev, today)
         meta = {
             **ev.raw_metadata,
             "geography": ev.geography,
-            "evidence_status": EVIDENCE_BY_TYPE.get(ev.event_type, "press_release"),
+            # Trade news about an FDA designation is still a press_release, not an approval; a parser that knows
+            # its evidence says so, and only then does the event type decide.
+            "evidence_status": ev.raw_metadata.get("evidence_status")
+            or EVIDENCE_BY_TYPE.get(ev.event_type, "press_release"),
             "source_id": ev.source_id,
             "milestone_stage": ev.milestone_stage,
         }
@@ -493,7 +511,7 @@ def run(
     out["intake"] = intake_summary
     if collect is not None:
         try:
-            direct = collect_direct(conn, collect)
+            direct = collect_direct(conn, collect, today)
         except Exception as exc:
             # The inbox path must keep working when the direct sources cannot even be set up.
             direct = {"error": f"{type(exc).__name__}: {exc}"[:500]}

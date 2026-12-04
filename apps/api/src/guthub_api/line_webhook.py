@@ -33,7 +33,7 @@ from guthub_api.auth import User
 from guthub_api.comments import PRIVATE
 from guthub_api.daily import TAIPEI
 from guthub_api.db import Conn, get_conn
-from guthub_api.line import line_day, post_reply, reply_text, weekly_stats
+from guthub_api.line import post_reply, reply_text, weekly_stats
 
 router = APIRouter()
 logger = logging.getLogger("guthub_api.line_webhook")
@@ -113,7 +113,7 @@ def reply_roundup(app: Any, reply_token: str) -> None:
         return
     try:
         with pool.connection() as conn:
-            text = reply_text(conn, settings.site_origin, line_day(datetime.now(TAIPEI)))
+            text = reply_text(conn, settings.site_origin, datetime.now(TAIPEI))
     except Exception:
         logger.exception("LINE reply not built")
         return
