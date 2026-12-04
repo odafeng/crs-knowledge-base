@@ -494,3 +494,64 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
         )
         # A Fast Track story is a press release, not an approval, even though its event type is regulatory.
         assert rows == {fresh: "new:press_release", old: "rejected:press_release"}
+
+
+@needs_db
+def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
+    from newsroom.pipeline import collect_direct
+    from newsroom.sources import CandidateEvent, SourceHealth, make_dedup_key
+
+    def ev(source_id: str, title: str, url: str, published: str = "2026-12-03") -> Any:
+        return CandidateEvent(
+            source_id=source_id,
+            title=title,
+            canonical_url=url,
+            event_type="regulatory",
+            milestone_stage="announcement",
+            dedup_key=make_dedup_key(canonical_url=url, event_type="regulatory"),
+            published_at=published,
+            geography="us",
+            raw_metadata={"evidence_status": "press_release"},
+        )
+
+    onclive_url = "https://www.onclive.com/view/fda-grants-fast-track-designation-to-arr-217-in-r-r-mcrc"
+    targeted_url = "https://www.targetedonc.com/view/arr-217-fast-track-relapsed-mcrc"
+    onclive = ev("onclive", "FDA Grants Fast Track Designation to ARR-217 in R/R mCRC", onclive_url)
+    targeted = ev(
+        "targetedonc",
+        "ARR-217 Receives FDA Fast Track Designation in Relapsed Metastatic Colorectal Cancer",
+        targeted_url,
+        "2026-12-02",
+    )
+
+    def collect_both():
+        health = [
+            SourceHealth(source_id="onclive", ok=True, items_collected=1, last_success_at="2026-12-04T00:00:00+00:00"),
+            SourceHealth(
+                source_id="targetedonc", ok=True, items_collected=1, last_success_at="2026-12-04T00:00:00+00:00"
+            ),
+        ]
+        return [onclive, targeted], health
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute(
+            "update app.news_source_registry set last_success_at = null where id in ('onclive', 'targetedonc')"
+        )
+        out = collect_direct(conn, collect_both, date(2026, 12, 4))
+        # One story, two outlets: one new candidate. The earlier Targeted Oncology item is canonical
+        # (same authority, earlier date); OncLive is kept as a related URL.
+        assert out["candidates_inserted"] == 1
+        rows = list(
+            conn.execute(
+                "select canonical_url, status, raw_metadata from app.news_candidates"
+                " where canonical_url in (%s, %s) or raw_metadata->'related_urls' ? %s"
+                " or raw_metadata->'related_urls' ? %s",
+                (onclive_url, targeted_url, onclive_url, targeted_url),
+            ).fetchall()
+        )
+        assert len(rows) == 1
+        url, status, meta = rows[0]
+        assert status == "new"
+        assert url == targeted_url
+        assert onclive_url in (meta or {}).get("related_urls", [])
+        assert (meta or {}).get("story_key") == "drug:arr-217|fast-track"

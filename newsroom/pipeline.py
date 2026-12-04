@@ -56,6 +56,15 @@ from newsroom.sources import (  # noqa: E402
     fetch_primary_source,
     sync_source_registry,
 )
+from newsroom.story import (  # noqa: E402
+    ExistingStory,
+    _attach_urls,
+    _story_urls,
+    event_story_key,
+    load_existing_stories,
+    match_existing,
+    merge_story_events,
+)
 from taxonomy_registry import TaxonomyRegistry, load_registry  # noqa: E402
 
 DATABASE_ENV = "GUTHUB_CONTENT_DATABASE_URL"
@@ -127,7 +136,18 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
         row[0] for row in conn.execute("select id from app.news_source_registry where last_success_at is not null")
     }
     # The inbox stores URLs as the producer wrote them, so compare canonical forms to catch the same page twice.
-    known = {canonicalize_url(row[0]) for row in conn.execute("select canonical_url from app.news_candidates")}
+    # Related URLs of a merged story are also already seen, as are sources already hanging on a published event.
+    known = {
+        canonicalize_url(row[0])
+        for row in conn.execute(
+            "select canonical_url from app.news_candidates"
+            " union select jsonb_array_elements_text(raw_metadata->'related_urls') from app.news_candidates"
+            " where raw_metadata ? 'related_urls'"
+            " union select url from app.news_event_sources"
+        )
+    }
+    existing = load_existing_stories(conn, today)
+    events = merge_story_events(events)
     per_source: dict[str, dict[str, Any]] = {
         h.source_id: {"ok": h.ok, "items": h.items_collected, "new": 0, "baseline": 0, "known": 0} for h in health
     }
@@ -141,10 +161,22 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
         )
     for ev in events:
         stats = per_source.setdefault(ev.source_id, {"ok": True, "items": 0, "new": 0, "baseline": 0, "known": 0})
-        if canonicalize_url(ev.canonical_url) in known:
+        ev_urls = [canonicalize_url(ev.canonical_url), *[canonicalize_url(u) for u in _story_urls(ev.raw_metadata)]]
+        if any(u in known for u in ev_urls):
+            hit = match_existing(ev, existing)
+            if hit:
+                _attach_urls(conn, hit, ev)
             stats["known"] += 1
+            known.update(ev_urls)
+            continue
+        hit = match_existing(ev, existing)
+        if hit:
+            _attach_urls(conn, hit, ev)
+            stats["known"] += 1
+            known.update(ev_urls)
             continue
         baseline = ev.source_id not in polled_before and not _fresh_on_first_poll(ev, today)
+        story = event_story_key(ev)
         meta = {
             **ev.raw_metadata,
             "geography": ev.geography,
@@ -154,11 +186,12 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
             or EVIDENCE_BY_TYPE.get(ev.event_type, "press_release"),
             "source_id": ev.source_id,
             "milestone_stage": ev.milestone_stage,
+            "story_key": story,
         }
         cur = conn.execute(
             "insert into app.news_candidates (source_id, external_id, dedup_key, canonical_url, title, event_type,"
             " published_at, event_date, effective_date, primary_domain_hint, secondary_domain_hints, raw_metadata,"
-            " status, rejection_reason) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " status, rejection_reason, story_key) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             " on conflict (dedup_key) do nothing",
             (
                 ev.source_id,
@@ -175,11 +208,28 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
                 Jsonb(meta),
                 "rejected" if baseline else "new",
                 BASELINE_REASON if baseline else None,
+                story,
             ),
         )
-        known.add(canonicalize_url(ev.canonical_url))
+        known.update(ev_urls)
         if cur.rowcount:
             stats["baseline" if baseline else "new"] += 1
+            if not baseline:
+                existing.append(
+                    ExistingStory(
+                        story_key=story,
+                        title=ev.title,
+                        canonical_url=ev.canonical_url,
+                        event_type=ev.event_type,
+                        milestone_stage=ev.milestone_stage,
+                        published_at=ev.published_at,
+                        status="new",
+                        candidate_dedup_key=ev.dedup_key,
+                        source_id=ev.source_id,
+                        extra=" ".join(str((ev.raw_metadata or {}).get(k) or "") for k in ("summary", "doi", "nctId")),
+                        urls=tuple(ev_urls),
+                    )
+                )
         else:
             stats["known"] += 1
     return {
@@ -308,6 +358,32 @@ def store_event(
             " values (%s, %s, %s, %s, 'primary', %s)",
             (event_id, candidate["canonical_url"], candidate["title"], host, ctx.published_at),
         )
+        story = (
+            (candidate.get("raw_metadata") or {}).get("story_key")
+            or event_story_key(
+                CandidateEvent(
+                    source_id=str((candidate.get("raw_metadata") or {}).get("source_id") or ""),
+                    title=str(candidate.get("title") or ""),
+                    canonical_url=str(candidate.get("canonical_url") or ""),
+                    event_type=str(candidate.get("event_type") or "clinical"),
+                    milestone_stage=str((candidate.get("raw_metadata") or {}).get("milestone_stage") or "announcement"),
+                    dedup_key=str(candidate.get("dedup_key") or ""),
+                    published_at=_iso(candidate.get("published_at")),
+                    raw_metadata=dict(candidate.get("raw_metadata") or {}),
+                )
+            )
+            if candidate.get("canonical_url")
+            else None
+        )
+        if story:
+            cur.execute("update app.news_events set story_key = %s where id = %s", (story, event_id))
+        for url in _story_urls(candidate.get("raw_metadata")):
+            related_host = urllib.parse.urlparse(url).hostname or "unknown"
+            cur.execute(
+                "insert into app.news_event_sources (event_id, url, title, publisher, source_kind, published_at)"
+                " values (%s, %s, %s, %s, 'related', %s) on conflict (event_id, url) do nothing",
+                (event_id, url, candidate["title"], related_host, ctx.published_at),
+            )
         cur.execute(
             "update app.news_candidates set status = 'drafted', updated_at = now() where dedup_key = %s",
             (candidate["dedup_key"],),

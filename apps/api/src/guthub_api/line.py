@@ -40,6 +40,7 @@ from psycopg.rows import dict_row
 
 from guthub_api.conference import season_on
 from guthub_api.daily import TAIPEI, Candidate, collect, collect_window, item_text, pick_text, ranked
+from guthub_api.story import collapse_same_story
 
 LINE_API = "https://api.line.me"
 TIMEOUT = 30
@@ -93,7 +94,42 @@ def _made(day: date, picks: list[Candidate], origin: str) -> Roundup | None:
 
 def compose(conn: Any, day: date, origin: str) -> Roundup | None:
     """The morning roundup for `day`, or None when that day has nothing new. Used for an explicit --date."""
-    return _made(day, ranked(collect(conn, day)), origin)
+    return _made(day, collapse_same_story(ranked(collect(conn, day))), origin)
+
+
+def _titles_for_paths(conn: Any, paths: set[str]) -> list[str]:
+    """Headlines of items already sent, looked up from the public views the API may read."""
+    if not paths:
+        return []
+    event_ids = [p[len("/news/events/") :].strip("/") for p in paths if p.startswith("/news/events/")]
+    news_ids = [
+        p[len("/news/") :].strip("/") for p in paths if p.startswith("/news/") and not p.startswith("/news/events/")
+    ]
+    slugs = [p[len("/papers/") :].strip("/") for p in paths if p.startswith("/papers/")]
+    cur = conn.cursor(row_factory=dict_row)
+    titles: list[str] = []
+    if event_ids:
+        titles.extend(
+            r["headline"]
+            for r in cur.execute(
+                "select headline from app.public_news_events where id = any(%s)", (event_ids,)
+            ).fetchall()
+            if r.get("headline")
+        )
+    if news_ids:
+        titles.extend(
+            "".join(r["headline"]) if isinstance(r["headline"], list) else str(r["headline"])
+            for r in cur.execute("select headline from app.public_news where id = any(%s)", (news_ids,)).fetchall()
+            if r.get("headline")
+        )
+    if slugs:
+        titles.extend(
+            r["regimen"] or r["slug"]
+            for r in cur.execute(
+                "select slug, regimen from app.public_papers where slug = any(%s)", (slugs,)
+            ).fetchall()
+        )
+    return titles
 
 
 def pushed_paths(conn: Any) -> set[str]:
@@ -110,10 +146,12 @@ def compose_window(conn: Any, now: datetime, origin: str, *, exclude_pushed: boo
 
     The heading keeps line_day(now), the day the 07:00 run has always reported on."""
     picks = ranked(collect_window(conn, now - WINDOW, now))
+    already: list[str] = []
     if exclude_pushed:
         done = pushed_paths(conn)
         picks = [p for p in picks if p.path not in done]
-    return _made(line_day(now), picks, origin)
+        already = _titles_for_paths(conn, done)
+    return _made(line_day(now), collapse_same_story(picks, already), origin)
 
 
 def reply_text(conn: Any, origin: str, now: datetime) -> str:
