@@ -13,6 +13,7 @@ import psycopg
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from guthub_api.auth import TokenVerifier, User
 from guthub_api.main import API_PREFIX, create_app
@@ -20,6 +21,7 @@ from guthub_api.settings import Settings
 from guthub_api.surgeon_roster import RosterSource
 from guthub_api.surgeons import require_surgeon
 from test_accounts import API_DB_URL, DB_URL, ISSUER, KEY, bearer, schema, users  # noqa: F401
+from test_feedback import Resend, resend  # noqa: F401
 
 ME = f"{API_PREFIX}/me/surgeon"
 APPLICATIONS = f"{API_PREFIX}/admin/surgeon-applications"
@@ -243,3 +245,48 @@ def test_automatic_approval_is_off_unless_enabled(client: TestClient, people: tu
     app.state.settings = app.state.settings.model_copy(update={"surgeon_auto_approve": False})
     applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
     assert applied.json()["status"] == "pending"
+
+
+def test_a_waiting_application_is_mailed_to_contact_without_its_details(
+    client: TestClient,
+    people: tuple[uuid.UUID, uuid.UUID],
+    resend: str,  # noqa: F811
+) -> None:
+    admin, applicant = people
+    app = cast("FastAPI", client.app)
+    app.state.settings = app.state.settings.model_copy(
+        update={"resend_api_key": SecretStr("key"), "site_origin": "https://staging.example"}
+    )
+    app.state.resend_base = resend
+
+    assert client.put(ME, headers=bearer(applicant), json=FORM).json()["status"] == "pending"
+    [(key, mail)] = Resend.sent
+    assert key == f"surgeon-application/{applicant}"
+    assert mail["to"] == ["contact@guthub.tw"] and mail["subject"] == "GutHub｜有新的會員申請待審"
+    assert "R2" in mail["text"] and "https://staging.example/admin/surgeons/" in mail["text"]
+    for detail in FORM.values():
+        assert detail not in mail["text"] and detail not in mail["html"]
+
+    # An edit mails again under the same key, so Resend sends it once a day per applicant.
+    client.put(ME, headers=bearer(applicant), json={**FORM, "hospital": "另一家醫院"})
+    assert [k for k, _ in Resend.sent] == [key, key]
+
+    # One approved at once leaves nothing for the maintainer to do, so nothing is mailed.
+    approved = client.put(ME, headers=mailed(admin, "chen@cgmh.org.tw"), json=LISTED)
+    assert approved.json()["status"] == "verified"
+    assert len(Resend.sent) == 2
+
+
+def test_a_failed_mail_leaves_the_application_waiting(
+    client: TestClient,
+    people: tuple[uuid.UUID, uuid.UUID],
+    resend: str,  # noqa: F811
+) -> None:
+    admin, applicant = people
+    app = cast("FastAPI", client.app)
+    app.state.settings = app.state.settings.model_copy(update={"resend_api_key": SecretStr("key")})
+    app.state.resend_base = resend
+    Resend.status = 500
+    assert client.put(ME, headers=bearer(applicant), json=FORM).status_code == 202
+    queue = client.get(APPLICATIONS, headers=bearer(admin)).json()["applications"]
+    assert [a["accountId"] for a in queue] == [str(applicant)]
