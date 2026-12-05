@@ -7,21 +7,31 @@ approved at once instead
 (surgeon_roster.py, H10 #168). Deciding deletes the application: what remains is
 app.accounts.surgeon_since and an audit row naming who decided, never the details. Membership is read from the
 database on every request; token claims cannot grant it.
+
+An application left waiting is mailed to contact@ (H17 #392) so it does not sit unseen; the mail names only the display
+name and the review page, never the details, so nothing of an application outlives the decision in a mailbox.
 """
 
+import html
+import logging
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from guthub_api.accounts import PRIVATE, require_admin
 from guthub_api.auth import User, current_user
 from guthub_api.db import Conn, get_conn
+from guthub_api.digest import SENDER, _send
 from guthub_api.surgeon_roster import RosterSource, check, hospital_of, mail_at
 
 router = APIRouter()
+logger = logging.getLogger("guthub_api.surgeons")
+
+# The one guthub.tw address that reaches the maintainer (forwarded by the registrar).
+MAINTAINER = "contact@guthub.tw"
 
 type Db = Annotated[Conn, Depends(get_conn)]
 type SignedIn = Annotated[User, Depends(current_user)]
@@ -81,7 +91,14 @@ def get_membership(user: SignedIn, db: Db, response: Response) -> dict[str, Any]
 
 
 @router.put("/me/surgeon", status_code=202)
-def apply(application: Application, user: SignedIn, db: Db, request: Request, response: Response) -> dict[str, Any]:
+def apply(
+    application: Application,
+    user: SignedIn,
+    db: Db,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+) -> dict[str, Any]:
     """Submit, or replace a pending application. The account must exist (a display name was chosen)."""
     response.headers.update(PRIVATE)
     hospital_email = mail_at(user.mailed_email, hospital_of(application.hospital))
@@ -92,7 +109,8 @@ def apply(application: Application, user: SignedIn, db: Db, request: Request, re
     verdict = check(roster, application.real_name, application.hospital, user.mailed_email)
     with db.transaction():
         account = db.execute(
-            "select surgeon_since from app.accounts where id = %s and deleted_at is null for update", (user.id,)
+            "select surgeon_since, display_name from app.accounts where id = %s and deleted_at is null for update",
+            (user.id,),
         ).fetchone()
         if account is None:
             raise HTTPException(status_code=403, detail="Choose a display name first")
@@ -120,7 +138,44 @@ def apply(application: Application, user: SignedIn, db: Db, request: Request, re
                 " hospital_email = excluded.hospital_email, submitted_at = now()",
                 (user.id, application.real_name, application.hospital, application.certificate_digits, hospital_email),
             )  # fmt: skip
+            settings = request.app.state.settings
+            if settings.resend_api_key is not None:
+                # After the answer, so a slow mail service never slows the applicant down.
+                background.add_task(notify_maintainer, request.app, user.id, account["display_name"])
     return _status(db, user)
+
+
+def render_application(display_name: str, origin: str) -> dict[str, Any]:
+    """The mail about a waiting application: who by display name, and where to decide. No real name, hospital or
+    certificate digits."""
+    review = f"{origin.rstrip('/')}/admin/surgeons/"
+    return {
+        "from": SENDER,
+        "to": [MAINTAINER],
+        "subject": "GutHub｜有新的會員申請待審",
+        "text": f"{display_name} 申請成為大腸直腸外科會員，正在等你審核。\n\n到後台審核：{review}",
+        "html": f"<p>{html.escape(display_name)} 申請成為大腸直腸外科會員，正在等你審核。</p>"
+        f'<p><a href="{html.escape(review)}">到後台審核</a></p>',
+    }
+
+
+def notify_maintainer(app: Any, account_id: UUID, display_name: str) -> None:
+    """Mail contact@ about a waiting application. Never raises: the application is stored either way and stays on the
+    review page. The idempotency key is the account, so Resend sends one mail per applicant a day however often the
+    application is edited."""
+    settings = app.state.settings
+    try:
+        status = _send(
+            app.state.resend_base,
+            settings.resend_api_key.get_secret_value(),
+            f"surgeon-application/{account_id}",
+            render_application(display_name, settings.site_origin),
+        )
+    except Exception:
+        logger.exception("application mail failed")
+        return
+    if status != 200:
+        logger.warning("application mail not sent", extra={"status": status})
 
 
 @router.delete("/me/surgeon", status_code=204)
