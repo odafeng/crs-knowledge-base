@@ -83,6 +83,23 @@ describe("chooseLead", () => {
     });
   });
 
+  it.each([
+    "//evil.example/",
+    "/%2F%2Fevil.example/",
+    "javascript:alert(1)",
+    "https://evil.example/",
+    "",
+  ])(
+    "falls back to the newest press release when the pick url is %j",
+    (url) => {
+      expect(chooseLead(news, pick({ url }))).toEqual({
+        type: "press",
+        item: news[0],
+      });
+      expect(chooseLead([], pick({ url }))).toBeNull();
+    },
+  );
+
   it("has no lead when there is neither a pick nor a press release", () => {
     expect(chooseLead([], null)).toBeNull();
   });

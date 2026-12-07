@@ -8,6 +8,7 @@ import {
   paperPath,
 } from "./site";
 import type { News, NewsEvent, Paper, Topic } from "./site";
+import { safeSitePath } from "./safe-href";
 
 export type DailyPick = components["schemas"]["DailyPick"];
 
@@ -48,7 +49,8 @@ export function buildRecentTicker(
   const seenUrls = new Set<string>();
 
   const pick = daily?.pick;
-  if (pick) {
+  // Same rule as the lead: a pick whose url is not a plain site path is left out rather than linked.
+  if (pick && safeSitePath(pick.url)) {
     const matchedPaper = paperByPath.get(pick.url);
     const topic = matchedPaper ? topicByKey.get(matchedPaper.topic) : undefined;
     const summaryTitle = matchedPaper?.summary?.title?.trim();
