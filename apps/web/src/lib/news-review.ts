@@ -1,4 +1,4 @@
-// Newsroom events held for a human to look at (ADR-0048). The pipeline stores a duplicate it caught before
+// Newsroom events held for a human to look at (ADR-0049). The pipeline stores a duplicate it caught before
 // publishing as a pending_review event with the code it was held for; nothing on this page can publish or approve
 // one (ADR-0034 leaves approval to the event gate), so this is a list and nothing else.
 import type { components } from "./api.generated";

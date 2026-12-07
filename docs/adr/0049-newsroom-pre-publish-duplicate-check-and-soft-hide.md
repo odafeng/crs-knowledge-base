@@ -1,4 +1,4 @@
-# ADR-0048: Check Newsroom events for duplicates before publishing, and soft-hide events
+# ADR-0049: Check Newsroom events for duplicates before publishing, and soft-hide events
 
 ## Status
 Proposed (2026-12-08). Extends ADR-0031 (event-centric Newsroom) and ADR-0034 (AI-only approval). Builds on the story keys from #390.
@@ -31,7 +31,7 @@ Two events about the same story were published on 2026-12-05 (`2026-12-05-e84096
 - The hide migration hides both ids. If one of them was the original rather than the copy, that story disappears from the site until one row is set back to `hidden_at = null`. Checked against the public API and the public pages (read-only, no database query) on 2026-12-08: each story has an earlier public event that is not hidden, so neither story leaves the site.
   - `2026-12-05-e84096b661` (hidden) repeats `2026-12-04-3abfe770ba` (stays; first published 2026-12-04 10:06 Taipei).
   - `2026-12-05-5b083cef3a` (hidden) repeats `2026-12-04-ead88ba801` (stays; first published 2026-12-04 10:06 Taipei).
-- Four migration files (`20261208030000_news_event_hidden.sql`, `20261208030100_news_event_story_key_backfill.sql`, `20261208030200_hide_duplicate_events_20261205.sql`, `20261208030300_news_event_hold_reason.sql`). None has been run against any database; CI applies them to its own test database.
+- Four migration files (`20261208040000_news_event_hidden.sql`, `20261208040100_news_event_story_key_backfill.sql`, `20261208040200_hide_duplicate_events_20261205.sql`, `20261208040300_news_event_hold_reason.sql`). None has been run against any database; CI applies them to its own test database.
 
 ## References
 - ADR-0021 (single content writer, API reads only public views), ADR-0031, ADR-0034, ADR-0045

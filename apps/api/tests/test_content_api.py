@@ -637,7 +637,7 @@ def test_daily_brief_returns_published_events_only_and_empty_on_quiet_days(clien
 
 
 def test_hidden_news_events_leave_every_public_read(client: TestClient) -> None:
-    """ADR-0048: a hidden event is still published in the table but absent from the list (and so the web list,
+    """ADR-0049: a hidden event is still published in the table but absent from the list (and so the web list,
     sitemap, feeds and search.json built from it), its page, search, the daily brief and the daily pick."""
     assert DB_URL
     shown_id, hidden_id = "n48-shown-event", "n48-hidden-event"
@@ -678,7 +678,7 @@ def test_hidden_news_events_leave_every_public_read(client: TestClient) -> None:
 
 
 def test_a_held_duplicate_event_stays_out_of_every_public_read(client: TestClient) -> None:
-    """ADR-0048: the duplicate check writes the event it held as pending_review, so a maintainer can see it in
+    """ADR-0049: the duplicate check writes the event it held as pending_review, so a maintainer can see it in
     /admin/news-events. app.public_news_events is published-only, so it reaches no public endpoint."""
     assert DB_URL
     shown_id, held_id = "n48b-shown-event", "n48b-held-event"

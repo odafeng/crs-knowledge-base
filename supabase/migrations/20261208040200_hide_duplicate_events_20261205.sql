@@ -1,4 +1,4 @@
--- ADR-0048: hide the two duplicate Newsroom events published on 2026-12-05.
+-- ADR-0049: hide the two duplicate Newsroom events published on 2026-12-05.
 --
 -- Data only, nothing else. It sets hidden_at on exactly these two ids so they leave every public read path; the
 -- rows, revisions, sources and audit trail stay. Undo with `update ... set hidden_at = null` on the same ids.

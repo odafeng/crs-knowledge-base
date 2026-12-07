@@ -1,4 +1,4 @@
--- ADR-0048: copy story_key onto events stored before it was persisted, from the candidate each event was drafted
+-- ADR-0049: copy story_key onto events stored before it was persisted, from the candidate each event was drafted
 -- from (the event's dedup_key is the candidate's). UPDATE only; it touches only events whose key is still null,
 -- so running it twice changes nothing the second time.
 --

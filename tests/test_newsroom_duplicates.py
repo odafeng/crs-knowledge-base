@@ -1,4 +1,4 @@
-"""Pre-publish duplicate check for Newsroom events (ADR-0048): the pure rules, then the check inside a pipeline run
+"""Pre-publish duplicate check for Newsroom events (ADR-0049): the pure rules, then the check inside a pipeline run
 against the test database (skipped without GUTHUB_TEST_DATABASE_URL unless GUTHUB_REQUIRE_DB=1)."""
 
 import json
@@ -99,7 +99,7 @@ def test_candidate_story_key_prefers_the_stored_key_and_computes_one_otherwise()
 
 
 def test_the_dedupe_migrations_never_delete_or_drop_data() -> None:
-    files = sorted((ROOT / "supabase/migrations").glob("20261208030[0-3]00_*.sql"))
+    files = sorted((ROOT / "supabase/migrations").glob("20261208040[0-3]00_*.sql"))
     assert len(files) == 4
     for path in files:
         code = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8")).lower()
@@ -312,7 +312,7 @@ def test_a_keyless_candidate_is_held_by_drug_and_category_or_as_ambiguous() -> N
 
 @needs_db
 def test_a_held_duplicate_is_stored_for_review_and_appears_in_the_admin_queue() -> None:
-    """ADR-0048: the duplicate is kept as a pending_review event with its reason code, so the existing admin review
+    """ADR-0049: the duplicate is kept as a pending_review event with its reason code, so the existing admin review
     queue (app.admin_news_review_queue, read by GET /admin/news-events) shows it. It is not public."""
     key = "nct:NCT05123456|trial"
     with _connect() as conn, conn.transaction(force_rollback=True):
@@ -361,7 +361,7 @@ def test_a_pending_review_duplicate_blocks_a_later_candidate_of_the_same_story()
 
 @needs_db
 def test_the_hold_reason_column_takes_reason_codes_only() -> None:
-    """The reason text names event ids; only the bare code may reach the column (migration 20261208030300)."""
+    """The reason text names event ids; only the bare code may reach the column (migration 20261208040300)."""
     import psycopg
 
     with _connect() as conn, conn.transaction(force_rollback=True):

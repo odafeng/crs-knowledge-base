@@ -92,7 +92,7 @@ def request_change(body: ContentRequest, admin: Admin, db: Db, request: Request,
 
 @router.get("/admin/news-events")
 def list_pending_news_events(admin: Admin, db: Db, response: Response) -> dict[str, Any]:
-    """Events the Newsroom held for a human to look at (ADR-0048): read-only, pending_review only.
+    """Events the Newsroom held for a human to look at (ADR-0049): read-only, pending_review only.
 
     The pipeline writes a duplicate it caught before publishing as a pending_review event with the reason code it
     was held for (app.news_events.hold_reason), so it is out of every public read (app.public_news_events is

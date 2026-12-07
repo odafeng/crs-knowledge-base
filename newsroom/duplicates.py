@@ -1,4 +1,4 @@
-"""Pre-publish duplicate check for Newsroom events (ADR-0048).
+"""Pre-publish duplicate check for Newsroom events (ADR-0049).
 
 Collection already folds the same story from two outlets into one candidate (newsroom.story), but only when the two
 arrive close enough to be compared, and only when a story key or a near-identical title ties them. Two events about

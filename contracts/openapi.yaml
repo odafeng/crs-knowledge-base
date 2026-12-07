@@ -677,7 +677,7 @@ paths:
     get:
       operationId: listPendingNewsEvents
       summary: Newsroom events held for a human to look at (status pending_review), newest first, with the reason
-        code each was held for (ADR-0048).
+        code each was held for (ADR-0049).
       security:
       - BearerAuth: []
       responses:

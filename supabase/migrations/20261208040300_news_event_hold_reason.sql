@@ -1,4 +1,4 @@
--- ADR-0048 (2026-12-08 revision): a candidate held by the pre-publish duplicate check now becomes an event in
+-- ADR-0049 (2026-12-08 revision): a candidate held by the pre-publish duplicate check now becomes an event in
 -- status 'pending_review' instead of leaving no row at all, so a maintainer can see it in the existing admin review
 -- queue. The reason code it was held for is kept on the event.
 --

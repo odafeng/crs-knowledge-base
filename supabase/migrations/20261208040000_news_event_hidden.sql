@@ -1,4 +1,4 @@
--- ADR-0048: soft-hide for Newsroom events. A hidden event keeps its row, revisions, sources and audit trail, and
+-- ADR-0049: soft-hide for Newsroom events. A hidden event keeps its row, revisions, sources and audit trail, and
 -- stays visible to the pipeline's duplicate check, but leaves every public read. guthub_api reads events only
 -- through app.public_news_events (ADR-0021), so the view's filter covers the API, the web pages, sitemap, feeds,
 -- search, the daily brief and pick, LINE and push.

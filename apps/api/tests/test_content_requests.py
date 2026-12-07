@@ -128,7 +128,7 @@ def test_news_events_can_only_be_withdrawn_or_revised(
     started: list[str],
 ) -> None:
     # The event gate approves Newsroom events (ADR-0034): approve and reject are gone and stay gone. The admin
-    # queue is back as a read-only list (ADR-0048, test_pending_news_events_* below), with no action of its own.
+    # queue is back as a read-only list (ADR-0049, test_pending_news_events_* below), with no action of its own.
     for action in ("approve", "reject"):
         refused = client.post(
             URL, headers=bearer(admin), json={"action": action, "kind": "news_event", "target": "azur1"}
@@ -149,7 +149,7 @@ def test_news_events_can_only_be_withdrawn_or_revised(
     assert rows("azur1") == [("withdraw", "news_event", admin, None)]
 
 
-# --- the read-only queue of held Newsroom events (ADR-0048) ---------------------------------------------------------
+# --- the read-only queue of held Newsroom events (ADR-0049) ---------------------------------------------------------
 
 QUEUE = f"{API_PREFIX}/admin/news-events"
 HELD_ID = "n48-held-event"

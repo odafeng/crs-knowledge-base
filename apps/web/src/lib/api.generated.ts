@@ -530,7 +530,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Newsroom events held for a human to look at (status pending_review), newest first, with the reason code each was held for (ADR-0048).
+         * Newsroom events held for a human to look at (status pending_review), newest first, with the reason code each was held for (ADR-0049).
          * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. Read-only: there is no approve or reject action (ADR-0034), and a pending_review event is never public, since app.public_news_events is published-only. At most 100 items.
          */
         get: operations["listPendingNewsEvents"];

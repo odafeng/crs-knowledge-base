@@ -330,7 +330,7 @@ def store_event(
 
     A duplicate (hold set) is stored as `pending_review` with the reason code, so it waits in the admin review
     queue (GET /admin/news-events) and no publish path picks it up; its candidate is `held`, not `drafted`
-    (ADR-0048). Everything else is stored as a draft, which the caller may then auto-publish.
+    (ADR-0049). Everything else is stored as a draft, which the caller may then auto-publish.
     """
     event_id = event_id_for(candidate, today)
     published_at = ctx.published_at or today.isoformat()
@@ -515,7 +515,7 @@ def draft_and_gate(
         duplicate = check_before_publish(conn, cand, ctx.category, today)
         if duplicate is not None:
             # Stored for review, never published and never public; the log names ids and the reason code only
-            # (ADR-0048). store_event also marks the candidate held, so no later path treats it as drafted.
+            # (ADR-0049). store_event also marks the candidate held, so no later path treats it as drafted.
             held_id = store_event(
                 conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name, hold=duplicate
             )

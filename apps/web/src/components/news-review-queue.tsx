@@ -1,6 +1,6 @@
 "use client";
 
-// The held-Newsroom-events list (ADR-0048). The API decides who may read it (app.accounts.is_admin); this page only
+// The held-Newsroom-events list (ADR-0049). The API decides who may read it (app.accounts.is_admin); this page only
 // hides itself from everyone else. Read-only on purpose: every field is rendered as text, there is no publish,
 // approve or reject button, and a held event stays out of the public site until the maintainer acts in the database.
 import Link from "next/link";
