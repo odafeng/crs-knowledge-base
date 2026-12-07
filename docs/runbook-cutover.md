@@ -142,8 +142,22 @@ gcloud iam workload-identity-pools providers update-oidc github-oidc --project=g
 6. **啟用 Paper Watch 並部署**：在 `production` environment 設 `PAPER_WATCH_ENABLED=true`，執行 Deploy production，確認 `paper-watch` job 與 `paper-watch-daily` 排程已建立，並記下新的 API revision。注意：部署會整組重設環境變數，等於提前解除第 2 步的寫入暫停。
 7. **網站**：Vercel 有兩個專案，和 Google Cloud 一樣分開。`guthub` 是測試站（`guthub-lyart.vercel.app`，接 staging），維持不動；`guthub-prod` 是正式站（2026-11-17 建立），只在 `main` 更新時建置，production 變數指向 prod API 與 prod Supabase，並設定 `GUTHUB_SITE_PUBLIC=1`、`GUTHUB_SITE_ORIGIN=https://guthub.tw`。`guthub.tw` 與 `www.guthub.tw` 已加進 `guthub-prod`。這一步只剩 DNS：在 Cloudflare 把 `@` 和 `www` 改成 CNAME `23baa30a7fde215f.vercel-dns-017.com`，並關掉 proxy（灰色雲朵），讓 Vercel 簽發憑證。同時確認 prod Supabase 的 Authentication → URL Configuration：Site URL 是 `https://guthub.tw`，Redirect URLs 包含 `https://guthub.tw/auth/callback/`。
 8. **快取**：公開內容與詳情頁 ISR TTL 為 3600 秒（1 小時，K3 #253），並透過 `POST /api/revalidate/` 支援即時失效；啟用方式為在 Vercel 設定 `GUTHUB_REVALIDATE_SECRET`、在 Secret Manager 建立同值的 `revalidate-secret`（授權 `worker-runtime` 讀取），並在 GitHub `production` environment 設 `REVALIDATE_ENABLED=true` 後重新執行 Deploy production。讀者瀏覽器裡的 Service Worker 快取（`guthub-public-v1`）只存公開頁面，下次連線時會改用新版內容，不需要手動清除。只有快取格式改變時才需要調高版本號。
+
 9. **恢復寫入**，重新啟用 `paper-accept.yml` 與 `unpublish.yml`。它們讀到 `data/WRITER=postgres` 後只會啟動 `content-requests` job。
 10. **驗收**：對正式網址跑 `tools/next-verify.js`、`tools/next-offline.js`、`tools/check_next_parity.py`，以及 `tools/next-auth.js`、`tools/next-comments.js`（這兩支會建立測試帳號，跑完照 F2 #77 的方式清掉）。
+
+### Vercel 只在前端有變動時建置（Ignored Build Step）
+
+2026-12-08 05:07（台北）起，Vercel `guthub-prod` 被每日部署上限擋住（"Deployment rate limited — retry in 24 hours"）；在那之前，只改後端、ADR 或 migration 的 `main` push 也會讓兩個 Vercel 專案各建置一次。
+
+- 規則：`vercel.json`（根目錄）與 `apps/web/vercel.json` 的 `ignoreCommand` 呼叫 `apps/web/scripts/vercel-ignore-build.sh`（兩個檔案內容相同，因為 repo 裡看不到 Vercel 專案的 Root Directory 設在哪一層；Vercel 只讀 Root Directory 裡的那一份）。腳本比較同一分支上一次成功部署的 commit（`$VERCEL_GIT_PREVIOUS_SHA`，沒有時用 `HEAD^`）和 `HEAD`，只有下列路徑有變動才建置（exit 1），否則略過（exit 0）：
+  - `apps/web/`（含 `package.json`、`package-lock.json`、`.nvmrc`）
+  - `contracts/openapi.yaml`、`contracts/taxonomy.json`、`contracts/search-terms.json`（前端產生檔的來源）
+  - `vercel.json`、`apps/web/vercel.json`
+- 失敗時照樣建置：找不到上一次部署的 SHA（例如淺層 clone 且抓不到），或 `git diff` 出錯，一律建置。
+- `guthub-prod` 原本在 dashboard 就會取消所有預覽部署（PR 分支上的狀態是 "Canceled by Ignored Build Step"）。`ignoreCommand` 會蓋掉 dashboard 的 Ignored Build Step，所以腳本保留這條規則：`VERCEL_PROJECT_NAME=guthub-prod` 且 `VERCEL_ENV=preview` 時略過。測試站 `guthub` 的 PR 預覽照舊，只是也套用上面的路徑規則。
+- 注意：Vercel 文件寫明 Ignored Build Step 取消的建置仍計入部署額度與同時建置數。這個腳本省的是建置時間和排隊，不保證能避開每日部署上限；要確認是否計入，需在額度恢復後看 Vercel 的用量。
+- 本機測試：`VERCEL_GIT_PREVIOUS_SHA=<sha> sh apps/web/scripts/vercel-ignore-build.sh; echo $?`（1 建置，0 略過）。
 
 ## Rollback
 
