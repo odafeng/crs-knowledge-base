@@ -1576,6 +1576,28 @@ paths:
         permission. 404 for an unknown or already removed correction. The site is then asked to revalidate the target
         page and /corrections/; a failed revalidation does not fail the removal.'
       x-required-permission: comments:moderate
+  /admin/newsroom/gate-failures:
+    get:
+      operationId: listNewsroomGateFailures
+      summary: The latest 200 Newsroom candidates the editorial check or the event gate held or rejected, newest first
+        (ADR-0048).
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NewsroomGateFailureList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission. Read from app.admin_news_gate_queue. Nothing here is waiting for approval (ADR-0034): the list
+        shows what did not go out and why. Title, URL and reason come from outside the site and must be shown as
+        plain text.'
+      x-required-permission: comments:moderate
   /line/webhook:
     post:
       operationId: lineWebhook
@@ -1924,6 +1946,33 @@ components:
           type: array
           maxItems: 200
           items: {$ref: '#/components/schemas/FeedbackItem'}
+    NewsroomGateFailure:
+      type: object
+      additionalProperties: false
+      required: [id, sourceId, title, url, eventType, route, reason, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        sourceId:
+          type: [string, 'null']
+          description: The direct source's id; null for an item from the inbox.
+        title: {type: string}
+        url: {type: string}
+        eventType: {type: string}
+        route:
+          type: string
+          enum: [editorial_reject, classification_hold, gate_hold, gate_reject]
+          description: Which check stopped the candidate.
+        reason: {type: [string, 'null']}
+        updatedAt: {type: string, format: date-time}
+    NewsroomGateFailureList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 200
+          items: {$ref: '#/components/schemas/NewsroomGateFailure'}
     Correction:
       type: object
       additionalProperties: false

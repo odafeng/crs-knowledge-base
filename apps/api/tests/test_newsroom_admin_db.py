@@ -1,0 +1,288 @@
+"""The Newsroom admin list and alert mail (ADR-0048) against the real database, connected as guthub_api.
+
+Needs GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1. Mail goes to a local stand-in for Resend.
+"""
+
+import json
+import os
+import threading
+import time
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import jwt
+import psycopg
+import pytest
+import yaml
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
+from psycopg import errors
+from psycopg.types.json import Jsonb
+
+from guthub_api.auth import TokenVerifier
+from guthub_api.daily import TAIPEI
+from guthub_api.main import API_PREFIX, create_app
+from guthub_api.newsroom_admin import send_newsroom_alerts
+from guthub_api.settings import Settings
+
+SPEC = yaml.safe_load((Path(__file__).resolve().parents[3] / "contracts/openapi.yaml").read_text())
+DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
+if not DB_URL:
+    if os.environ.get("GUTHUB_REQUIRE_DB") == "1":
+        raise RuntimeError("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    pytest.skip("GUTHUB_TEST_DATABASE_URL not set", allow_module_level=True)
+API_DB_URL = f"{DB_URL}{'&' if '?' in DB_URL else '?'}options={quote('-c role=guthub_api')}"
+ISSUER = "http://auth.test/auth/v1"
+KEY = ec.generate_private_key(ec.SECP256R1())
+ORIGIN = "https://guthub.tw"
+EVENT_ID = "alert-test-event"
+
+
+def bearer(user: uuid.UUID) -> dict[str, str]:
+    now = int(time.time())
+    claims = {"sub": str(user), "aud": "authenticated", "iss": ISSUER, "role": "authenticated", "iat": now}
+    return {"Authorization": f"Bearer {jwt.encode({**claims, 'exp': now + 600}, KEY, algorithm='ES256')}"}
+
+
+def owner() -> psycopg.Connection[Any]:
+    assert DB_URL
+    return psycopg.connect(DB_URL, autocommit=True)
+
+
+def clean(conn: psycopg.Connection[Any]) -> None:
+    conn.execute("delete from app.news_runs where stage = 'summary'")
+    conn.execute("delete from app.news_candidates where dedup_key like 'alert-test:%'")
+    conn.execute("delete from app.newsroom_alert_mail")
+    conn.execute("delete from app.news_events where id = %s", (EVENT_ID,))
+
+
+@pytest.fixture(autouse=True)
+def empty() -> Iterator[None]:
+    with owner() as conn:
+        clean(conn)
+        yield
+        clean(conn)
+
+
+@pytest.fixture
+def accounts() -> Iterator[tuple[uuid.UUID, uuid.UUID]]:
+    admin, reader = uuid.uuid4(), uuid.uuid4()
+    with owner() as conn:
+        for uid, is_admin in ((admin, True), (reader, False)):
+            conn.execute("insert into auth.users (id, email) values (%s, %s)", (uid, f"n-{uid}@example.test"))
+            conn.execute(
+                "insert into app.accounts (id, display_name, is_admin) values (%s, %s, %s)", (uid, "N", is_admin)
+            )
+        yield admin, reader
+        conn.execute("delete from auth.users where id = any(%s)", ([admin, reader],))
+
+
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    app = create_app(Settings(environment="test", database_url=API_DB_URL))  # pyright: ignore[reportArgumentType]
+    with TestClient(app) as test_client:
+        app.state.verifier = TokenVerifier(ISSUER, lambda _token: KEY.public_key())
+        yield test_client
+
+
+@pytest.fixture
+def resend() -> Iterator[tuple[str, list[dict[str, Any]], list[int]]]:
+    requests: list[dict[str, Any]] = []
+    statuses: list[int] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            requests.append({"key": self.headers.get("Idempotency-Key"), "body": body})
+            self.send_response(statuses.pop(0) if statuses else 200)
+            self.send_header("content-length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", requests, statuses
+    server.shutdown()
+
+
+def add_run(conn: psycopg.Connection[Any], started: datetime, status: str = "ok", **numbers: Any) -> None:
+    intake = {k: numbers.pop(k, 0) for k in ("issues_with_items", "issues_invalid", "items", "items_known")}
+    intake["candidates_inserted"] = numbers.pop("candidates_inserted", 0)
+    summary = {
+        "job": "newsroom-pipeline",
+        "event": "run_summary",
+        "status": status,
+        "intake": intake,
+        "sources_fetched": numbers.pop("sources_fetched", 5),
+        "sources_with_items": numbers.pop("sources_with_items", 1),
+        "draft": {"status": numbers.pop("draft_status", "ok"), "published": numbers.pop("published", 0)},
+    }
+    assert not numbers
+    conn.execute(
+        "insert into app.news_runs (stage, started_at, finished_at, status, summary) values ('summary', %s, %s, %s, %s)",
+        (started, started, status, Jsonb(summary)),
+    )
+
+
+def add_candidate(conn: psycopg.Connection[Any], key: str, route: str | None, status: str = "rejected") -> None:
+    conn.execute(
+        "insert into app.news_candidates (dedup_key, canonical_url, title, event_type, status, rejection_reason,"
+        " gate_route) values (%s, %s, %s, 'trial', %s, %s, %s)",
+        (f"alert-test:{key}", f"https://example.test/{key}", f"<b>{key}</b>", status, f"reason {key}", route),
+    )
+
+
+def publish_event(conn: psycopg.Connection[Any], first_published: datetime) -> None:
+    conn.execute(
+        "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
+        " published_at, first_published_at) values (%s, %s, 'clinical', 'global', 'peer_reviewed', 'low',"
+        " 'published', '2026-12-01', %s)",
+        (EVENT_ID, f"dedup-{EVENT_ID}", first_published),
+    )
+    rev = conn.execute(
+        "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
+        " clinical_relevance, evidence_limitations, created_by) values (%s, 1, 'h', 'w', 'y', 'c', 'l', 't')"
+        " returning id",
+        (EVENT_ID,),
+    ).fetchone()
+    assert rev is not None
+    conn.execute("update app.news_events set current_revision_id = %s where id = %s", (rev[0], EVENT_ID))
+
+
+# --- the admin list ---------------------------------------------------------------------------------------------------
+
+
+def test_only_admins_see_what_the_checks_stopped_newest_first(
+    client: TestClient, accounts: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, reader = accounts
+    with owner() as conn:
+        add_candidate(conn, "held", "gate_hold")
+        add_candidate(conn, "classified", "classification_hold", status="held")
+        add_candidate(conn, "baseline", None)  # baseline and not-selected candidates are not listed
+    path = f"{API_PREFIX}/admin/newsroom/gate-failures"
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=bearer(reader)).status_code == 403
+    response = client.get(path, headers=bearer(admin))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    body = response.json()
+    Draft202012Validator(
+        {"$ref": "#/components/schemas/NewsroomGateFailureList", "components": SPEC["components"]}
+    ).validate(body)
+    mine = [i for i in body["items"] if i["url"].startswith("https://example.test/")]
+    assert [(i["title"], i["route"]) for i in mine] == [
+        ("<b>classified</b>", "classification_hold"),  # returned as written; the site renders it as text
+        ("<b>held</b>", "gate_hold"),
+    ]
+    assert mine[0]["reason"] == "reason classified" and mine[0]["sourceId"] is None
+
+
+def test_guthub_api_reads_the_views_but_never_the_tables() -> None:
+    with psycopg.connect(API_DB_URL) as conn:
+        conn.execute("select * from app.admin_news_gate_queue").fetchall()
+        conn.execute("select * from app.admin_news_run_summaries").fetchall()
+        for table in ("news_runs", "news_candidates"):
+            with conn.transaction(force_rollback=True), pytest.raises(errors.InsufficientPrivilege):
+                conn.execute(f"select * from app.{table}")  # pyright: ignore[reportArgumentType]
+        with conn.transaction(force_rollback=True), pytest.raises(errors.InsufficientPrivilege):
+            conn.execute("delete from app.newsroom_alert_mail")
+
+
+def test_the_pipeline_stage_check_accepts_summary_and_still_rejects_others() -> None:
+    with owner() as conn:
+        add_run(conn, datetime.now(UTC))
+        with pytest.raises(errors.CheckViolation):
+            conn.execute("insert into app.news_runs (stage, status) values ('mail', 'ok')")
+        with pytest.raises(errors.CheckViolation):
+            add_candidate(conn, "bad-route", "approved")
+
+
+# --- the alert mail ---------------------------------------------------------------------------------------------------
+
+
+def test_a_normal_day_mails_nothing(accounts: tuple[uuid.UUID, uuid.UUID], resend: Any) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=20), issues_with_items=1, items=2, candidates_inserted=2)
+        add_run(conn, now - timedelta(hours=2))
+        publish_event(conn, now - timedelta(hours=3))
+    result = send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)
+    assert result == {"status": "nothing", "alerts": []}
+    assert requests == []
+
+
+def test_nothing_is_evaluated_where_the_newsroom_never_ran_or_collection_is_off(resend: Any) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now) == {"status": "not-running"}
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=1), status="disabled")
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now) == {"status": "disabled"}
+    assert requests == []
+
+
+def test_each_alert_is_mailed_once_a_day_with_numbers_only(accounts: tuple[uuid.UUID, uuid.UUID], resend: Any) -> None:
+    base, requests, statuses = resend
+    admin, _ = accounts
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=8), draft_status="budget_stopped", sources_with_items=0)
+        add_run(
+            conn,
+            now - timedelta(hours=2),
+            draft_status="budget_stopped",
+            sources_with_items=0,
+            issues_with_items=1,
+            items=3,
+        )
+        add_candidate(conn, "gate", "gate_reject")
+
+    # The first send is refused: nothing is recorded, and the retry uses the same idempotency keys.
+    statuses.append(500)
+    first = send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)
+    assert first["status"] == "failed" and len(first["failed"]) == 1
+    expected = ["inbox_unprocessed", "no_source_items", "no_events_published", "budget_stopped_twice", "gate_failures"]
+    assert first["alerts"] == expected
+
+    second = send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)
+    assert second["status"] == "sent" and second["sent"] == first["failed"]
+    day = now.astimezone(TAIPEI).date()
+    keys = [r["key"] for r in requests]
+    assert sorted(set(keys)) == sorted(f"newsroom-alert/{a}/{day}" for a in expected)
+    assert keys.count(f"newsroom-alert/{first['failed'][0]}/{day}") == 2
+
+    # Same day again: nothing new is sent.
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["status"] == "nothing"
+    assert len(requests) == len(expected) + 1
+
+    for request in requests:
+        body = request["body"]
+        assert any(addr.startswith(f"n-{admin}") for addr in body["to"])
+        lines = body["text"].splitlines()
+        assert lines[0].startswith("alert: ")
+        for line in lines[1:]:
+            assert line == "" or line == f"{ORIGIN}/admin/newsroom/" or line.split(": ")[1].isdigit()
+        assert "example.test/" not in body["text"] and "<b>" not in body["text"]
+
+
+def test_a_dry_run_sends_and_records_nothing(accounts: tuple[uuid.UUID, uuid.UUID], resend: Any) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=1), sources_with_items=0)
+    result = send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now)
+    assert result["status"] == "dry-run" and "no_source_items" in result["pending"]
+    assert requests == []
+    with owner() as conn:
+        assert conn.execute("select count(*) from app.newsroom_alert_mail").fetchone() == (0,)

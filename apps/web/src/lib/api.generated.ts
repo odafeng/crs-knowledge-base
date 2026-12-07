@@ -1218,6 +1218,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/newsroom/gate-failures": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The latest 200 Newsroom candidates the editorial check or the event gate held or rejected, newest first (ADR-0048).
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. Read from app.admin_news_gate_queue. Nothing here is waiting for approval (ADR-0034): the list shows what did not go out and why. Title, URL and reason come from outside the site and must be shown as plain text.
+         */
+        get: operations["listNewsroomGateFailures"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/line/webhook": {
         parameters: {
             query?: never;
@@ -1418,6 +1438,26 @@ export interface components {
         };
         FeedbackList: {
             items: components["schemas"]["FeedbackItem"][];
+        };
+        NewsroomGateFailure: {
+            /** Format: uuid */
+            id: string;
+            /** @description The direct source's id; null for an item from the inbox. */
+            sourceId: string | null;
+            title: string;
+            url: string;
+            eventType: string;
+            /**
+             * @description Which check stopped the candidate.
+             * @enum {string}
+             */
+            route: "editorial_reject" | "classification_hold" | "gate_hold" | "gate_reject";
+            reason: string | null;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        NewsroomGateFailureList: {
+            items: components["schemas"]["NewsroomGateFailure"][];
         };
         /** @description One entry of the public corrections log (Q2, ADR-0045). Carries no feedback link, reporter or admin. */
         Correction: {
@@ -4448,6 +4488,30 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listNewsroomGateFailures: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NewsroomGateFailureList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             422: components["responses"]["InvalidRequest"];
             503: components["responses"]["Unavailable"];
         };

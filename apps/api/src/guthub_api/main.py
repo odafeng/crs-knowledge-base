@@ -22,6 +22,7 @@ from guthub_api.forum import router as forum_router
 from guthub_api.line import LINE_API
 from guthub_api.line_webhook import router as line_webhook_router
 from guthub_api.moderation import router as moderation_router
+from guthub_api.newsroom_admin import router as newsroom_admin_router
 from guthub_api.push import router as push_router
 from guthub_api.semantic import PerMinute, voyage
 from guthub_api.semantic import router as semantic_router
@@ -119,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(forum_router, prefix=API_PREFIX)
     app.include_router(feedback_router, prefix=API_PREFIX)
     app.include_router(corrections_router, prefix=API_PREFIX)
+    app.include_router(newsroom_admin_router, prefix=API_PREFIX)
     app.include_router(line_webhook_router, prefix=API_PREFIX)
     app.include_router(avatars_router, prefix=API_PREFIX)
     return app
