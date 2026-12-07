@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AiChip, Breadcrumb, Icon, JsonLd } from "@/components/reading";
 import { ReviewActions } from "@/components/review-actions";
+import { CorrectionNotice } from "@/components/corrections";
 import styles from "@/components/news-feed.module.css";
 import { getNewsEvent } from "@/lib/content";
 import { newsEventJsonLd, pageMetadata } from "@/lib/seo";
@@ -85,6 +86,7 @@ export default async function NewsEventPage({ params }: Props) {
             </p>
             <ReviewActions kind="news_event" target={event.id} />
           </header>
+          <CorrectionNotice corrections={event.corrections} />
 
           {event.correctionNote && (
             <div className="callout" role="note">

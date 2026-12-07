@@ -85,6 +85,15 @@ const newsEvent = {
   }],
 };
 
+// Q2 corrections log (#397): the summary is plain text, so markup in it must reach the reader as literal text.
+const XSS = '<script>window.__xss=1</script><img src=x onerror=alert(1)>';
+const corrections = [
+  { id: '00000000-0000-4000-8000-000000000001', targetKind: 'event', targetId: newsEvent.id,
+    path: `/news/events/${newsEvent.id}/`, kind: 'corrected', summary: XSS, correctedOn: '2026-12-07' },
+  { id: '00000000-0000-4000-8000-000000000002', targetKind: 'news', targetId: 'smoke-gone',
+    path: '/news/smoke-gone/', kind: 'withdrawn', summary: '引用數字與原文不符，已撤下。', correctedOn: '2026-12-06' },
+];
+
 function mockApi() {
   const page = items => ({ items, nextCursor: null });
   const notFound = { error: { code: 'not_found', message: 'Not found', requestId: 'mock' } };
@@ -96,7 +105,8 @@ function mockApi() {
       [`/api/v1/papers/by-slug/${paper.slug}`]: paper,
       '/api/v1/news': page([story]),
       '/api/v1/news-events': { items: [newsEvent], nextCursor: null, degradedSources: [] },
-      [`/api/v1/news-events/${newsEvent.id}`]: newsEvent,
+      [`/api/v1/news-events/${newsEvent.id}`]: { ...newsEvent, corrections: [corrections[0]] },
+      '/api/v1/corrections': page(corrections),
       '/api/v1/topics': page([topic, robotic]),
       [`/api/v1/news/${story.id}`]: story,
     };
@@ -227,7 +237,9 @@ test('Next.js start: reading pages render from the read API', { timeout: 90000 }
       '/updates/': ['共 2 則', '評論', '社論標題'],
       '/news/': ['二線存活延長', 'AI 新聞稿', 'RSS', 'TFDA 核准新適應症公告', '全部專科'],
       '/news/events/smoke-event/': ['TFDA 核准新適應症公告', '發生了什麼', '為什麼重要', '臨床關聯', '證據狀態與限制', 'TFDA 官方核准公告', 'AI 快訊', '2026-12-01'],
-      '/about/': ['內容怎麼產生', 'AI 新聞稿'],
+      '/about/': ['內容怎麼產生', 'AI 新聞稿', '錯誤與更正'],
+      '/corrections/': ['更正紀錄', '2026-12-07', '事件快訊', '已撤下，原網址 /news/smoke-gone/', '引用數字與原文不符，已撤下。',
+        '&lt;script&gt;window.__xss=1&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;'],
       '/subscribe/': ['/rss.xml', '/feed/news.xml', '/feed/smoke-braf.xml', '/atom.xml', '/feed.json'],
     };
     for (const [path, needles] of Object.entries(expectations)) {
@@ -237,6 +249,7 @@ test('Next.js start: reading pages render from the read API', { timeout: 90000 }
       const html = (await response.text()).replaceAll('<!-- -->', '');
       for (const needle of needles) assert.ok(html.includes(needle), `${path} lacks ${needle}`);
       assert.ok(!html.includes('href="docs/'), `${path} keeps a link into docs/`);
+      assert.ok(!html.includes('<img src=x') && !html.includes('<script>window.__xss'), `${path} renders a summary as HTML`);
     }
     // Feeds keep the current site's IDs and are served without a trailing-slash redirect (C2c #92).
     const feedChecks = {
@@ -268,6 +281,21 @@ test('Next.js start: reading pages render from the read API', { timeout: 90000 }
     const page = await browser.newPage({ viewport: { width: 360, height: 812 } });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
+    const dialogs = [];
+    page.on('dialog', dialog => { dialogs.push(dialog.message()); dialog.dismiss(); });
+    // A correction summary carrying markup shows as text and creates no element, on the log and on the item's page.
+    for (const path of ['/corrections/', '/news/events/smoke-event/']) {
+      await page.goto(`${origin}${path}`);
+      assert.ok((await page.locator('main').innerText()).includes(XSS), `${path} lacks the literal summary`);
+      // JsonLd's application/ld+json block is the only script a page puts in <main>.
+      assert.equal(await page.locator('main script:not([type="application/ld+json"]), main img').count(), 0,
+        `${path} created an element from a summary`);
+      assert.equal(await page.evaluate(() => window.__xss), undefined, `${path} ran a summary's script`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${path} overflow`);
+    }
+    await page.goto(`${origin}/corrections/`);
+    await page.getByRole('link', { name: '/news/events/smoke-event/' }).click();
+    await page.waitForURL(`${origin}/news/events/smoke-event/`);
     await page.goto(`${origin}/news/`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, '/news/ overflow');
     await page.goto(`${origin}/news/events/smoke-event/`);
@@ -278,6 +306,7 @@ test('Next.js start: reading pages render from the read API', { timeout: 90000 }
     await page.waitForURL(`${origin}/papers/smoke-beacon/`);
     assert.equal(await page.locator('main h1').innerText(), 'Encorafenib + cetuximab');
     assert.deepEqual(errors, []);
+    assert.deepEqual(dialogs, []);
   } finally {
     if (browser) await browser.close();
     const stopped = new Promise(resolve => server.once('exit', resolve));

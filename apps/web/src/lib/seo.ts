@@ -513,6 +513,7 @@ export function sitemapPages(
     ["/conferences/", null],
     ["/subscribe/", null],
     ["/about/", null],
+    ["/corrections/", null],
     ...TAXONOMY_DOMAINS.map((domain): [string, string | null] => {
       const reviewed = byDomain(papers, domain.slug)
         .map((p) => p.reviewedAt)

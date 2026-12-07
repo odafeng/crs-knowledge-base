@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { pageJsonLd, pageMetadata } from "@/lib/seo";
 import { Breadcrumb, JsonLd } from "@/components/reading";
 import { HOME } from "@/lib/site";
@@ -41,6 +42,11 @@ export default function AboutPage() {
         <p>
           新聞稿由 AI 依本站文獻條目撰寫，標示「AI
           新聞稿」。發布前會比對稿件中的數字是否出現在對應條目；這項檢查不能確認數字的用法或文字解讀是否正確。
+        </p>
+        <h2>錯誤與更正</h2>
+        <p>
+          看到錯誤，可以從首頁的意見反應告訴我們。內容修正或撤下後，會公開記在
+          <Link href="/corrections/">更正紀錄</Link>。
         </p>
         <h2>使用限制</h2>
         <p>

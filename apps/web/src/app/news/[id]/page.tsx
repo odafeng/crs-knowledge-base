@@ -2,6 +2,7 @@ import { pageMetadata, newsJsonLd } from "@/lib/seo";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ReviewActions } from "@/components/review-actions";
+import { CorrectionNotice } from "@/components/corrections";
 import { notFound } from "next/navigation";
 import { NewsFigure } from "@/components/news-figure";
 import {
@@ -80,6 +81,7 @@ export default async function NewsPage({ params }: Props) {
             </p>
             <ReviewActions kind="news" target={item.id} />
           </header>
+          <CorrectionNotice corrections={item.corrections} />
           {item.figures.length > 0 && <NewsFigure item={item} />}
           <div className="story__body">
             {item.body.map((section) => (
