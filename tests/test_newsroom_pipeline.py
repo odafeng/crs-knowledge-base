@@ -708,6 +708,42 @@ def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
 
 
 @needs_db
+def test_a_news_radar_delivery_is_counted_in_the_summary_and_the_alert_view() -> None:
+    from test_newsroom_intake import RADAR_ITEMS, radar_body
+
+    issues = [
+        {"number": 31, "body": radar_body(RADAR_ITEMS, batch_id="guthub-radar-2026-12-08-0700"),
+         "author_association": "OWNER"},
+        {"number": 32, "body": radar_body([], batch_id="guthub-radar-2026-12-08-1200"), "author_association": "MEMBER"},
+        {"number": 33, "body": radar_body(RADAR_ITEMS[:1], batch_id="guthub-radar-x"), "author_association": "NONE"},
+    ]  # fmt: skip
+    factory, calls = _caller(_draft())
+    flags = NewsroomFlags(collect_enabled=True, draft_enabled=False)
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        out = run(conn, flags=flags, today=TODAY, poll=lambda: issues, repo="o/inbox", fetcher=_fetcher,
+                  model_caller=factory)  # fmt: skip
+        assert out["summary"]["intake"] == {
+            "issues_seen": 3, "issues_untrusted": 1, "issues_invalid": 0, "issues_new": 2, "issues_with_items": 1,
+            "items": 3, "items_known": 0, "candidates_inserted": 3,
+        }  # fmt: skip
+        assert out["summary"]["status"] == "partial" and out["summary"]["draft"]["status"] == "disabled"
+        stored = conn.execute(
+            "select summary::text from app.news_runs where stage = 'summary' order by started_at desc limit 1"
+        ).fetchone()
+        assert stored is not None and "http" not in stored[0] and "Fast Track" not in stored[0]
+        # The second delivery of the same inbox is all duplicates: nothing new, so nothing for the alert to see.
+        again = run(conn, flags=flags, today=TODAY, poll=lambda: issues, repo="o/inbox", fetcher=_fetcher,
+                    model_caller=factory)  # fmt: skip
+        assert again["summary"]["intake"]["issues_new"] == 0 and again["summary"]["intake"]["items"] == 0
+        row = conn.execute(
+            "select issues_with_items, items, candidates_inserted, draft_status from app.admin_news_run_summaries"
+            " order by started_at desc, id limit 2"
+        ).fetchall()
+        assert sorted(row) == [(0, 0, 0, "disabled"), (1, 3, 3, "disabled")]
+        assert calls == []
+
+
+@needs_db
 def test_held_and_gate_stopped_candidates_are_marked_for_the_admin_list() -> None:
     bad, _ = _caller(_draft(numbers="12% 與 41%"))
     with _connect() as conn, conn.transaction(force_rollback=True):

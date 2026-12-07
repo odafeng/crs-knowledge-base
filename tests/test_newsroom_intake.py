@@ -254,3 +254,137 @@ def test_newsroom_db_isolation_idempotency_conflict_and_rls() -> None:
             ):
                 with conn.transaction(force_rollback=True), pytest.raises(errors.InsufficientPrivilege):
                     conn.execute(f"select * from app.{forbidden}").fetchall()
+
+
+# --- News Radar's current submission format (docs/newsroom/news-radar-prompt.md, 2026-12-04) --------------------------
+
+GLOBENEWSWIRE_URL = (
+    "https://www.globenewswire.com/news-release/2026/12/07/3201784/0/en/"
+    "Example-Therapeutics-Receives-FDA-Fast-Track-Designation-for-EXT-217-an-Investigational-RNAi-Therapeutic-for-"
+    "the-Treatment-of-Patients-with-KRAS-G12C-Mutated-Metastatic-Colorectal-Cancer-Previously-Treated-with-"
+    "Fluoropyrimidine-Oxaliplatin-and-Irinotecan-Based-Chemotherapy.html"
+)
+RADAR_ITEMS = [
+    {
+        "title": "Example Therapeutics Receives FDA Fast Track Designation for EXT-217 in KRAS G12C mCRC",
+        "canonical_url": GLOBENEWSWIRE_URL,
+        "event_type": "regulatory",
+        "evidence_status": "press_release",
+        "geography": "us",
+        "published_at": "2026-12-07",
+        "external_id": "globenewswire-3201784",
+        "primary_domain_hint": "colorectal-oncology",
+        "secondary_domain_hints": [],
+    },
+    {
+        "title": "Total neoadjuvant therapy versus chemoradiotherapy for locally advanced rectal cancer",
+        "canonical_url": "https://www.thelancet.com/journals/lanonc/article/PIIS1470-2045(26)00999-1/fulltext",
+        "event_type": "trial",
+        "evidence_status": "peer_reviewed",
+        "geography": "global",
+        "published_at": "2026-12-06",
+        "external_id": "10.1016/S1470-2045(26)00999-1",
+        "primary_domain_hint": "colorectal-oncology",
+        "secondary_domain_hints": ["minimally-invasive-surgery"],
+    },
+    {
+        "title": "健保署公告大腸直腸癌標靶藥物給付規定修正",
+        "canonical_url": "https://www.nhi.gov.tw/ch/cp-12345-abcde-1.html",
+        "event_type": "regulatory",
+        "evidence_status": "approved",
+        "geography": "taiwan",
+        "published_at": "2026-12-05",
+        "primary_domain_hint": None,
+        "secondary_domain_hints": [],
+    },
+]
+
+
+def radar_body(items: list[dict[str, object]], batch_id: str = "guthub-radar-2026-12-08-0700") -> str:
+    """An issue body the way the scheduled ChatGPT task writes it: a Chinese sentence, then one json block."""
+    payload = {
+        "schema_version": "1.1",
+        "taxonomy_version": "1.0",
+        "producer": "chatgpt-news-radar",
+        "batch_id": batch_id,
+        "test_mode": False,
+        "publish_allowed": True,
+        "items": items,
+    }
+    head = (
+        f"本批次搜尋過去 72 小時大腸直腸相關事件，共 {len(items)} 則。"
+        "關鍵字：colorectal cancer FDA fast track、mCRC phase 1、大腸直腸癌 核准。"
+    )
+    return f"{head}\n\n```json\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n```\n"
+
+
+def test_news_radar_empty_batch_is_accepted_and_not_isolated() -> None:
+    batch = parse_intake_body(radar_body([]))
+    assert batch.producer == "chatgpt-news-radar"
+    assert batch.batch_id == "guthub-radar-2026-12-08-0700"
+    assert batch.test_mode is False and batch.publish_allowed is True
+    assert batch.is_isolated_test is False
+    assert batch.items == ()
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_news_radar_batches_of_one_to_three_items_are_accepted_as_sent(count: int) -> None:
+    batch = parse_intake_body(radar_body(RADAR_ITEMS[:count]))
+    assert batch.is_isolated_test is False
+    assert [item["canonical_url"] for item in batch.items] == [i["canonical_url"] for i in RADAR_ITEMS[:count]]
+    first = batch.items[0]
+    assert len(first["canonical_url"]) > 300 and first["canonical_url"] == GLOBENEWSWIRE_URL
+    assert first["external_id"] == "globenewswire-3201784"
+    # Extra item keys reach the gate through raw_metadata: a Fast Track stays a press release.
+    assert first["raw_metadata"]["evidence_status"] == "press_release"
+    assert first["raw_metadata"]["geography"] == "us"
+    assert len({item["dedup_key"] for item in batch.items}) == count
+
+
+def test_news_radar_batch_with_windows_line_endings_is_accepted() -> None:
+    batch = parse_intake_body(radar_body(RADAR_ITEMS[:1]).replace("\n", "\r\n"))
+    assert len(batch.items) == 1
+
+
+def test_the_author_allowlist_and_label_are_unchanged() -> None:
+    from newsroom.pipeline import INBOX_LABEL, TRUSTED_AUTHORS, intake
+
+    from taxonomy_registry import load_registry
+
+    assert frozenset({"OWNER", "MEMBER", "COLLABORATOR"}) == TRUSTED_AUTHORS
+    assert INBOX_LABEL == "news-candidate"
+
+    class NoDatabase:
+        def execute(self, *args: object) -> None:
+            raise AssertionError("an untrusted issue must never reach the database")
+
+    issues = [
+        {"number": n, "body": radar_body(RADAR_ITEMS), "author_association": association}
+        for n, association in enumerate(("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", None), start=1)
+    ]
+    out = intake(NoDatabase(), issues, "o/inbox", load_registry())
+    assert out["issues_untrusted"] == 4 and out["candidates_inserted"] == 0 and out["issues_new"] == 0
+
+
+@pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
+def test_news_radar_batches_are_ingested_with_their_counts() -> None:
+    if not DB_URL:
+        pytest.fail("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    import psycopg
+
+    with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
+        empty = ingest_batch(conn, parse_intake_body(radar_body([], batch_id="guthub-radar-2026-12-08-0700")))
+        assert empty["outcome"] == "ingested"
+        assert (empty["candidates_inserted"], empty["items"], empty["items_known"]) == (0, 0, 0)
+
+        full = ingest_batch(conn, parse_intake_body(radar_body(RADAR_ITEMS, batch_id="guthub-radar-2026-12-08-1200")))
+        assert full["outcome"] == "ingested"
+        assert (full["candidates_inserted"], full["items"], full["items_known"]) == (3, 3, 0)
+        urls = {row[0] for row in conn.execute("select canonical_url from app.news_candidates").fetchall()}
+        assert GLOBENEWSWIRE_URL in urls
+
+        # The next delivery repeats one item under a new batch id: known, not inserted again.
+        again = ingest_batch(
+            conn, parse_intake_body(radar_body(RADAR_ITEMS[:1], batch_id="guthub-radar-2026-12-08-1800"))
+        )
+        assert (again["candidates_inserted"], again["items"], again["items_known"]) == (0, 1, 1)
