@@ -9,11 +9,13 @@ export function SiteHeader() {
     <header className="site-header">
       <div className="container site-header__inner">
         <Link className="brand" href="/">
-          {/* A 4 KB static icon from tools/icons.js; next/image would only add an optimisation round trip. */}
+          {/* Shown at 28-30 px. Lossless WebP copies of icons/mark-96.png (tools/icons.js); next/image would only add
+              an optimisation round trip. */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             className="brand__mark"
-            src="/icons/mark-96.png"
+            src="/icons/mark-30.webp"
+            srcSet="/icons/mark-30.webp 1x, /icons/mark-60.webp 2x, /icons/mark-96.webp 3x"
             alt=""
             width={32}
             height={32}

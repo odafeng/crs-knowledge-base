@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { securityHeaders } from "./src/lib/security-headers";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -28,6 +29,15 @@ const nextConfig: NextConfig = {
   // Browsers must always check for a new service worker (Next.js PWA guide).
   async headers() {
     return [
+      // Listed first: a later entry that sets the same key (the /sw.js CSP below) wins (K20 #401).
+      {
+        source: "/:path*",
+        headers: securityHeaders({
+          apiUrl: process.env.NEXT_PUBLIC_GUTHUB_API_URL,
+          supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
+          preview: process.env.VERCEL_ENV === "preview",
+        }),
+      },
       ...PUBLIC_DYNAMIC_PAGES.map((source) => ({
         source,
         headers: [
