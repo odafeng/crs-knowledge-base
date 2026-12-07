@@ -9,6 +9,7 @@ import {
   listAll,
   listDomains,
   listPapers,
+  publicList,
   REVALIDATE_SECONDS,
 } from "./content";
 
@@ -214,5 +215,51 @@ describe("server content reads", () => {
     await expect(
       getDomain("not-a-domain", { fetcher: legacyApi, baseUrl }),
     ).resolves.toBeNull();
+  });
+});
+
+describe("public ISR page reads (#402)", () => {
+  const options = (building: boolean) => ({
+    soon: vi.fn(async () => {}),
+    renderPerRequest: vi.fn(async () => {
+      throw new Error("dynamic usage");
+    }),
+    isBuilding: () => building,
+  });
+
+  it("passes content through and keeps the page for the full interval", async () => {
+    const opts = options(false);
+    await expect(publicList(async () => [1, 2], opts)).resolves.toEqual([1, 2]);
+    expect(opts.soon).not.toHaveBeenCalled();
+  });
+
+  it("keeps an empty page only briefly", async () => {
+    const opts = options(false);
+    await expect(publicList(async () => [], opts)).resolves.toEqual([]);
+    expect(opts.soon).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the page to request time when the build cannot read the API", async () => {
+    const opts = options(true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(
+      publicList(async () => {
+        throw new Error("GUTHUB_API_URL is not set");
+      }, opts),
+    ).rejects.toThrow("dynamic usage");
+    expect(opts.renderPerRequest).toHaveBeenCalledOnce();
+    expect(opts.soon).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("throws at run time so ISR keeps the last good page", async () => {
+    const opts = options(false);
+    await expect(
+      publicList(async () => {
+        throw new ApiError(503, "down");
+      }, opts),
+    ).rejects.toThrow("down");
+    expect(opts.soon).not.toHaveBeenCalled();
+    expect(opts.renderPerRequest).not.toHaveBeenCalled();
   });
 });

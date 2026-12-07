@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { connection } from "next/server";
 import { ConferenceBrowser } from "@/components/conference-browser";
 import { Breadcrumb, JsonLd } from "@/components/reading";
 import {
@@ -18,9 +17,10 @@ const LEAD =
 
 export const metadata: Metadata = pageMetadata(TITLE, LEAD, "/conferences/");
 
+// Cached for five minutes (ISR, #402); the list drops a meeting the day after it ends in the reader's browser.
+export const revalidate = 300;
+
 export default async function ConferencesPage() {
-  // Rendered per request so a meeting drops off the day after it ends.
-  await connection();
   const today = taipeiToday();
   const conferences = await loadConferences();
   const next = upcoming(conferences, today);

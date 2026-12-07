@@ -356,6 +356,12 @@ describe("navigation, reading log and feeds mirrored from sitegen", () => {
       ["paper", "fresh"],
     ]);
     expect(weekStats(papers, []).weekPapers).toBe(1);
+    // An empty API must not break the cached home page's build (#402).
+    expect(weekStats([], [])).toEqual({
+      lastUpdated: "",
+      weekPapers: 0,
+      weekNews: 0,
+    });
     // The literature page lists it, after every dated row and labelled.
     const all = updates(
       [...papers, paper("older", "mCRC-MSI-H", 2020, "2025-01-01")],
