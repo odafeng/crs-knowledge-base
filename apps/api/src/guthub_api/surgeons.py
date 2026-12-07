@@ -2,11 +2,23 @@
 
 A signed-in reader applies with their real name, hospital and the last three digits of their certificate number
 (no department: only colorectal surgeons apply). The maintainer checks these against the public registers (the
-society's specialist list, or the health ministry's practitioner lookup for trainees) and approves or rejects; some are
-approved at once instead
-(surgeon_roster.py, H10 #168). Deciding deletes the application: what remains is
-app.accounts.surgeon_since and an audit row naming who decided, never the details. Membership is read from the
-database on every request; token claims cannot grant it.
+society's specialist list, or the health ministry's practitioner lookup for trainees) and approves or rejects. Deciding
+deletes the application: what remains is app.accounts.surgeon_since and an audit row naming who decided, never the
+details. Membership is read from the database on every request; token claims cannot grant it.
+
+Provisional membership (臨時會員): an application that passes the automatic check (surgeon_roster.py, H10 #168) is
+granted at once, but only provisionally. surgeon_since is set, so the forum and members-only search open exactly as for
+a full member; nothing else differs. The application row stays, marked provisional, so the maintainer can spot-check
+the details against the public registers; confirming makes the membership full, revoking ends it, and either deletes
+the details in the same transaction with an audit row. Nothing confirms a provisional member by itself, however long
+it waits: the spot-check queue flags those older than SPOT_CHECK_HOURS instead. While provisional, the applicant can
+neither edit nor withdraw the application. Deleting the account deletes the details too, but keeps the identity
+fingerprints, so the check cannot be dodged by starting over.
+
+Repeat identities are never granted automatically: when the name with the hospital, or the name with the certificate
+digits, matches another account's application, member, anyone rejected or revoked, or a provisional account deleted
+before its check (surgeon_identity.py), the application waits for the maintainer, flagged. Without
+GUTHUB_IDENTITY_PEPPER no repeat can be recognised, so every application waits.
 
 An application left waiting is mailed to contact@ (H17 #392) so it does not sit unseen; the mail names only the display
 name and the review page, never the details, so nothing of an application outlives the decision in a mailbox.
@@ -25,6 +37,7 @@ from guthub_api.accounts import PRIVATE, require_admin
 from guthub_api.auth import User, current_user
 from guthub_api.db import Conn, get_conn
 from guthub_api.digest import SENDER, _send
+from guthub_api.surgeon_identity import fingerprints
 from guthub_api.surgeon_roster import RosterSource, check, hospital_of, mail_at
 
 router = APIRouter()
@@ -36,6 +49,11 @@ MAINTAINER = "contact@guthub.tw"
 type Db = Annotated[Conn, Depends(get_conn)]
 type SignedIn = Annotated[User, Depends(current_user)]
 type Admin = Annotated[User, Depends(require_admin)]
+
+# A provisional membership older than this is flagged overdue in the spot-check queue. It is never confirmed by itself.
+SPOT_CHECK_HOURS = 24
+# Serialises the repeat-identity check, so two accounts submitting the same identity at once cannot both be granted.
+IDENTITY_LOCK = 0x47555448_53555247
 
 
 def _printable(value: str) -> str:
@@ -67,20 +85,27 @@ class Decision(BaseModel):
     decision: Literal["approve", "reject"]
 
 
+class SpotCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["confirm", "revoke"]
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
 def _status(db: Conn, user: User) -> dict[str, Any]:
     row = db.execute(
-        "select a.surgeon_since, (s.account_id is not null) as pending from app.accounts a"
-        " left join app.surgeon_applications s on s.account_id = a.id where a.id = %s and a.deleted_at is null",
+        "select a.surgeon_since, (s.account_id is not null) as pending, coalesce(s.provisional, false) as provisional"
+        " from app.accounts a left join app.surgeon_applications s on s.account_id = a.id"
+        " where a.id = %s and a.deleted_at is null",
         (user.id,),
     ).fetchone()
     if row is None:
         return {"status": "none", "since": None}
     if row["surgeon_since"] is not None:
-        return {"status": "verified", "since": _iso(row["surgeon_since"])}
+        return {"status": "provisional" if row["provisional"] else "verified", "since": _iso(row["surgeon_since"])}
     return {"status": "pending" if row["pending"] else "none", "since": None}
 
 
@@ -101,10 +126,19 @@ def apply(
 ) -> dict[str, Any]:
     """Submit, or replace a pending application. The account must exist (a display name was chosen)."""
     response.headers.update(PRIVATE)
+    settings = request.app.state.settings
+    key = settings.identity_pepper.get_secret_value() if settings.identity_pepper else ""
+    prints = (
+        fingerprints(key, application.real_name, application.hospital, application.certificate_digits) if key else None
+    )
     hospital_email = mail_at(user.mailed_email, hospital_of(application.hospital))
     source: RosterSource | None = request.app.state.roster
+    enabled = settings.surgeon_auto_approve
+    if enabled and prints is None:
+        # Fail safe: without the key a repeat identity cannot be recognised, so nobody is granted automatically.
+        logger.warning("identity key not configured; the application waits for the maintainer")
+        enabled = False
     # Read before the transaction, and only when approval is possible at all: the map is someone else's server.
-    enabled = request.app.state.settings.surgeon_auto_approve
     roster = source.get() if enabled and source and hospital_email else None
     verdict = check(roster, application.real_name, application.hospital, user.mailed_email)
     with db.transaction():
@@ -121,27 +155,49 @@ def apply(
             "select 1 from app.surgeon_verification_events where account_id = %s and action in ('reject', 'revoke')",
             (user.id,),
         ).fetchone()
-        if verdict.approve and decided_against is None:
-            # Decided at once, so like any decision nothing of the application is kept.
-            db.execute("delete from app.surgeon_applications where account_id = %s", (user.id,))
-            db.execute("update app.accounts set surgeon_since = now() where id = %s", (user.id,))
+        repeat = False
+        if prints is not None:
+            db.execute("select pg_advisory_xact_lock(%s)", (IDENTITY_LOCK,))
+            repeat = (
+                db.execute(
+                    "select 1 from app.surgeon_identity_fingerprints"
+                    " where fingerprint = any(%s) and account_id is distinct from %s limit 1",
+                    (prints, user.id),
+                ).fetchone()
+                is not None
+            )
+        provisional = verdict.approve and decided_against is None and not repeat
+        # Kept either way: a provisional membership keeps its details until the maintainer's spot-check.
+        db.execute(
+            "insert into app.surgeon_applications (account_id, real_name, hospital, certificate_digits,"
+            " hospital_email, provisional, repeat_identity) values (%s, %s, %s, %s, %s, %s, %s)"
+            " on conflict (account_id) do update set real_name = excluded.real_name, hospital = excluded.hospital,"
+            " certificate_digits = excluded.certificate_digits, hospital_email = excluded.hospital_email,"
+            " provisional = excluded.provisional, repeat_identity = excluded.repeat_identity, submitted_at = now()",
+            (user.id, application.real_name, application.hospital, application.certificate_digits, hospital_email,
+             provisional, repeat),
+        )  # fmt: skip
+        if prints is not None:
+            # The edited application replaces the old fingerprints; retained ones stay.
             db.execute(
-                "insert into app.surgeon_verification_events (account_id, action) values (%s, 'auto_approve')",
+                "delete from app.surgeon_identity_fingerprints where account_id = %s and not retained",
                 (user.id,),
             )
-        else:
+            for fingerprint in prints:
+                db.execute(
+                    "insert into app.surgeon_identity_fingerprints (account_id, fingerprint) values (%s, %s)"
+                    " on conflict (account_id, fingerprint) do nothing",
+                    (user.id, fingerprint),
+                )
+        if provisional:
+            db.execute("update app.accounts set surgeon_since = now() where id = %s", (user.id,))
             db.execute(
-                "insert into app.surgeon_applications (account_id, real_name, hospital, certificate_digits,"
-                " hospital_email) values (%s, %s, %s, %s, %s) on conflict (account_id)"
-                " do update set real_name = excluded.real_name, hospital = excluded.hospital,"
-                " certificate_digits = excluded.certificate_digits,"
-                " hospital_email = excluded.hospital_email, submitted_at = now()",
-                (user.id, application.real_name, application.hospital, application.certificate_digits, hospital_email),
-            )  # fmt: skip
-            settings = request.app.state.settings
-            if settings.resend_api_key is not None:
-                # After the answer, so a slow mail service never slows the applicant down.
-                background.add_task(notify_maintainer, request.app, user.id, account["display_name"])
+                "insert into app.surgeon_verification_events (account_id, action) values (%s, 'auto_provisional')",
+                (user.id,),
+            )
+        elif settings.resend_api_key is not None:
+            # After the answer, so a slow mail service never slows the applicant down.
+            background.add_task(notify_maintainer, request.app, user.id, account["display_name"])
     return _status(db, user)
 
 
@@ -180,9 +236,23 @@ def notify_maintainer(app: Any, account_id: UUID, display_name: str) -> None:
 
 @router.delete("/me/surgeon", status_code=204)
 def withdraw(user: SignedIn, db: Db, response: Response) -> None:
-    """Withdraw a pending application; its details are deleted. A verified membership is not affected."""
+    """Withdraw a pending application; its details and fingerprints are deleted. A verified membership is not affected,
+    and a provisional one keeps its details for the maintainer's spot-check (409)."""
     response.headers.update(PRIVATE)
-    db.execute("delete from app.surgeon_applications where account_id = %s", (user.id,))
+    with db.transaction():
+        removed = db.execute(
+            "delete from app.surgeon_applications where account_id = %s and not provisional returning account_id",
+            (user.id,),
+        ).fetchone()
+        if removed is not None:
+            db.execute(
+                "delete from app.surgeon_identity_fingerprints where account_id = %s and not retained",
+                (user.id,),
+            )
+        elif db.execute(
+            "select 1 from app.surgeon_applications where account_id = %s and provisional", (user.id,)
+        ).fetchone():
+            raise HTTPException(status_code=409, detail="A provisional membership waits for the maintainer's check")
 
 
 # --- the maintainer ----------------------------------------------------------------------------------------------------
@@ -193,8 +263,9 @@ def list_applications(admin: Admin, db: Db, request: Request, response: Response
     response.headers.update(PRIVATE)
     rows = db.execute(
         "select s.account_id, a.display_name, s.real_name, s.hospital, s.certificate_digits,"
-        " s.submitted_at, s.hospital_email from app.surgeon_applications s join app.accounts a on a.id = s.account_id"
-        " where a.deleted_at is null order by s.submitted_at"
+        " s.submitted_at, s.hospital_email, s.repeat_identity"
+        " from app.surgeon_applications s join app.accounts a on a.id = s.account_id"
+        " where a.deleted_at is null and not s.provisional order by s.submitted_at"
     ).fetchall()
     source: RosterSource | None = request.app.state.roster
     roster = source.get() if source and rows else None
@@ -214,6 +285,7 @@ def list_applications(admin: Admin, db: Db, request: Request, response: Response
                 "submittedAt": _iso(r["submitted_at"]),
                 "hospitalEmail": r["hospital_email"],
                 "roster": on_roster(r),
+                "repeatIdentity": r["repeat_identity"],
             }
             for r in rows
         ]
@@ -226,12 +298,15 @@ def decide(account_id: UUID, decision: Decision, admin: Admin, db: Db, response:
     response.headers.update(PRIVATE)
     with db.transaction():
         removed = db.execute(
-            "delete from app.surgeon_applications where account_id = %s returning account_id", (account_id,)
+            "delete from app.surgeon_applications where account_id = %s and not provisional returning account_id",
+            (account_id,),
         ).fetchone()
         if removed is None:
             raise HTTPException(status_code=404, detail="No pending application")
         if decision.decision == "approve":
             db.execute("update app.accounts set surgeon_since = now() where id = %s", (account_id,))
+        else:
+            _retain(db, account_id)
         db.execute(
             "insert into app.surgeon_verification_events (account_id, action, decided_by) values (%s, %s, %s)",
             (account_id, decision.decision, admin.id),
@@ -243,8 +318,9 @@ def decide(account_id: UUID, decision: Decision, admin: Admin, db: Db, response:
 def list_members(admin: Admin, db: Db, response: Response) -> dict[str, Any]:
     response.headers.update(PRIVATE)
     rows = db.execute(
-        "select id, display_name, surgeon_since from app.accounts"
-        " where surgeon_since is not null and deleted_at is null order by surgeon_since"
+        "select id, display_name, surgeon_since from app.accounts a where surgeon_since is not null"
+        " and deleted_at is null and not exists (select 1 from app.surgeon_applications s where s.account_id = a.id)"
+        " order by surgeon_since"
     ).fetchall()
     return {
         "surgeons": [
@@ -256,6 +332,7 @@ def list_members(admin: Admin, db: Db, response: Response) -> dict[str, Any]:
 
 @router.delete("/admin/surgeons/{account_id}", status_code=204)
 def revoke(account_id: UUID, admin: Admin, db: Db, response: Response) -> None:
+    """Full or provisional; a provisional member's details are deleted with it."""
     response.headers.update(PRIVATE)
     with db.transaction():
         row = db.execute(
@@ -264,14 +341,72 @@ def revoke(account_id: UUID, admin: Admin, db: Db, response: Response) -> None:
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Not a verified member")
+        db.execute("delete from app.surgeon_applications where account_id = %s", (account_id,))
+        _retain(db, account_id)
         db.execute(
             "insert into app.surgeon_verification_events (account_id, action, decided_by) values (%s, 'revoke', %s)",
             (account_id, admin.id),
         )
 
 
+def _retain(db: Conn, account_id: UUID) -> None:
+    """Rejected or revoked: keep this applicant's fingerprints past the account, so they never come back in
+    automatically."""
+    db.execute("update app.surgeon_identity_fingerprints set retained = true where account_id = %s", (account_id,))
+
+
+@router.get("/admin/surgeon-provisional")
+def list_provisional(admin: Admin, db: Db, response: Response) -> dict[str, Any]:
+    """Provisional members for the spot-check, oldest first; those past SPOT_CHECK_HOURS are flagged, never confirmed."""
+    response.headers.update(PRIVATE)
+    rows = db.execute(
+        "select s.account_id, a.display_name, s.real_name, s.hospital, s.certificate_digits, a.surgeon_since,"
+        " a.surgeon_since < now() - make_interval(hours => %s) as overdue"
+        " from app.surgeon_applications s join app.accounts a on a.id = s.account_id"
+        " where s.provisional and a.surgeon_since is not null and a.deleted_at is null order by a.surgeon_since",
+        (SPOT_CHECK_HOURS,),
+    ).fetchall()
+    return {
+        "members": [
+            {
+                "accountId": str(r["account_id"]),
+                "displayName": r["display_name"],
+                "realName": r["real_name"],
+                "hospital": r["hospital"],
+                "certificateDigits": r["certificate_digits"],
+                "grantedAt": _iso(r["surgeon_since"]),
+                "overdue": r["overdue"],
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.post("/admin/surgeon-provisional/{account_id}")
+def spot_check(account_id: UUID, spot: SpotCheck, admin: Admin, db: Db, response: Response) -> dict[str, str]:
+    """Confirm (full membership) or revoke; either way the details are deleted in the same transaction."""
+    response.headers.update(PRIVATE)
+    with db.transaction():
+        removed = db.execute(
+            "delete from app.surgeon_applications s using app.accounts a where s.account_id = %s and s.provisional"
+            " and a.id = s.account_id and a.surgeon_since is not null returning s.account_id",
+            (account_id,),
+        ).fetchone()
+        if removed is None:
+            raise HTTPException(status_code=404, detail="No provisional membership")
+        if spot.decision == "revoke":
+            db.execute("update app.accounts set surgeon_since = null where id = %s", (account_id,))
+            _retain(db, account_id)
+        db.execute(
+            "insert into app.surgeon_verification_events (account_id, action, decided_by) values (%s, %s, %s)",
+            (account_id, spot.decision, admin.id),
+        )
+    return {"status": "verified" if spot.decision == "confirm" else "revoked"}
+
+
 def require_surgeon(user: SignedIn, db: Db) -> User:
-    """For the forum (H6): membership is read from the database on every request, never from the token."""
+    """For the forum (H6): membership, full or provisional, is read from the database on every request, never from the
+    token."""
     row = db.execute(
         "select surgeon_since from app.accounts where id = %s and deleted_at is null", (user.id,)
     ).fetchone()

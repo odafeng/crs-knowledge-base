@@ -31,7 +31,7 @@ import {
 } from "@/lib/forum";
 import type { FollowedPaper, Follows } from "@/lib/paper-follows";
 import { pushEnabled } from "@/lib/push";
-import type { Membership } from "@/lib/surgeons";
+import { isMember, type Membership } from "@/lib/surgeons";
 
 type SignedIn = Extract<Account, { status: "signed-in" }>;
 type Choice = { key: string; label: string };
@@ -97,7 +97,7 @@ function SignedInDashboard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
 
-  const isVerified = membership?.status === "verified";
+  const isVerified = isMember(membership);
 
   useEffect(() => {
     if (!isVerified) return;
@@ -181,6 +181,12 @@ function SignedInDashboard({
                   已驗證大腸直腸外科會員
                 </span>
               )}
+              {membership?.status === "provisional" && (
+                <span className="status status--partial">
+                  <Icon name="shield" />
+                  大腸直腸外科臨時會員
+                </span>
+              )}
               {membership?.status === "pending" && (
                 <span className="status status--partial">
                   <Icon name="clock" />
@@ -195,8 +201,13 @@ function SignedInDashboard({
               )}
             </div>
             <p className="profile-hero__sub">
-              {membership?.status === "verified" && membership.since && (
-                <span>驗證日期：{postDate(membership.since)}</span>
+              {isVerified && membership?.since && (
+                <span>
+                  {membership.status === "provisional"
+                    ? "開通日期"
+                    : "驗證日期"}
+                  ：{postDate(membership.since)}
+                </span>
               )}
               {account.email && (
                 <span>登入帳號：{account.email}（不會公開）</span>
@@ -205,7 +216,7 @@ function SignedInDashboard({
           </div>
         </div>
         <div className="profile-hero__actions">
-          {membership?.status === "verified" ? (
+          {isVerified ? (
             <>
               <Link className="btn btn--primary" href="/forum/">
                 <Icon name="chat" />

@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { useAccount } from "@/components/account";
 import {
   formProblem,
+  isMember,
   loadMembership,
   submitApplication,
   withdrawApplication,
@@ -103,7 +104,7 @@ export function SurgeonMembership({
 
   return (
     <section
-      className={`dash-card surgeon${membership?.status === "verified" ? " surgeon--verified" : ""}`}
+      className={`dash-card surgeon${isMember(membership) ? " surgeon--verified" : ""}`}
       aria-labelledby="surgeon-title"
     >
       <div className="dash-card__head">
@@ -111,17 +112,24 @@ export function SurgeonMembership({
         {membership?.status === "verified" && (
           <span className="status status--good">已驗證</span>
         )}
+        {membership?.status === "provisional" && (
+          <span className="status status--partial">臨時會員</span>
+        )}
         {membership?.status === "pending" && (
           <span className="status status--partial">審核中</span>
         )}
         {membership?.status === "none" && <span className="chip">未驗證</span>}
       </div>
-      {membership?.status === "verified" && (
+      {membership && isMember(membership) && (
         <>
           <p className="surgeon__lead">
-            你是大腸直腸外科會員
+            {membership.status === "provisional"
+              ? "你是大腸直腸外科臨時會員"
+              : "你是大腸直腸外科會員"}
             {membership.since && `（${membership.since.slice(0, 10)} 起）`}
             ，可以進入論壇。
+            {membership.status === "provisional" &&
+              "管理者核對後會轉為正式會員，核對完成後填寫的資料就會刪除。"}
           </p>
           <ul className="surgeon__perks">
             <li>可閱讀與參與醫師專屬臨床論壇討論</li>

@@ -38,7 +38,7 @@ import {
   type ThreadPage,
   type ThreadSummary,
 } from "@/lib/forum";
-import { loadMembership, type Membership } from "@/lib/surgeons";
+import { isMember, loadMembership, type Membership } from "@/lib/surgeons";
 
 type SignedIn = Extract<Account, { status: "signed-in" }>;
 export type TopicLabel = { key: string; label: string };
@@ -150,7 +150,7 @@ function ForumSkeleton() {
   );
 }
 
-/** Renders its children only for verified members; everyone else gets the explanation and the next step. */
+/** Renders its children only for members, full or provisional; everyone else gets the explanation and the next step. */
 function MembersOnly({
   children,
 }: {
@@ -211,7 +211,7 @@ function MembersOnly({
   if (membership?.user !== user) return <ForumSkeleton />;
   if (membership.value === null)
     return <p role="alert">暫時無法確認會員資格，請稍後再試。</p>;
-  if (membership.value.status !== "verified") {
+  if (!isMember(membership.value)) {
     return (
       <GateCard>
         <p>
@@ -556,12 +556,17 @@ function Threads({
               <strong>{myName}</strong>
               <span className="forum-member-card__badge">
                 <Icon name="shield" />
-                大腸直腸外科會員
+                {membership.status === "provisional"
+                  ? "大腸直腸外科臨時會員"
+                  : "大腸直腸外科會員"}
               </span>
             </div>
           </div>
           {membership.since && (
-            <p className="note">驗證於 {postDate(membership.since)}</p>
+            <p className="note">
+              {membership.status === "provisional" ? "開通於" : "驗證於"}{" "}
+              {postDate(membership.since)}
+            </p>
           )}
           <Link className="forum-member-card__link" href="/account/">
             前往個人儀表板 →

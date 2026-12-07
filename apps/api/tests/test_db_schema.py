@@ -69,6 +69,7 @@ TABLES = [
     "news_review_actions",
     "news_runs",
     "news_event_push_announcements",
+    "surgeon_identity_fingerprints",
 ]
 VIEWS = [
     "public_papers",

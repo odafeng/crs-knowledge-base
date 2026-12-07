@@ -676,7 +676,7 @@ paths:
   /me/surgeon:
     get:
       operationId: getSurgeonMembership
-      summary: Whether the signed-in reader is a verified colorectal surgeon member, or has applied.
+      summary: Whether the signed-in reader is a colorectal surgeon member (full or provisional), or has applied.
       security:
       - BearerAuth: []
       responses:
@@ -697,8 +697,11 @@ paths:
       - BearerAuth: []
       responses:
         '202':
-          description: Accepted. Pending review, or verified at once when the society's doctor map lists the name at
-            the hospital and the session was opened from a link mailed to that hospital's domain (H10).
+          description: Accepted. Pending review, or provisional at once when the society's doctor map lists the name
+            at the hospital, the session was opened from a link mailed to that hospital's domain (H10), and no other
+            application, member, or rejected or revoked applicant shares the name with the hospital or with the
+            certificate digits. A provisional member uses the forum like a full one until the maintainer confirms or
+            revokes; nothing confirms it automatically.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SurgeonMembership'}
@@ -713,10 +716,12 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/SurgeonApplication'}
       description: 'Requires a verified session. Set Cache-Control: private, no-store. The details are deleted once
-        the application is decided or withdrawn.'
+        the application is decided or withdrawn; a provisional membership keeps them until the maintainer''s
+        spot-check.'
     delete:
       operationId: withdrawSurgeonApplication
-      summary: Withdraw a pending application and delete its details; a verified membership is unaffected.
+      summary: Withdraw a pending application and delete its details; a verified membership is unaffected, a
+        provisional one cannot be withdrawn (409).
       security:
       - BearerAuth: []
       responses:
@@ -725,11 +730,12 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '422': {$ref: '#/components/responses/InvalidRequest'}
         '503': {$ref: '#/components/responses/Unavailable'}
+        '409': {$ref: '#/components/responses/Conflict'}
       description: 'Requires a verified session. Set Cache-Control: private, no-store.'
   /admin/surgeon-applications:
     get:
       operationId: listSurgeonApplications
-      summary: Pending applications, oldest first, with the details the maintainer checks.
+      summary: Pending applications (not provisional members), oldest first, with the details the maintainer checks.
       security:
       - BearerAuth: []
       responses:
@@ -772,10 +778,57 @@ paths:
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
         permission. Records who decided, never the details.'
       x-required-permission: comments:moderate
+  /admin/surgeon-provisional:
+    get:
+      operationId: listProvisionalSurgeons
+      summary: Provisional members awaiting the spot-check, oldest first, with the details to check; overdue once
+        older than 24 hours, never confirmed automatically.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SurgeonProvisionalList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission.'
+      x-required-permission: comments:moderate
+  /admin/surgeon-provisional/{accountId}:
+    post:
+      operationId: spotCheckProvisionalSurgeon
+      summary: Confirm (full membership) or revoke a provisional member; the details are deleted either way.
+      security:
+      - BearerAuth: []
+      parameters:
+      - {$ref: '#/components/parameters/AccountId'}
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SurgeonSpotCheckResult'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '404': {$ref: '#/components/responses/NotFound'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SurgeonSpotCheck'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission. Records who decided, never the details.'
+      x-required-permission: comments:moderate
   /admin/surgeons:
     get:
       operationId: listSurgeonMembers
-      summary: Verified colorectal surgeon members.
+      summary: Full colorectal surgeon members; provisional ones are listed under /admin/surgeon-provisional.
       security:
       - BearerAuth: []
       responses:
@@ -794,7 +847,7 @@ paths:
   /admin/surgeons/{accountId}:
     delete:
       operationId: revokeSurgeonMembership
-      summary: Revoke a membership; recorded in the audit trail.
+      summary: Revoke a full or provisional membership; recorded in the audit trail.
       security:
       - BearerAuth: []
       parameters:
@@ -2437,7 +2490,10 @@ components:
       additionalProperties: false
       required: [status, since]
       properties:
-        status: {type: string, enum: [none, pending, verified]}
+        status:
+          type: string
+          enum: [none, pending, provisional, verified]
+          description: provisional opens the forum like verified, until the maintainer's spot-check.
         since: {type: [string, 'null'], format: date-time}
     SurgeonApplication:
       type: object
@@ -2458,7 +2514,7 @@ components:
             type: object
             additionalProperties: false
             required: [accountId, displayName, realName, hospital, certificateDigits, submittedAt,
-              hospitalEmail, roster]
+              hospitalEmail, roster, repeatIdentity]
             properties:
               accountId: {type: string, format: uuid}
               displayName: {type: string}
@@ -2473,6 +2529,11 @@ components:
                 type: string
                 enum: [listed, unlisted, unavailable]
                 description: Whether the society's doctor map shows this name at this hospital.
+              repeatIdentity:
+                type: boolean
+                description: The name with the hospital, or with the certificate digits, matches another account's
+                  application, a member, someone rejected or revoked, or a provisional account deleted before its
+                  check.
     SemanticQuery:
       type: object
       additionalProperties: false
@@ -2510,6 +2571,37 @@ components:
       required: [status]
       properties:
         status: {type: string, enum: [verified, rejected]}
+    SurgeonProvisionalList:
+      type: object
+      additionalProperties: false
+      required: [members]
+      properties:
+        members:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [accountId, displayName, realName, hospital, certificateDigits, grantedAt, overdue]
+            properties:
+              accountId: {type: string, format: uuid}
+              displayName: {type: string}
+              realName: {type: string}
+              hospital: {type: string}
+              certificateDigits: {type: string, pattern: '^[0-9]{3}$'}
+              grantedAt: {type: string, format: date-time}
+              overdue: {type: boolean, description: Granted more than 24 hours ago and still not checked.}
+    SurgeonSpotCheck:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision: {type: string, enum: [confirm, revoke]}
+    SurgeonSpotCheckResult:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [verified, revoked]}
     SurgeonMemberList:
       type: object
       additionalProperties: false
