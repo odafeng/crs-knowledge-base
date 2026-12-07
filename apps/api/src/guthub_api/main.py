@@ -24,6 +24,7 @@ from guthub_api.line_webhook import router as line_webhook_router
 from guthub_api.moderation import router as moderation_router
 from guthub_api.newsroom_admin import router as newsroom_admin_router
 from guthub_api.push import router as push_router
+from guthub_api.reviewer_alerts import flush_at_shutdown
 from guthub_api.semantic import PerMinute, voyage
 from guthub_api.semantic import router as semantic_router
 from guthub_api.settings import Settings
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         yield
     finally:
         if app.state.pool is not None:
+            flush_at_shutdown(app.state.pool)  # skip counts not yet saved (ADR-0022)
             app.state.pool.close()
 
 

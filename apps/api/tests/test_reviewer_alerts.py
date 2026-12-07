@@ -6,6 +6,7 @@ the mail against the real database.
 """
 
 import logging
+from collections import Counter
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -24,9 +25,10 @@ from guthub_api.main import API_PREFIX, create_app
 from guthub_api.reviewer_alerts import (
     ALERT,
     BUMP,
+    EVICT,
     FAIL,
+    FLUSH,
     KEEP_SOURCES,
-    PRUNE,
     THRESHOLD,
     TRACKED,
     WINDOW,
@@ -34,6 +36,7 @@ from guthub_api.reviewer_alerts import (
     record_failure,
     render,
     source_key,
+    worth_a_mail,
 )
 from guthub_api.settings import Settings
 from guthub_api.surgeon_reviewer import QUEUE, ROUTE
@@ -51,13 +54,15 @@ T0 = datetime(2026, 12, 8, 2, 0, tzinfo=UTC)  # 10:00 in Taipei
 
 
 class Store:
-    """The two tables as the SQL keeps them: the last five 401 times and the consecutive count per source, and the
-    day's alert per source."""
+    """The three tables as the SQL keeps them: the last five 401 times and the consecutive count per source, the day's
+    alert per source, and the skip counts per writer."""
 
     def __init__(self) -> None:
         self.sources: dict[bytes, tuple[list[datetime], int]] = {}
         self.alerts: dict[tuple[bytes, Any], int] = {}
+        self.skips: dict[Any, Counter[str]] = {}
         self.params: list[Any] = []
+        self.flush_error: Exception | None = None
 
 
 class FakeConn:
@@ -75,11 +80,11 @@ class FakeConn:
             if params["source"] not in sources:
                 return FakeCursor(None)
             return self.fail(params)
-        if statement == PRUNE:
+        if statement == EVICT:
             stale = sorted((recent[-1], s) for s, (recent, _) in sources.items() if recent[-1] < params["cutoff"])
             for _, source in stale[: params["limit"]]:
                 del sources[source]
-            return FakeCursor(None)
+            return FakeCursor(None, rowcount=len(stale[: params["limit"]]))
         if statement == TRACKED:
             return FakeCursor({"n": min(len(sources), params["cap"])})
         if statement == FAIL:
@@ -89,6 +94,12 @@ class FakeConn:
             inserted = key not in self.store.alerts
             self.store.alerts[key] = max(self.store.alerts.get(key, 0), params["failures"])
             return FakeCursor({"inserted": inserted})
+        if statement == FLUSH:
+            if self.store.flush_error is not None:
+                raise self.store.flush_error
+            counts = self.store.skips.setdefault(params["writer"], Counter())
+            counts.update({k: v for k, v in params.items() if k != "writer"})
+            return FakeCursor(None)
         if statement.startswith("delete from app.reviewer_auth_failures"):
             sources.pop(params[0], None)
             return FakeCursor(None)
@@ -102,8 +113,9 @@ class FakeConn:
 
 
 class FakeCursor:
-    def __init__(self, row: dict[str, Any] | None) -> None:
+    def __init__(self, row: dict[str, Any] | None, rowcount: int = -1) -> None:
         self.row = row
+        self.rowcount = rowcount
 
     def fetchone(self) -> dict[str, Any] | None:
         return self.row
@@ -131,6 +143,9 @@ class FakePool:
         if self.error is not None:
             raise self.error
         yield FakeConn(self.store)
+
+    def close(self) -> None:
+        pass
 
 
 class QueueConn:
@@ -329,6 +344,7 @@ def test_neither_token_nor_any_header_or_address_reaches_the_store_or_the_logs(
         "limit",
         "cap",
     }
+    assert pool.store.skips == {}  # nothing skipped, so no flush
 
 
 @pytest.mark.parametrize(
@@ -499,8 +515,22 @@ def test_record_failure_returns_none_for_an_untracked_source(monkeypatch: pytest
     assert record_failure(conn, b"a" * 32, T0) == (2, False)
 
 
-def test_stale_rows_are_pruned_on_write_without_the_daily_job(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reviewer_alerts, "PRUNE_BATCH", 2)
+def test_below_the_cap_a_new_source_evicts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 3)
+    store = Store()
+    conn: Any = FakeConn(store)
+    stale = b"s" * 32
+    store.sources[stale] = ([T0 - KEEP_SOURCES - timedelta(hours=1)], 1)
+    assert record_failure(conn, b"n" * 32, T0) == (1, False)
+    assert set(store.sources) == {stale, b"n" * 32}  # the stale row waits for the daily job
+    assert not any(isinstance(p, dict) and "cutoff" in p for p in store.params)
+
+
+def test_at_the_cap_rows_a_day_stale_are_evicted_oldest_first_in_a_bounded_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 4)
+    monkeypatch.setattr(reviewer_alerts, "EVICT_BATCH", 2)
     store = Store()
     conn: Any = FakeConn(store)
     stale = [bytes([n]) * 32 for n in range(3)]
@@ -508,20 +538,124 @@ def test_stale_rows_are_pruned_on_write_without_the_daily_job(monkeypatch: pytes
         store.sources[source] = ([T0 - KEEP_SOURCES - timedelta(hours=3 - n)], 1)
     fresh = b"f" * 32
     store.sources[fresh] = ([T0 - timedelta(hours=1)], 1)
-    record_failure(conn, fresh, T0)  # a tracked source: nothing pruned
+    assert record_failure(conn, fresh, T0) == (2, False)  # a tracked source at the cap: nothing evicted
     assert len(store.sources) == 4
-    record_failure(conn, b"n" * 32, T0)  # a new source: the two oldest stale rows go, a bounded batch
+    assert record_failure(conn, b"n" * 32, T0) == (1, False)  # a new one: the two oldest stale rows go
     assert set(store.sources) == {stale[2], fresh, b"n" * 32}
 
 
-def test_at_the_cap_stale_rows_make_room_for_a_new_source(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_at_the_cap_with_the_oldest_row_under_a_day_old_a_new_source_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 2)
     store = Store()
     conn: Any = FakeConn(store)
-    record_failure(conn, b"o" * 32, T0 - timedelta(days=2))
+    record_failure(conn, b"o" * 32, T0 - KEEP_SOURCES + timedelta(minutes=1))  # 23 h 59 min ago
     record_failure(conn, b"f" * 32, T0)
-    assert record_failure(conn, b"n" * 32, T0) == (1, False)
+    assert record_failure(conn, b"n" * 32, T0) is None
+    assert set(store.sources) == {b"o" * 32, b"f" * 32}
+    assert record_failure(conn, b"n" * 32, T0 + timedelta(minutes=2)) == (1, False)  # now a day stale: evicted
     assert set(store.sources) == {b"f" * 32, b"n" * 32}
+
+
+# --- the skip counts, persisted ---------------------------------------------------------------------------------------
+
+
+def test_skips_wait_in_memory_and_go_to_the_database_with_the_next_connection() -> None:
+    pool = FakePool(available=0)
+    client = make_client(pool)
+    for _ in range(3):
+        guess(client)
+    read(client)
+    assert pool.used == 0 and pool.store.skips == {}
+    assert reviewer_alerts._skips.pending == Counter(busy_401=3, busy_200=1)
+    pool.available = 1
+    assert guess(client) == 401
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=3, busy_200=1, at_cap=0)}
+    assert pool.used == 1  # the same checkout as the recording
+    assert not reviewer_alerts._skips.pending
+    guess(client)
+    assert sum(1 for p in pool.store.params if isinstance(p, dict) and "writer" in p) == 1  # nothing pending: no flush
+
+
+def test_an_accepted_token_flushes_too() -> None:
+    pool = FakePool(available=0)
+    client = make_client(pool)
+    guess(client)
+    pool.available = 1
+    assert read(client) == 200
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=1, busy_200=0, at_cap=0)}
+
+
+def test_at_cap_is_saved_with_the_checkout_that_found_the_table_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 1)
+    pool = FakePool()
+    client = make_client(pool)
+    guess(client, address="198.51.100.1")
+    guess(client, address="198.51.100.2")
+    assert pool.used == 2
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=0, busy_200=0, at_cap=1)}
+
+
+def test_a_failed_flush_keeps_the_counts_for_the_next_connection(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    pool = FakePool(available=0)
+    client = make_client(pool)
+    guess(client)
+    pool.available = 1
+    pool.store.flush_error = psycopg.OperationalError("down")
+    assert guess(client) == 401
+    assert pool.store.skips == {}
+    [_recorded] = pool.store.sources.values()  # the 401 itself was still counted
+    assert "reviewer 401 skip counts not saved error=OperationalError" in lines(caplog)
+    pool.store.flush_error = None
+    guess(client)
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=1, busy_200=0, at_cap=0)}
+
+
+def test_instances_write_their_own_rows_and_the_counts_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+    client = make_client(pool)
+    for writer, skipped in (("instance-a", 2), ("instance-b", 3)):
+        monkeypatch.setattr(reviewer_alerts, "WRITER", writer)
+        for _ in range(skipped):
+            reviewer_alerts._skips.add("busy_401")
+        guess(client)
+    assert pool.store.skips == {
+        "instance-a": Counter(busy_401=2, busy_200=0, at_cap=0),
+        "instance-b": Counter(busy_401=3, busy_200=0, at_cap=0),
+    }
+    assert sum(c["busy_401"] for c in pool.store.skips.values()) == 5
+
+
+def test_the_shutdown_saves_what_is_still_pending(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    reviewer_alerts.flush_at_shutdown(None)
+    pool = FakePool()
+    reviewer_alerts.flush_at_shutdown(cast("Any", pool))
+    assert pool.used == 0  # nothing pending: no checkout
+    reviewer_alerts._skips.add("busy_401")
+    reviewer_alerts.flush_at_shutdown(cast("Any", pool))
+    assert pool.timeouts == [reviewer_alerts.SHUTDOWN_TIMEOUT]
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=1, busy_200=0, at_cap=0)}
+    broken = FakePool(PoolTimeout("closed"))
+    reviewer_alerts._skips.add("busy_401")
+    reviewer_alerts.flush_at_shutdown(cast("Any", broken))  # never raises
+    assert "reviewer 401 skip counts not saved at shutdown error=PoolTimeout" in lines(caplog)
+
+
+def test_the_app_saves_pending_skips_when_it_shuts_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+    monkeypatch.setattr("guthub_api.main.open_pool", lambda url: pool)
+    settings = Settings(
+        environment="test",
+        database_url="postgresql://unused",  # pyright: ignore[reportArgumentType]
+        surgeon_roster_url=None,
+        reviewer_token=SecretStr(CONFIGURED),
+    )
+    with TestClient(create_app(settings)):
+        reviewer_alerts._skips.add("at_cap")
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=0, busy_200=0, at_cap=1)}
 
 
 # --- the mail ---------------------------------------------------------------------------------------------------------
@@ -532,14 +666,18 @@ def alert(n: int, failures: int = 5) -> dict[str, Any]:
     return {"source_hash": source, "day": T0.date(), "failures": failures, "first_at": T0, "last_at": T0 + WINDOW}
 
 
+NO_SKIPS = {"busy_401": 0, "busy_200": 0, "at_cap": 0}
+
+
 def test_the_mail_carries_the_alert_id_counts_window_and_hash_prefix_only() -> None:
-    mail = render([alert(0xAB, failures=7)], ["admin@example.test"])
+    mail = render([alert(0xAB, failures=7)], NO_SKIPS, ["admin@example.test"])
     assert mail["to"] == ["admin@example.test"]
     assert mail["text"].splitlines() == [
         "alert: reviewer_auth_failures",
         f"route: GET {QUEUE_URL}",
         "threshold: 5 consecutive 401s within 15 minutes",
         "sources: 1",
+        "skipped since the previous mail: busy_401=0 busy_200=0 at_cap=0",
         "",
         "source abababababab: 401s=7 window=2026-12-08 10:00..2026-12-08 10:15 (Asia/Taipei)",
     ]
@@ -547,10 +685,31 @@ def test_the_mail_carries_the_alert_id_counts_window_and_hash_prefix_only() -> N
 
 
 def test_a_flood_of_sources_lists_twenty_and_counts_the_rest() -> None:
-    lines = render([alert(n) for n in range(25)], ["admin@example.test"])["text"].splitlines()
+    lines = render([alert(n) for n in range(25)], NO_SKIPS, ["admin@example.test"])["text"].splitlines()
     assert lines[3] == "sources: 25"
     assert len([line for line in lines if line.startswith("source ")]) == 20
     assert lines[-1] == "and 5 more sources"
+
+
+def test_the_mail_carries_the_skip_counts_even_with_no_source() -> None:
+    mail = render([], {"busy_401": 12, "busy_200": 3, "at_cap": 40}, ["admin@example.test"])
+    assert mail["text"].splitlines()[3:] == [
+        "sources: 0",
+        "skipped since the previous mail: busy_401=12 busy_200=3 at_cap=40",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("skipped", "worth"),
+    [
+        (NO_SKIPS, False),
+        ({"busy_401": 0, "busy_200": 9, "at_cap": 0}, False),  # skipped resets alone wait for the next mail
+        ({"busy_401": 1, "busy_200": 0, "at_cap": 0}, True),
+        ({"busy_401": 0, "busy_200": 0, "at_cap": 1}, True),
+    ],
+)
+def test_skipped_401s_or_a_full_table_are_worth_a_mail_on_their_own(skipped: dict[str, int], worth: bool) -> None:
+    assert worth_a_mail(skipped) is worth
 
 
 def test_an_unreachable_database_is_reported_by_type_and_never_raises(caplog: pytest.LogCaptureFixture) -> None:
