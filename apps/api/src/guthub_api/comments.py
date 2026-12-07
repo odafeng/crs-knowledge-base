@@ -20,6 +20,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
 from guthub_api.auth import User, current_user
 from guthub_api.db import Conn, get_conn
+from guthub_api.phi_filter import reject_if_phi
 from guthub_api.settings import Settings
 
 BODY_MAX = 2000  # ADR-0017; the database allows up to 10000 so this can change without a migration
@@ -168,6 +169,7 @@ def create_comment(
     paper_id: str, comment: CommentCreate, user: SignedIn, db: Db, request: Request, response: Response
 ) -> dict[str, Any]:
     response.headers.update(PRIVATE)
+    reject_if_phi(comment.body, where="comments.create")  # public text: screened before anything is read or written
     _require_public_paper(db, paper_id)
     name = _display_name(db, user)
     settings: Settings = request.app.state.settings
@@ -242,6 +244,7 @@ def update_own_comment(
     comment_id: CommentId, update: CommentUpdate, user: SignedIn, db: Db, response: Response
 ) -> dict[str, Any]:
     response.headers.update(PRIVATE)
+    reject_if_phi(update.body, where="comments.update")
     _own_comment(db, user, comment_id)
     row = db.execute(
         "update app.comments set body = %s, updated_at = now() where id = %s and author_id = %s"

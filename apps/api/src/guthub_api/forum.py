@@ -8,7 +8,8 @@ see the migration), authors edit and soft-delete only their own posts, and posti
 the database under a per-author lock. A thread is its opening post: hiding or deleting that post hides the thread.
 The maintainer pins threads and looks up anonymous authors here too (H7 #129), each action audited with its reason.
 Posts marked `ai` were opened by the site's AI (H9 #161): they belong to no account, and only the content owner can
-insert them (see the migration).
+insert them (see the migration). Every title and body members write is screened for patient identifiers first
+(phi_filter); a hit is a 422 before anything is read or written.
 """
 
 from typing import Annotated, Any, Literal
@@ -33,6 +34,7 @@ from guthub_api.comments import (
 )
 from guthub_api.content import TopicKey
 from guthub_api.db import Conn, get_conn
+from guthub_api.phi_filter import reject_if_phi
 from guthub_api.settings import Settings
 
 type ForumDomainKey = Literal[
@@ -378,6 +380,7 @@ def list_threads(
 @router.post("/forum/threads", status_code=201)
 def create_thread(thread: ThreadCreate, member: Member, db: Db, request: Request, response: Response) -> dict[str, Any]:
     response.headers.update(PRIVATE)
+    reject_if_phi(thread.title, thread.body, where="forum.create_thread")
     if thread.paper_id is not None and (
         db.execute("select 1 from app.public_papers where id = %s", (thread.paper_id,)).fetchone() is None
     ):
@@ -430,6 +433,7 @@ def create_reply(
     thread_id: PostId, reply: ReplyCreate, member: Member, db: Db, request: Request, response: Response
 ) -> dict[str, Any]:
     response.headers.update(PRIVATE)
+    reject_if_phi(reply.body, where="forum.create_reply")
     uuid = _uuid(thread_id)
     if (
         db.execute("select 1 from app.visible_forum_posts where id = %s and thread_id is null", (uuid,)).fetchone()
@@ -461,6 +465,7 @@ def list_own_unpublished(
 @router.patch("/forum/posts/{post_id}")
 def update_own_post(post_id: PostId, update: PostUpdate, member: Member, db: Db, response: Response) -> dict[str, Any]:
     response.headers.update(PRIVATE)
+    reject_if_phi(update.title, update.body, where="forum.update_post")
     uuid, opens = _own(db, member, post_id)
     if update.title is not None and not opens:
         raise HTTPException(status_code=422, detail="Only the opening post has a title")
