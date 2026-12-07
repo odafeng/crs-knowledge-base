@@ -185,7 +185,7 @@ export function KeyStat({
   item,
   className,
 }: {
-  item: News;
+  item: Pick<News, "key">;
   className: string;
 }) {
   return (

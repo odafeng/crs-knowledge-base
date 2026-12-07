@@ -1,7 +1,7 @@
 // The topic index pages (templates/topics.html.j2): /topics/ shows both groups, /mcrc/ and /robotic/ one each.
 import Link from "next/link";
 import { Breadcrumb, PaperCard } from "@/components/reading";
-import { listPapers, listTopics } from "@/lib/content";
+import { listPapers, listTopics, publicList } from "@/lib/content";
 import {
   byDomain,
   byTopic,
@@ -25,7 +25,10 @@ export async function TopicIndex({
   crumbs: Crumbs;
   groups: readonly Group[];
 }) {
-  const [topics, papers] = await Promise.all([listTopics(), listPapers()]);
+  const [topics, papers] = await Promise.all([
+    publicList(() => listTopics()),
+    publicList(() => listPapers()),
+  ]);
   const heading = crumbs[crumbs.length - 1][0];
   const mcrc = topics.filter((t) => t.roboticSections.length === 0);
   const roboticTopic = topics.find((t) => t.roboticSections.length > 0);

@@ -500,7 +500,8 @@ export function weekStats(
     ]
       .sort()
       .at(-1) ?? "";
-  const since = daysBefore(lastUpdated, 6);
+  // No content yet (an empty API): nothing arrived this week, and no date to count back from.
+  const since = lastUpdated ? daysBefore(lastUpdated, 6) : "";
   return {
     lastUpdated,
     weekPapers: rows.filter((u) => u.kind === "paper" && u.date >= since)

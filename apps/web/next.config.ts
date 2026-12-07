@@ -11,14 +11,19 @@ const repositoryRoot = path.resolve(
 // They hold no per-reader data; saying so lets the service worker keep them for offline reading (C3 #65).
 // List pages here explicitly: account and admin pages must keep the private default.
 const PUBLIC_DYNAMIC_PAGES = [
-  "/",
   "/updates/",
-  "/news/",
   "/topics/",
-  "/mcrc/",
-  "/robotic/",
   "/drugs/",
   "/subscribe/",
+];
+// Cached by ISR (#402), so they keep the Cache-Control Next.js gives them. A build that cannot read the API leaves
+// them per request (lib/content.ts publicList), so they still name themselves public for the service worker.
+const PUBLIC_ISR_PAGES = [
+  "/",
+  "/news/",
+  "/mcrc/",
+  "/robotic/",
+  "/conferences/",
 ];
 
 const nextConfig: NextConfig = {
@@ -45,6 +50,10 @@ const nextConfig: NextConfig = {
           // Vercel rewrites Cache-Control on dynamic pages to private; the service worker reads this instead.
           { key: "X-GutHub-Public", value: "1" },
         ],
+      })),
+      ...PUBLIC_ISR_PAGES.map((source) => ({
+        source,
+        headers: [{ key: "X-GutHub-Public", value: "1" }],
       })),
       // Sign-in pages hold no identity in their HTML (the session stays in the browser), but their URLs carry
       // one-time tokens; keep them out of every shared cache (D1 #67).

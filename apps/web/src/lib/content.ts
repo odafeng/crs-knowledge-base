@@ -1,4 +1,6 @@
 // Server-side reads for the public pages: ISR fetches against the FastAPI read API (ADR-0015, B5).
+import { unstable_cache } from "next/cache";
+import { connection } from "next/server";
 import { apiError } from "./api";
 import type { DailyPick } from "./daily";
 import type {
@@ -19,6 +21,8 @@ import {
 
 /** Public content cache TTL (1 hour, K3 #253). Writes purge immediately via POST /api/revalidate using CONTENT_TAG. */
 export const REVALIDATE_SECONDS = 3600;
+/** How long an ISR page that rendered without content is kept, so it fills in soon after the API is back (#402). */
+export const EMPTY_PAGE_REVALIDATE_SECONDS = 60;
 export const CONTENT_TAG = "guthub-content";
 export const CONTENT_TAGS = {
   all: CONTENT_TAG,
@@ -29,6 +33,46 @@ export const CONTENT_TAGS = {
   domains: "domains",
   daily: "daily",
 } as const;
+
+/**
+ * Shortens the ISR lifetime of the page being rendered to EMPTY_PAGE_REVALIDATE_SECONDS. A route's revalidate is
+ * the lowest one any cached read reports, and unstable_cache reports its own.
+ */
+export async function revalidateSoon(): Promise<void> {
+  await unstable_cache(async () => true, ["guthub-empty-page"], {
+    revalidate: EMPTY_PAGE_REVALIDATE_SECONDS,
+  })();
+}
+
+const building = () => process.env.NEXT_PHASE === "phase-production-build";
+
+/**
+ * Reads a list for a public ISR page (#402). An empty list keeps the page for a minute only. When the API cannot be
+ * read at build time (CI builds without one, or an outage during a deploy), the page is left to request time, as it
+ * was before ISR, rather than shipping an empty page; at run time the error is thrown and ISR keeps serving the
+ * last page that rendered.
+ */
+export async function publicList<T>(
+  load: () => Promise<T[]>,
+  {
+    isBuilding = building,
+    soon = revalidateSoon,
+    renderPerRequest = connection,
+  } = {},
+): Promise<T[]> {
+  let items: T[];
+  try {
+    items = await load();
+  } catch (error) {
+    if (!isBuilding()) throw error;
+    console.warn("Content API unreadable at build; page renders per request");
+    // Throws Next.js's own signal during the build, which makes this route dynamic for this deployment.
+    await renderPerRequest();
+    throw error;
+  }
+  if (items.length === 0) await soon();
+  return items;
+}
 
 type Page<T> = { items: T[]; nextCursor: string | null };
 type Options = {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   feeds,
   FEED_TAG,
+  paperJsonLd,
   robots,
   sitemapPages,
   stream,
@@ -202,5 +203,24 @@ describe("indexing", () => {
     expect(newsFeed.items.map((i) => i.id)).toContain(
       "news-event/tfda-reviewed",
     );
+  });
+});
+
+describe("paper pages", () => {
+  it("name the page with its h1, not the regimen sentence (#402)", () => {
+    const summarised = {
+      ...paper("KEYNOTE_177"),
+      summary: {
+        title: "KEYNOTE-177：一線 pembrolizumab",
+        takeaway: "PFS 延長",
+      },
+    } as Paper;
+    const graph = paperJsonLd(summarised, topics[0], []);
+    expect(graph["@graph"][1]).toMatchObject({
+      name: "KEYNOTE-177：一線 pembrolizumab",
+    });
+    expect(paperJsonLd(paper("X"), topics[0], [])["@graph"][1]).toMatchObject({
+      name: "Pembro & chemo",
+    });
   });
 });

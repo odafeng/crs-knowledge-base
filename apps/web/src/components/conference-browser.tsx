@@ -18,6 +18,7 @@ import {
   type Conference,
   type Field,
 } from "@/lib/conferences";
+import { useTaipeiToday } from "@/lib/use-taipei-today";
 
 const LANES = Object.keys(FIELDS) as Field[];
 
@@ -96,13 +97,16 @@ function YearMap({
 }
 
 export function ConferenceBrowser({
-  conferences,
-  today,
+  conferences: rendered,
+  today: renderedToday,
 }: {
   conferences: Conference[];
   today: string;
 }) {
   const [field, setField] = useState<Field | null>(null);
+  // The page is cached (ISR), so a meeting that ended since it was rendered drops off here.
+  const today = useTaipeiToday(renderedToday);
+  const conferences = rendered.filter((c) => c.end! >= today);
   const shown = field
     ? conferences.filter((c) => c.field === field)
     : conferences;

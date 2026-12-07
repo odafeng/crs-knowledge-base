@@ -81,12 +81,8 @@ export async function loadConferences(): Promise<readonly Conference[]> {
   return CONFERENCES;
 }
 
-/** Today in Taiwan, as YYYY-MM-DD, so a meeting drops off after its last day here rather than in UTC. */
-export function taipeiToday(now = new Date()): string {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(
-    now,
-  );
-}
+// A meeting drops off after its last day in Taiwan rather than in UTC.
+export { taipeiToday } from "./today";
 
 /** Announced meetings that have not ended, soonest first. */
 export function upcoming(

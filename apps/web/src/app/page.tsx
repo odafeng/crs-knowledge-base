@@ -7,10 +7,13 @@ import {
 } from "@/lib/seo";
 import { Metadata } from "next";
 import Link from "next/link";
-import { connection } from "next/server";
 import { AskSite } from "@/components/ask-site";
 import { FeedbackForm } from "@/components/feedback-form";
 import { FollowedUpdates } from "@/components/followed-topics";
+import {
+  ClinicalInsightCard,
+  UpcomingConferences,
+} from "@/components/home-today";
 import { NewsFigure } from "@/components/news-figure";
 import { RecentNewsTicker } from "@/components/recent-news-ticker";
 import { TopicMap } from "@/components/topic-map";
@@ -24,7 +27,6 @@ import {
   Status,
   JsonLd,
 } from "@/components/reading";
-import insightStyles from "@/components/clinical-insight.module.css";
 import { pickDailyClinicalInsight } from "@/lib/clinical-insight";
 import {
   getDailyPick,
@@ -32,14 +34,11 @@ import {
   listNewsEvents,
   listPapers,
   listTopics,
+  publicList,
 } from "@/lib/content";
-import {
-  dateRange,
-  loadConferences,
-  taipeiToday,
-  upcoming,
-} from "@/lib/conferences";
+import { dateRange, loadConferences, upcoming } from "@/lib/conferences";
 import { buildRecentTicker } from "@/lib/daily";
+import { dayAfter, taipeiToday } from "@/lib/today";
 import { drugCounts, drugPath } from "@/lib/drugs";
 import {
   byDomain,
@@ -64,32 +63,23 @@ const longDate = (iso: string) => {
   return `${year} 年 ${month} 月 ${day} 日`;
 };
 
-function taipeiTodayIso(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Taipei",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
-
 export const metadata: Metadata = {
   ...pageMetadata(TAGLINE, DESCRIPTION, "/"),
   title: `${SITE_NAME}｜${TAGLINE}`,
 };
 
+// Cached for five minutes (ISR, #402); content writes purge it sooner through /api/revalidate.
+export const revalidate = 300;
+
 export default async function Home() {
-  // Rendered per request so `next build` never calls the API; API reads stay cached for 300 s (lib/content.ts).
-  await connection();
   const conferences = await loadConferences();
-  const [papers, news, topics, daily, eventPage] = await Promise.all([
-    listPapers(),
-    listNews(),
-    listTopics(),
+  const [papers, news, topics, daily, events] = await Promise.all([
+    publicList(() => listPapers()),
+    publicList(() => listNews()),
+    publicList(() => listTopics()),
     getDailyPick(),
-    listNewsEvents(),
+    publicList(async () => (await listNewsEvents()).items),
   ]);
-  const events = eventPage.items;
   const pick = daily?.pick;
   const topicOf = (paperId: string) =>
     topics.find((t) => t.key === papers.find((p) => p.id === paperId)?.topic);
@@ -110,7 +100,20 @@ export default async function Home() {
   const allDrugs = drugCounts(papers);
   const topDrugs = allDrugs.slice(0, 12);
   const tickerItems = buildRecentTicker(news, papers, topics, daily, 5, events);
-  const insight = pickDailyClinicalInsight(papers, topics, taipeiTodayIso());
+  // The browser picks the insight and the meetings for its own date; the cached page may be from yesterday.
+  const today = taipeiToday();
+  const insights = [today, dayAfter(today)]
+    .map((day) => pickDailyClinicalInsight(papers, topics, day))
+    .filter((insight) => insight !== null);
+  const railConferences = upcoming(conferences, today)
+    .slice(0, 6)
+    .map((c) => ({
+      key: c.key,
+      name: c.name,
+      url: c.url,
+      end: c.end!,
+      when: `${dateRange(c.start!, c.end!)}${c.place ? ` · ${c.place}` : ""}`,
+    }));
 
   return (
     <>
@@ -249,45 +252,7 @@ export default async function Home() {
                 瀏覽全部 {papers.length} 篇文獻與評論
               </Link>
             </p>
-            {insight && (
-              <section
-                className="page__section"
-                aria-labelledby="clinical-insight-title"
-              >
-                <div className={insightStyles.card}>
-                  <p className={insightStyles.head}>
-                    <span className={insightStyles.tag}>{insight.label}</span>
-                    {insight.domainSlug ? (
-                      <Link
-                        className="eyebrow__topic"
-                        href={specialtyPath(insight.domainSlug)}
-                      >
-                        {insight.domainLabel}
-                      </Link>
-                    ) : (
-                      <span>{insight.domainLabel}</span>
-                    )}
-                    <span>
-                      {insight.journal} {insight.year}
-                    </span>
-                  </p>
-                  <h2
-                    className={insightStyles.title}
-                    id="clinical-insight-title"
-                  >
-                    <Link href={insight.path}>{insight.title}</Link>
-                  </h2>
-                  <p className={insightStyles.takeaway}>{insight.takeaway}</p>
-                  <p className={insightStyles.note}>{insight.clinicalNote}</p>
-                  <p className={insightStyles.meta}>
-                    知識回顧輪播自本站既有實證，不計入當日新事件 · 收錄日期{" "}
-                    <time dateTime={insight.reviewedAt}>
-                      {insight.reviewedAt}
-                    </time>
-                  </p>
-                </div>
-              </section>
-            )}
+            <ClinicalInsightCard insights={insights} rendered={today} />
           </section>
           <aside className="home-rail" aria-label="訂閱、主題、最新給付與藥物">
             <Alerts />
@@ -339,21 +304,10 @@ export default async function Home() {
                 </h2>
                 <Link href="/conferences/">全部研討會</Link>
               </div>
-              <ul className="conf-rail">
-                {upcoming(conferences, taipeiToday())
-                  .slice(0, 3)
-                  .map((c) => (
-                    <li key={c.key}>
-                      <a href={c.url} target="_blank" rel="noopener">
-                        {c.name}
-                      </a>
-                      <span>
-                        {dateRange(c.start!, c.end!)}
-                        {c.place ? ` · ${c.place}` : ""}
-                      </span>
-                    </li>
-                  ))}
-              </ul>
+              <UpcomingConferences
+                conferences={railConferences}
+                rendered={today}
+              />
             </section>
             <section className="rail-section" aria-labelledby="board-title">
               <h2 className="rail-title" id="board-title">

@@ -2,7 +2,7 @@
 
 // The reader's sign-in state, shared by the header and the account pages. It exists only in the browser: the server
 // snapshot is always "loading", so every page renders the same HTML for everyone (ADR-0020).
-import type { Session } from "@supabase/supabase-js";
+import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useSyncExternalStore } from "react";
@@ -45,7 +45,7 @@ async function load(session: Session | null) {
     const response = await apiFetch("/me", session.access_token);
     if (mine !== generation) return;
     if (response.status === 401) {
-      await supabase().auth.signOut({ scope: "local" });
+      await (await supabase()).auth.signOut({ scope: "local" });
       return;
     }
     if (!response.ok) throw new Error(`/me ${response.status}`);
@@ -75,7 +75,16 @@ async function load(session: Session | null) {
 function start() {
   if (started || !authEnabled) return;
   started = true;
-  supabase().auth.onAuthStateChange((event, session) => {
+  // After the page has settled, so loading the sign-in library never competes with the first paint (#402).
+  const connect = () =>
+    void supabase().then(listen, () => set({ status: "unavailable" }));
+  if ("requestIdleCallback" in window)
+    window.requestIdleCallback(connect, { timeout: 2000 });
+  else setTimeout(connect, 1);
+}
+
+function listen(client: SupabaseClient) {
+  client.auth.onAuthStateChange((event, session) => {
     if (
       event === "TOKEN_REFRESHED" &&
       session &&
@@ -113,7 +122,7 @@ export function setAvatar(avatar: string | null) {
 
 /** Signs out on this device only; the store resets through onAuthStateChange. */
 export async function signOut() {
-  await supabase().auth.signOut({ scope: "local" });
+  await (await supabase()).auth.signOut({ scope: "local" });
 }
 
 /** Header entry: "登入" for visitors, the account page once signed in. */

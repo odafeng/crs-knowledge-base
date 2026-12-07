@@ -9,6 +9,7 @@ import {
   feedPath,
   newsEventPath,
   newsPath,
+  paperLead,
   paperPath,
   specialtyPath,
   updates,
@@ -154,8 +155,8 @@ const scholarly = (paper: Paper) =>
       }
     : undefined;
 
-const title = (paper: Paper) =>
-  `${paper.regimen}（${paper.journal} ${paper.year}）`;
+// Matches the paper page's h1 and <title> (#402).
+const title = (paper: Paper) => paperLead(paper).title;
 
 export function paperJsonLd(
   paper: Paper,
