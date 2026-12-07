@@ -70,6 +70,7 @@ TABLES = [
     "news_runs",
     "news_event_push_announcements",
     "surgeon_identity_fingerprints",
+    "corrections",
 ]
 VIEWS = [
     "public_papers",
@@ -79,6 +80,7 @@ VIEWS = [
     "public_news_events",
     "public_news_source_health",
     "admin_news_review_queue",
+    "corrections_public",
 ]
 CLIENT_ROLES = ["anon", "authenticated", "service_role"]
 
@@ -433,3 +435,125 @@ def test_paper_domains_enforces_single_primary_and_foreign_keys(cur: psycopg.Cur
             "insert into app.paper_domains (paper_id, domain_slug, is_primary, taxonomy_version, assigned_by)"
             " values ('keynote-177', 'endoscopy', true, '1.0', 'test')"
         )
+
+
+# --- corrections log (Q2 #397, ADR-0045) ---------------------------------------------------------------------------
+
+ADD_CORRECTION: LiteralString = (
+    "insert into app.corrections (target_kind, target_id, path, kind, summary, created_by)"
+    " values ('paper', 'keynote-177', '/papers/keynote-177/', 'corrected', '更正 HR 數字', %(admin)s) returning id"
+)
+
+
+@pytest.mark.parametrize("role", CLIENT_ROLES)
+@pytest.mark.parametrize("relation", ["corrections", "corrections_public"])
+def test_client_roles_cannot_write_corrections(cur: psycopg.Cursor, role: str, relation: str) -> None:
+    as_role(cur, role, account_id("author"))
+    with pytest.raises(errors.InsufficientPrivilege):
+        cur.execute(
+            sql.SQL(
+                "insert into app.{} (target_kind, target_id, kind, summary) values ('paper', 'x', 'corrected', 's')"
+            ).format(sql.Identifier(relation))
+        )
+
+
+@pytest.mark.parametrize("role", CLIENT_ROLES)
+def test_client_roles_cannot_look_up_correction_targets(cur: psycopg.Cursor, role: str) -> None:
+    as_role(cur, role)
+    with pytest.raises(errors.InsufficientPrivilege):
+        cur.execute("select app.correction_target_path('paper', 'keynote-177')")
+
+
+def test_corrections_public_is_security_invoker_and_carries_public_columns_only(cur: psycopg.Cursor) -> None:
+    cur.execute("select reloptions from pg_class where oid = 'app.corrections_public'::regclass")
+    assert cur.fetchone() == (["security_invoker=true"],)
+    as_role(cur, "guthub_api")
+    cur.execute("select * from app.corrections_public")
+    assert [c.name for c in cur.description or ()] == [
+        "id", "target_kind", "target_id", "path", "kind", "summary", "corrected_on"
+    ]  # fmt: skip
+
+
+def test_deleted_corrections_leave_the_public_view(cur: psycopg.Cursor) -> None:
+    as_role(cur, "guthub_api")
+    cur.execute(ADD_CORRECTION, {"admin": account_id("admin")})
+    kept = cur.fetchone()
+    cur.execute(ADD_CORRECTION, {"admin": account_id("admin")})
+    removed = cur.fetchone()
+    assert kept and removed
+    cur.execute(
+        "update app.corrections set deleted_at = now(), deleted_by = %s where id = %s",
+        (account_id("admin"), removed[0]),
+    )
+    cur.execute("select id from app.corrections_public")
+    assert cur.fetchall() == [kept]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "delete from app.corrections",  # removal is a soft delete
+        "update app.corrections set summary = 'rewritten'",
+        "update app.corrections set target_id = 'other'",
+        "update app.corrections set created_by = null",
+    ],
+)
+def test_guthub_api_can_only_soft_delete_corrections(cur: psycopg.Cursor, statement: LiteralString) -> None:
+    cur.execute(ADD_CORRECTION, {"admin": account_id("admin")})
+    as_role(cur, "guthub_api")
+    with pytest.raises(errors.InsufficientPrivilege):
+        cur.execute(statement)
+
+
+@pytest.mark.parametrize(
+    ("kind", "target", "expected"),
+    [
+        ("paper", "keynote-177", "/papers/keynote-177/"),
+        ("paper", "withdrawn-paper", "/papers/withdrawn-paper/"),  # withdrawn items can still be corrected
+        ("paper", "missing", None),
+        ("news", "keynote-177", None),  # the kind decides the table
+        ("event", "missing", None),
+        ("other", "keynote-177", None),
+    ],
+)
+def test_correction_target_path_sees_withdrawn_content(
+    cur: psycopg.Cursor, kind: str, target: str, expected: str | None
+) -> None:
+    as_role(cur, "guthub_api")
+    cur.execute("select app.correction_target_path(%s, %s)", (kind, target))
+    assert cur.fetchone() == (expected,)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "insert into app.corrections (target_kind, target_id, kind, summary) values ('topic', 'x', 'corrected', 's')",
+        "insert into app.corrections (target_kind, target_id, kind, summary) values ('paper', 'x', 'edited', 's')",
+        "insert into app.corrections (target_kind, target_id, kind, summary) values ('paper', 'x', 'corrected', '  ')",
+        "insert into app.corrections (target_kind, target_id, kind, summary)"
+        " values ('paper', 'x', 'corrected', repeat('字', 281))",
+        "insert into app.corrections (target_kind, target_id, kind, summary) values ('paper', '', 'corrected', 's')",
+        "insert into app.corrections (target_kind, target_id, path, kind, summary)"
+        " values ('paper', 'x', 'https://elsewhere.example/', 'corrected', 's')",
+    ],
+)
+def test_correction_constraints(cur: psycopg.Cursor, statement: LiteralString) -> None:
+    with pytest.raises(errors.CheckViolation):
+        cur.execute(statement)
+
+
+def test_a_correction_outlives_its_feedback_and_defaults_to_the_taiwan_date(cur: psycopg.Cursor) -> None:
+    cur.execute("insert into app.feedback (message) values ('HR 寫錯了') returning id")
+    feedback = cur.fetchone()
+    assert feedback
+    cur.execute(
+        "insert into app.corrections (target_kind, target_id, kind, summary, feedback_id)"
+        " values ('paper', 'keynote-177', 'corrected', '更正 HR', %s)"
+        " returning id, corrected_on = (now() at time zone 'Asia/Taipei')::date",
+        (feedback[0],),
+    )
+    row = cur.fetchone()
+    assert row and row[1] is True
+    cur.execute("delete from app.feedback where id = %s", (feedback[0],))
+    cur.execute("select feedback_id from app.corrections where id = %s", (row[0],))
+    assert cur.fetchone() == (None,)
