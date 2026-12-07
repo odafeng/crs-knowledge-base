@@ -1,13 +1,21 @@
 // Colorectal surgeon membership (H5 #127, ADR-0022). The application is checked by hand against the public registers,
-// or approved at once when the society's doctor map and a hospital mailbox both match (H10 #168); the API deletes its
-// details once it is decided or withdrawn.
+// or granted at once as a provisional membership (臨時會員) when the society's doctor map and a hospital mailbox both
+// match (H10 #168); the maintainer then confirms or revokes it. The API deletes the details once they are decided or
+// withdrawn.
 import { apiFetch } from "./auth";
 import { retryAfterOf } from "./comments";
 
 export type Membership = {
-  status: "none" | "pending" | "verified";
+  status: "none" | "pending" | "provisional" | "verified";
   since: string | null;
 };
+
+/** Full or provisional: either opens the forum. The API checks again on every request. */
+export function isMember(membership: Membership | null | undefined): boolean {
+  return (
+    membership?.status === "verified" || membership?.status === "provisional"
+  );
+}
 
 export type ApplicationForm = {
   realName: string;
@@ -55,11 +63,12 @@ export function submitMessage(
   }
 }
 
-/** What a 202 means: approved on the spot, or waiting for the maintainer. */
+/** What a 202 means: granted on the spot, or waiting for the maintainer. */
 export function acceptedMessage(membership: Membership): string {
-  return membership.status === "verified"
-    ? "已開通：學會醫師地圖有你的資料，而且你是用醫院信箱登入。現在可以進入論壇。"
-    : submitMessage(202, null);
+  if (membership.status === "provisional")
+    return "已開通臨時會員：學會醫師地圖有你的資料，而且你是用醫院信箱登入。現在就能進入論壇，管理者核對後轉為正式會員。";
+  if (membership.status === "verified") return "已開通，現在可以進入論壇。";
+  return submitMessage(202, null);
 }
 
 export async function loadMembership(
