@@ -50,6 +50,8 @@ type Admin = Annotated[User, Depends(require_admin)]
 WINDOW = timedelta(hours=24)
 HELD_ROUTES = frozenset({"classification_hold", "gate_hold"})
 ADMIN_PATH = "/admin/newsroom/"
+# The table also stores the reviewer 401 mail (reviewer_alerts.py), which this job neither evaluates nor retries.
+ALERT_IDS = ("inbox_unprocessed", "no_source_items", "no_events_published", "budget_stopped_twice", "gate_failures")
 
 
 # --- the list on /admin/newsroom/ -------------------------------------------------------------------------------------
@@ -282,7 +284,8 @@ def send_newsroom_alerts(
             today = {
                 r["alert_id"]: r["sent_at"]
                 for r in cur.execute(
-                    "select alert_id, sent_at from app.newsroom_alert_mail where day = %s", (day,)
+                    "select alert_id, sent_at from app.newsroom_alert_mail where day = %s and alert_id = any(%s)",
+                    (day, list(ALERT_IDS)),
                 ).fetchall()
             }
             # A mail stored today but not yet accepted is retried as stored, even if its alert no longer holds: Resend

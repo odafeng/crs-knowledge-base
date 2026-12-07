@@ -1,0 +1,376 @@
+"""Repeated 401s on the reviewer token route (ADR-0022) against the real database, connected as guthub_api: the rule,
+the once-a-day dedupe, what is stored, and the daily mail.
+
+Needs GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1. Mail goes to a local stand-in for Resend.
+"""
+
+import json
+import os
+import threading
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import quote
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg.rows import DictRow, dict_row
+from psycopg.types.json import Jsonb
+from pydantic import SecretStr
+
+from guthub_api.db import Conn
+from guthub_api.main import API_PREFIX, create_app
+from guthub_api.newsroom_admin import send_newsroom_alerts
+from guthub_api.reviewer_alerts import ALERT_ID, record_failure, record_success, send_reviewer_alerts
+from guthub_api.settings import Settings
+from guthub_api.surgeon_reviewer import ROUTE
+
+DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
+if not DB_URL:
+    if os.environ.get("GUTHUB_REQUIRE_DB") == "1":
+        raise RuntimeError("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    pytest.skip("GUTHUB_TEST_DATABASE_URL not set", allow_module_level=True)
+API_DB_URL = f"{DB_URL}{'&' if '?' in DB_URL else '?'}options={quote('-c role=guthub_api')}"
+QUEUE_URL = f"{API_PREFIX}{ROUTE}"
+CONFIGURED = "cfg-Lq8Zr3Wt6Yb1Nm4Vx7Kc0Hs5Df2Gj9Pa"
+PRESENTED = "GUESSED-zz9q-PRESENTED-TOKEN-0x5eed-do-not-store"
+AGENT = "Scanner/PRESENTED-HEADER-VALUE"
+ADDRESS = "203.0.113.77"
+KEY = "re_test_key"
+T0 = datetime(2026, 12, 8, 2, 0, tzinfo=UTC)  # 10:00 on 12-08 in Taipei
+MORNING = datetime(2026, 12, 8, 23, 30, tzinfo=UTC)  # 07:30 on 12-09 in Taipei, when the comment-digest job runs
+A, B = b"\xaa" * 32, b"\xbb" * 32
+
+
+def owner() -> psycopg.Connection[Any]:
+    assert DB_URL
+    return psycopg.connect(DB_URL, autocommit=True)
+
+
+def clean(conn: psycopg.Connection[Any]) -> None:
+    conn.execute("delete from app.reviewer_auth_failures")
+    conn.execute("delete from app.reviewer_auth_alerts")
+    conn.execute("delete from app.newsroom_alert_mail")
+
+
+@pytest.fixture(autouse=True)
+def empty() -> Iterator[None]:
+    with owner() as conn:
+        clean(conn)
+        yield
+        clean(conn)
+
+
+@pytest.fixture
+def api() -> Iterator[Conn]:
+    with psycopg.Connection[DictRow].connect(API_DB_URL, autocommit=True, row_factory=dict_row) as conn:
+        yield conn
+
+
+@pytest.fixture
+def admin() -> Iterator[str]:
+    uid = uuid.uuid4()
+    email = f"r-{uid}@example.test"
+    with owner() as conn:
+        conn.execute("insert into auth.users (id, email) values (%s, %s)", (uid, email))
+        conn.execute("insert into app.accounts (id, display_name, is_admin) values (%s, 'R', true)", (uid,))
+        yield email
+        conn.execute("delete from auth.users where id = %s", (uid,))
+
+
+@pytest.fixture
+def resend() -> Iterator[tuple[str, list[dict[str, Any]], list[int]]]:
+    requests: list[dict[str, Any]] = []
+    statuses: list[int] = []
+    accepted: dict[str, bytes] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
+            raw = self.rfile.read(int(self.headers["content-length"]))
+            key = self.headers.get("Idempotency-Key") or ""
+            requests.append({"key": key, "body": json.loads(raw)})
+            # Like Resend: a key it already accepted answers 409 when the body differs.
+            status = statuses.pop(0) if statuses else 409 if accepted.get(key, raw) != raw else 200
+            if status == 200:
+                accepted[key] = raw
+            self.send_response(status)
+            self.send_header("content-length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", requests, statuses
+    server.shutdown()
+
+
+def fail(api: Conn, source: bytes, *offsets: float, start: datetime = T0) -> list[bool]:
+    return [record_failure(api, source, start + timedelta(minutes=m))[1] for m in offsets]
+
+
+def alerts() -> list[tuple[Any, ...]]:
+    with owner() as conn:
+        return conn.execute(
+            "select source_hash, day, failures, first_at, last_at from app.reviewer_auth_alerts order by day, source_hash"
+        ).fetchall()
+
+
+# --- the rule ---------------------------------------------------------------------------------------------------------
+
+
+def test_four_401s_are_no_alert_and_the_fifth_within_fifteen_minutes_is(api: Conn) -> None:
+    assert fail(api, A, 0, 1, 2, 3) == [False] * 4
+    assert alerts() == []
+    assert fail(api, A, 4) == [True]
+    assert alerts() == [(A, date(2026, 12, 8), 5, T0, T0 + timedelta(minutes=4))]
+
+
+def test_five_401s_spread_over_more_than_fifteen_minutes_are_no_alert(api: Conn) -> None:
+    assert fail(api, A, 0, 5, 10, 15, 20) == [False] * 5
+    assert fail(api, B, 0, 4, 8, 12, 15.5) == [False] * 5
+    assert alerts() == []
+    with owner() as conn:
+        # Only the last five times are kept, however long the run.
+        assert conn.execute("select cardinality(recent), failures from app.reviewer_auth_failures where source_hash = %s",
+                            (A,)).fetchone() == (5, 5)  # fmt: skip
+
+
+def test_a_slow_start_does_not_hide_a_burst(api: Conn) -> None:
+    assert fail(api, A, 0, 14, 16, 17, 18) == [False] * 5  # 0..18 is more than 15 minutes
+    assert fail(api, A, 19) == [True]  # 14..19 is not
+    assert alerts()[0][2:] == (6, T0 + timedelta(minutes=14), T0 + timedelta(minutes=19))
+
+
+def test_an_accepted_token_resets_the_count(api: Conn) -> None:
+    fail(api, A, 0, 1, 2, 3)
+    record_success(api, A)
+    assert fail(api, A, 4, 5, 6, 7) == [False] * 4
+    assert alerts() == []
+    with owner() as conn:
+        assert conn.execute("select failures from app.reviewer_auth_failures").fetchall() == [(4,)]
+
+
+# --- once per source and Taiwan day -----------------------------------------------------------------------------------
+
+
+def test_a_source_is_alerted_at_most_once_per_taiwan_day(api: Conn) -> None:
+    assert fail(api, A, 0, 1, 2, 3, 4, 5, 6) == [False] * 4 + [True, False, False]
+    record_success(api, A)
+    assert fail(api, A, 180, 181, 182, 183, 184) == [False] * 5  # a second burst the same Taipei day
+    assert alerts() == [(A, date(2026, 12, 8), 7, T0, T0 + timedelta(minutes=184))]
+    # 23:58 on 12-08 and 00:02 on 12-09 in Taipei: a new day, a new alert.
+    late = datetime(2026, 12, 8, 15, 58, tzinfo=UTC)
+    assert fail(api, A, 0, 1, 2, 3, start=late) == [False] * 4
+    assert fail(api, A, 4, start=late) == [True]
+    assert [(row[0], row[1]) for row in alerts()] == [(A, date(2026, 12, 8)), (A, date(2026, 12, 9))]
+
+
+def test_different_sources_are_independent(api: Conn) -> None:
+    for minute in range(4):
+        fail(api, A, minute)
+        fail(api, B, minute)
+    record_success(api, B)
+    assert fail(api, A, 4) == [True]
+    assert fail(api, B, 4) == [False]
+    assert [row[0] for row in alerts()] == [A]
+
+
+# --- through the route, and what is stored ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    settings = Settings(
+        environment="test",
+        database_url=API_DB_URL,  # pyright: ignore[reportArgumentType]
+        surgeon_roster_url=None,
+        reviewer_token=SecretStr(CONFIGURED),
+    )
+    with TestClient(create_app(settings)) as test_client:
+        yield test_client
+
+
+def test_guesses_through_the_route_store_no_token_header_or_address(
+    client: TestClient, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    headers = {"Authorization": f"Bearer {PRESENTED}", "User-Agent": AGENT, "X-Forwarded-For": f"10.9.9.9, {ADDRESS}"}
+    for _ in range(6):
+        response = client.get(QUEUE_URL, headers=headers)
+        assert response.status_code == 401 and response.headers["WWW-Authenticate"] == "Bearer"
+    [(source, day, failures, *_)] = alerts()
+    assert len(source) == 32 and failures == 6 and day
+    base, requests, _ = resend
+    assert send_reviewer_alerts(API_DB_URL, KEY, base)["status"] == "sent"
+    [mail] = requests
+    assert f"source {source.hex()[:12]}: 401s=6 " in mail["body"]["text"] and admin in mail["body"]["to"]
+    assert source.hex() not in mail["body"]["text"]
+    with owner() as conn:
+        dumped = repr(conn.execute("select * from app.reviewer_auth_failures").fetchall())
+        dumped += repr(conn.execute("select * from app.reviewer_auth_alerts").fetchall())
+        dumped += repr(conn.execute("select * from app.newsroom_alert_mail").fetchall())
+    dumped += json.dumps(requests)
+    for value in (PRESENTED, CONFIGURED, AGENT, "Scanner", ADDRESS, "10.9.9.9"):
+        assert value not in dumped
+        assert value.encode() not in source
+    # An accepted token from the same source ends its count.
+    accepted = client.get(QUEUE_URL, headers={"Authorization": f"Bearer {CONFIGURED}", "X-Forwarded-For": ADDRESS})
+    assert accepted.status_code == 200, accepted.text
+    with owner() as conn:
+        assert conn.execute("select count(*) from app.reviewer_auth_failures").fetchone() == (0,)
+
+
+def test_the_tables_hold_only_hashes_times_and_counts() -> None:
+    with owner() as conn:
+        columns = conn.execute(
+            "select table_name, column_name from information_schema.columns where table_schema = 'app'"
+            " and table_name in ('reviewer_auth_failures', 'reviewer_auth_alerts') order by 1, 2"
+        ).fetchall()
+    assert columns == [
+        ("reviewer_auth_alerts", "created_at"),
+        ("reviewer_auth_alerts", "day"),
+        ("reviewer_auth_alerts", "failures"),
+        ("reviewer_auth_alerts", "first_at"),
+        ("reviewer_auth_alerts", "last_at"),
+        ("reviewer_auth_alerts", "mail_day"),
+        ("reviewer_auth_alerts", "source_hash"),
+        ("reviewer_auth_failures", "failures"),
+        ("reviewer_auth_failures", "recent"),
+        ("reviewer_auth_failures", "source_hash"),
+        ("reviewer_auth_failures", "updated_at"),
+    ]
+
+
+def test_a_source_must_be_a_32_byte_hash(api: Conn) -> None:
+    with pytest.raises(psycopg.errors.CheckViolation):
+        record_failure(api, ADDRESS.encode(), T0)
+
+
+# --- the daily mail ---------------------------------------------------------------------------------------------------
+
+
+def test_one_mail_a_day_lists_every_source_not_mailed_yet(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    base, requests, _ = resend
+    fail(api, A, 0, 1, 2, 3, 4)
+    fail(api, B, 0, 1, 2, 3, 4, 5, 6)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING) == {
+        "status": "sent",
+        "sources": 2,
+        "sent": ["2026-12-09"],
+        "failed": [],
+    }
+    [mail] = requests
+    assert mail["key"] == "reviewer-alert/2026-12-09"
+    lines = mail["body"]["text"].splitlines()
+    assert lines[0] == "alert: reviewer_auth_failures" and lines[3] == "sources: 2"
+    assert lines[5:] == [
+        "source aaaaaaaaaaaa: 401s=5 window=2026-12-08 10:00..2026-12-08 10:04 (Asia/Taipei)",
+        "source bbbbbbbbbbbb: 401s=7 window=2026-12-08 10:00..2026-12-08 10:06 (Asia/Taipei)",
+    ]
+    assert admin in mail["body"]["to"]
+    # A source due later the same day waits for tomorrow's mail; the day's mail is not sent twice.
+    fail(api, A, 0, 1, 2, 3, 4, start=MORNING)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(hours=1))["status"] == "nothing"
+    assert len(requests) == 1
+    result = send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(days=1))
+    assert result["status"] == "sent" and result["sources"] == 1
+    assert requests[-1]["key"] == "reviewer-alert/2026-12-10" and "sources: 1" in requests[-1]["body"]["text"]
+
+
+def test_a_failed_send_is_retried_with_the_stored_payload_and_key(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    base, requests, statuses = resend
+    fail(api, A, 0, 1, 2, 3, 4)
+    statuses.append(500)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING)["status"] == "failed"
+    fail(api, B, 0, 1, 2, 3, 4, start=MORNING)  # due after the mail was stored: not added to it
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(minutes=10))["status"] == "sent"
+    first, again = requests
+    assert first == again  # same key, same body: no Resend 409
+    # A mail never accepted is still retried on a later day, before that day's own mail.
+    with owner() as conn:
+        conn.execute("update app.newsroom_alert_mail set sent_at = null")
+    requests.clear()
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(days=1))["sent"] == [
+        "2026-12-09",
+        "2026-12-10",
+    ]
+    assert [r["key"] for r in requests] == ["reviewer-alert/2026-12-09", "reviewer-alert/2026-12-10"]
+    assert requests[0]["body"] == first["body"]
+
+
+def test_without_admins_nothing_is_stored(api: Conn, resend: tuple[str, list[dict[str, Any]], list[int]]) -> None:
+    base, requests, _ = resend
+    with owner() as conn:
+        if conn.execute("select count(*) from app.feedback_recipients()").fetchone() != (0,):
+            pytest.skip("other admin accounts exist in this database")
+    fail(api, A, 0, 1, 2, 3, 4)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING) == {"status": "no-recipients", "sources": 1}
+    assert requests == []
+    assert [row[0] for row in alerts()] == [A]
+
+
+def test_a_dry_run_sends_stores_and_prunes_nothing(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    base, requests, _ = resend
+    fail(api, A, 0, 1, 2, 3, 4)
+    fail(api, B, 0, start=T0 - timedelta(days=3))
+    assert send_reviewer_alerts(API_DB_URL, None, base, now=MORNING) == {"status": "dry-run", "sources": 1, "retry": 0}
+    assert requests == []
+    with owner() as conn:
+        assert conn.execute("select count(*) from app.newsroom_alert_mail").fetchone() == (0,)
+        assert conn.execute("select count(*) from app.reviewer_auth_failures").fetchone() == (2,)
+
+
+def test_old_rows_are_pruned(api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]) -> None:
+    base, _, _ = resend
+    fail(api, A, 0, 1, 2, 3, 4, start=MORNING - timedelta(days=40))  # an alert from 40 days ago
+    fail(api, A, 0, start=MORNING - timedelta(days=2))  # then untouched for two days: no streak left
+    fail(api, B, 0, start=MORNING - timedelta(hours=1))
+    send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING)
+    with owner() as conn:
+        assert conn.execute("select source_hash from app.reviewer_auth_failures").fetchall() == [(B,)]
+    assert alerts() == []
+
+
+def test_the_newsroom_job_never_retries_the_reviewer_mail(
+    resend: tuple[str, list[dict[str, Any]], list[int]],
+) -> None:
+    base, requests, _ = resend
+    payload = {"from": "x", "to": ["a@example.test"], "subject": "s", "text": "t", "html": "h"}
+    with owner() as conn:
+        conn.execute("delete from app.news_runs where stage = 'summary'")
+        conn.execute(
+            "insert into app.news_runs (stage, started_at, finished_at, status, summary)"
+            " values ('summary', %s, %s, 'ok', %s)",
+            (MORNING, MORNING, Jsonb({"sources_with_items": 1, "auto_publish": 0})),
+        )
+        conn.execute(
+            "insert into app.newsroom_alert_mail (alert_id, day, payload) values (%s, %s, %s)",
+            (ALERT_ID, date(2026, 12, 9), Jsonb(payload)),
+        )
+        try:
+            send_newsroom_alerts(API_DB_URL, "https://guthub.tw", KEY, base, now=MORNING)
+            assert [r for r in requests if r["key"].endswith(f"/{ALERT_ID}/2026-12-09")] == []
+            assert conn.execute(
+                "select sent_at from app.newsroom_alert_mail where alert_id = %s", (ALERT_ID,)
+            ).fetchone() == (None,)
+        finally:
+            conn.execute("delete from app.news_runs where stage = 'summary'")
+
+
+def test_an_unknown_alert_id_is_still_refused() -> None:
+    with owner() as conn, pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(
+            "insert into app.newsroom_alert_mail (alert_id, day, payload) values ('reviewer_other', %s, '{}')",
+            (date(2026, 12, 9),),
+        )

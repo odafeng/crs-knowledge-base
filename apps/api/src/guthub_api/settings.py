@@ -88,7 +88,8 @@ class Settings(BaseSettings):
     # environment (Secret Manager), never in the repo or a log; surrounding whitespace is ignored. Unset, blank or
     # shorter than REVIEWER_TOKEN_MIN_LENGTH (logged once, without the value): the route answers 404. Rotate every 90
     # days: add a new random Secret Manager version, redeploy, and the old token stops working at once, since only the
-    # value deployed is accepted.
+    # value deployed is accepted. It also keys the hash of a caller that keeps getting 401 (reviewer_alerts.py), so a
+    # rotation starts those counts again.
     reviewer_token: SecretStr | None = None
     # Natural-language search (H3 #125): the Voyage AI key (Secret Manager voyage-api-key). Unset: the endpoint
     # answers 503 and the site offers keyword search only.

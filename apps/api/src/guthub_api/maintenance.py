@@ -21,7 +21,8 @@ how many comments others published the day before on the papers they follow (gut
 GUTHUB_RESEND_API_KEY; --dry-run counts and previews without sending, --sample-to mails one made-up digest to the
 given address instead (to check the key) and touches no reader's data. The same run mails new home-page feedback to
 the admin accounts (guthub_api.feedback, G15 #350) and any Newsroom alert not mailed yet that day
-(guthub_api.newsroom_admin, ADR-0048).
+(guthub_api.newsroom_admin, ADR-0048), and any source that kept getting 401 on the reviewer token route
+(guthub_api.reviewer_alerts, ADR-0022).
 """
 
 import argparse
@@ -39,6 +40,7 @@ from guthub_api.digest import send_digests, send_sample
 from guthub_api.feedback import send_feedback_digest
 from guthub_api.line import Maintainer, broadcast_daily, deliver_weekly, line_day
 from guthub_api.newsroom_admin import send_newsroom_alerts
+from guthub_api.reviewer_alerts import send_reviewer_alerts
 from guthub_api.settings import Settings
 
 logger = logging.getLogger("guthub_api.maintenance")
@@ -136,7 +138,10 @@ def main(argv: list[str] | None = None) -> int:
             result["feedback"] = send_feedback_digest(url, settings.site_origin, api_key)
             # And about a stalled Newsroom or what its checks stopped (ADR-0048); never raises, counts only.
             result["newsroom"] = send_newsroom_alerts(url, settings.site_origin, api_key)
-            if "failed" in (result["feedback"]["status"], result["newsroom"]["status"]):
+            # And about a source that kept getting 401 on the reviewer token route (ADR-0022); hash prefixes only.
+            result["reviewer"] = send_reviewer_alerts(url, api_key)
+            parts = (result["feedback"]["status"], result["newsroom"]["status"], result["reviewer"]["status"])
+            if "failed" in parts:
                 result["status"] = "failed"
     elif args.job == "announce-news":
         if settings.vapid_private_key is None or not settings.vapid_subject:

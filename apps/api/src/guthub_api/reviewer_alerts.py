@@ -1,0 +1,267 @@
+"""Alert the admins when one source keeps getting 401 on the reviewer token route (ADR-0022, reviewer token).
+
+A source is the caller as Cloud Run saw it (semantic.client_key: the last X-Forwarded-For entry, IPv6 per /64), kept
+only as an HMAC-SHA256 under a key derived from the configured reviewer token. The route answers 401 only while that
+token is set, so the key exists whenever there is something to record, and no new secret is needed. The presented
+token, any part of it and the request headers are never stored, logged or mailed. Rotating the token (every 90 days)
+changes the key: a streak that spans the redeploy starts again under the new hash, and that source can be alerted once
+more on the day of the rotation.
+
+The rule: an alert is due when a source's last five 401s, with no accepted token from it in between, all fall within
+15 minutes (the newest at most 15 minutes after the oldest of the five). An accepted token deletes the source's row,
+so its count starts again. Each source is alerted at most once per Taiwan day (app.reviewer_auth_alerts).
+
+Recording happens in the request, after the 401 is decided and without changing it: a database error is logged by
+its exception type only, and the 401 goes out as before. The API does not send the mail. The daily comment-digest job
+(maintenance.py) mails every alert not mailed yet to the admin accounts, at most one mail per Taiwan day, with the
+stored-payload pattern of the Newsroom alerts (app.newsroom_alert_mail, alert id reviewer_auth_failures): the mail is
+stored before it is sent and every retry sends that payload. So the alert is not immediate; it comes with the 07:30
+mail, and nothing is sent where that job is off (COMMENT_DIGEST_ENABLED). A mail carries the alert id, the threshold,
+and per source its 12-character hash prefix, its count of consecutive 401s and the window. Logs carry numbers and the
+hash prefix only.
+"""
+
+import hashlib
+import hmac
+import html
+import logging
+from datetime import UTC, date, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+import psycopg
+from fastapi import Request
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from guthub_api.daily import TAIPEI
+from guthub_api.db import Conn
+from guthub_api.digest import RESEND_API, SENDER, _send
+from guthub_api.semantic import client_key
+
+if TYPE_CHECKING:
+    from psycopg_pool import ConnectionPool
+
+logger = logging.getLogger("guthub_api.reviewer_alerts")
+
+ALERT_ID = "reviewer_auth_failures"
+ROUTE = "GET /api/v1/admin/surgeon-reviewer/queue"
+THRESHOLD = 5
+WINDOW = timedelta(minutes=15)
+PREFIX = 12  # hex characters of the source hash shown in a mail or a log line
+KEEP_SOURCES = timedelta(days=1)  # a source untouched this long has no streak left to finish
+KEEP_ALERTS = timedelta(days=30)
+RETRY_DAYS = 7  # an unsent mail is retried as stored for this many days
+LISTED = 20  # sources listed in one mail; the rest are counted
+POOL_TIMEOUT = 2.0  # seconds a 401 waits for a connection to record itself
+CONTEXT = b"guthub/reviewer-401-source/v1"
+
+
+def source_key(configured_token: str) -> bytes:
+    """The HMAC key for sources: derived from the configured token under its own label, so the token itself is never
+    the key of anything stored."""
+    return hmac.new(configured_token.encode(), CONTEXT, hashlib.sha256).digest()
+
+
+def source_hash(key: bytes, request: Request) -> bytes:
+    return hmac.new(key, client_key(request).encode(), hashlib.sha256).digest()
+
+
+def prefix(source: bytes) -> str:
+    return source.hex()[:PREFIX]
+
+
+def due(recent: list[datetime]) -> bool:
+    """Whether the last THRESHOLD 401s of a streak fall within WINDOW. Order does not matter: two instances' clocks
+    may disagree by a little."""
+    last = recent[-THRESHOLD:]
+    return len(last) == THRESHOLD and max(last) - min(last) <= WINDOW
+
+
+# One statement, so 401s from the same source on different instances cannot lose each other: the row keeps the times
+# of the last five.
+FAIL = (
+    "insert into app.reviewer_auth_failures as f (source_hash, recent, failures, updated_at)"
+    " values (%(source)s, array[%(now)s::timestamptz], 1, %(now)s)"
+    " on conflict (source_hash) do update set"
+    " recent = (array_append(f.recent, %(now)s::timestamptz))[greatest(1, cardinality(f.recent) - 3):],"
+    " failures = f.failures + 1, updated_at = %(now)s"
+    " returning recent, failures"
+)
+ALERT = (
+    "insert into app.reviewer_auth_alerts as a (source_hash, day, failures, first_at, last_at)"
+    " values (%(source)s, %(day)s, %(failures)s, %(first)s, %(last)s)"
+    " on conflict (source_hash, day) do update set"
+    " failures = greatest(a.failures, excluded.failures), last_at = greatest(a.last_at, excluded.last_at)"
+    " returning (xmax = 0) as inserted"
+)
+
+
+def record_failure(conn: Conn, source: bytes, now: datetime) -> tuple[int, bool]:
+    """Count one 401 from `source` at `now`. Returns its consecutive 401s and whether this one made the day's alert."""
+    with conn.transaction():
+        row = conn.execute(FAIL, {"source": source, "now": now}).fetchone()
+        assert row is not None
+        recent: list[datetime] = row["recent"]
+        if not due(recent):
+            return row["failures"], False
+        window = recent[-THRESHOLD:]
+        alert = conn.execute(
+            ALERT,
+            {
+                "source": source,
+                "day": now.astimezone(TAIPEI).date(),
+                "failures": row["failures"],
+                "first": min(window),
+                "last": max(window),
+            },
+        ).fetchone()
+        return row["failures"], bool(alert and alert["inserted"])
+
+
+def record_success(conn: Conn, source: bytes) -> None:
+    """An accepted token ends the source's streak."""
+    conn.execute("delete from app.reviewer_auth_failures where source_hash = %s", (source,))
+
+
+def _record(request: Request, status: int) -> None:
+    pool: ConnectionPool[Conn] | None = request.app.state.pool
+    token = request.app.state.settings.reviewer_token
+    if pool is None or token is None:
+        return
+    try:
+        source = source_hash(source_key(token.get_secret_value().strip()), request)
+        with pool.connection(timeout=POOL_TIMEOUT) as conn:
+            if status != 401:
+                record_success(conn, source)
+                return
+            failures, alerted = record_failure(conn, source, datetime.now(UTC))
+        if alerted:
+            logger.warning("reviewer 401 alert due source=%s failures=%d", prefix(source), failures)
+    except Exception as error:
+        # Never the request or the token: the exception's type only. The response is decided already.
+        logger.warning("reviewer 401 count not recorded status=%d error=%s", status, type(error).__name__)
+
+
+def refused(request: Request) -> None:
+    """Count a 401 on the reviewer route. Never raises."""
+    _record(request, 401)
+
+
+def accepted(request: Request) -> None:
+    """Reset the source's count after an accepted token. Never raises."""
+    _record(request, 200)
+
+
+# --- the daily mail ---------------------------------------------------------------------------------------------------
+
+
+def _taipei(at: datetime) -> str:
+    return at.astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M")
+
+
+def render(alerts: list[dict[str, Any]], to: list[str]) -> dict[str, Any]:
+    """The alert id, the rule, and per source its hash prefix, consecutive 401s and window. Nothing else."""
+    lines = [
+        f"alert: {ALERT_ID}",
+        f"route: {ROUTE}",
+        f"threshold: {THRESHOLD} consecutive 401s within {int(WINDOW.total_seconds()) // 60} minutes",
+        f"sources: {len(alerts)}",
+        "",
+    ]
+    for a in alerts[:LISTED]:
+        lines.append(
+            f"source {prefix(bytes(a['source_hash']))}: 401s={a['failures']}"
+            f" window={_taipei(a['first_at'])}..{_taipei(a['last_at'])} (Asia/Taipei)"
+        )
+    if len(alerts) > LISTED:
+        lines.append(f"and {len(alerts) - LISTED} more sources")
+    text = "\n".join(lines)
+    return {
+        "from": SENDER,
+        "to": to,
+        "subject": f"GutHub｜審核 token 連續 401 警示 {ALERT_ID}",
+        "text": text,
+        "html": f"<pre>{html.escape(text)}</pre>",
+    }
+
+
+def send_reviewer_alerts(
+    url: str, api_key: str | None, base: str = RESEND_API, now: datetime | None = None
+) -> dict[str, Any]:
+    """Mail the alerts not mailed yet, as one mail per Taiwan day, to the admin accounts, and retry a stored mail not
+    yet accepted. Without a key it is a dry run that sends, records and prunes nothing. Never raises: a failure is
+    reported by the exception's type only."""
+    now = now or datetime.now(UTC)
+    day: date = now.astimezone(TAIPEI).date()
+    try:
+        with psycopg.connect(url, autocommit=True) as conn:
+            cur = conn.cursor(row_factory=dict_row)
+            if api_key is not None:
+                cur.execute("delete from app.reviewer_auth_failures where updated_at < %s", (now - KEEP_SOURCES,))
+                cur.execute("delete from app.reviewer_auth_alerts where day < %s", (day - KEEP_ALERTS,))
+            stored = cur.execute(
+                "select day, sent_at from app.newsroom_alert_mail where alert_id = %s and day >= %s order by day",
+                (ALERT_ID, day - timedelta(days=RETRY_DAYS)),
+            ).fetchall()
+            retry: list[date] = [r["day"] for r in stored if r["sent_at"] is None]
+            # One mail a day: once today's is stored, alerts due later wait for tomorrow's.
+            pending = (
+                []
+                if any(r["day"] == day for r in stored)
+                else cur.execute(
+                    "select source_hash, day, failures, first_at, last_at from app.reviewer_auth_alerts"
+                    " where mail_day is null order by first_at, source_hash"
+                ).fetchall()
+            )
+            if not retry and not pending:
+                return {"status": "nothing"}
+            if api_key is None:
+                return {"status": "dry-run", "sources": len(pending), "retry": len(retry)}
+            if pending:
+                recipients = [r["email"] for r in cur.execute("select email from app.feedback_recipients()").fetchall()]
+                if not recipients and not retry:
+                    return {"status": "no-recipients", "sources": len(pending)}
+                if recipients:
+                    with conn.transaction():
+                        stored_today = cur.execute(
+                            "insert into app.newsroom_alert_mail (alert_id, day, payload) values (%s, %s, %s)"
+                            " on conflict do nothing returning day",
+                            (ALERT_ID, day, Jsonb(render(pending, recipients))),
+                        ).fetchone()
+                        if stored_today is not None:
+                            cur.execute(
+                                "update app.reviewer_auth_alerts a set mail_day = %s"
+                                " from unnest(%s::bytea[], %s::date[]) as p(source_hash, day)"
+                                " where a.source_hash = p.source_hash and a.day = p.day and a.mail_day is null",
+                                (day, [r["source_hash"] for r in pending], [r["day"] for r in pending]),
+                            )
+                            retry.append(day)
+            sent: list[str] = []
+            failed: list[str] = []
+            for mail_day in retry:
+                # Always send what the table holds, the first time too, so every attempt carries the same body.
+                row = cur.execute(
+                    "select payload, sent_at from app.newsroom_alert_mail where alert_id = %s and day = %s",
+                    (ALERT_ID, mail_day),
+                ).fetchone()
+                if row is None or row["sent_at"] is not None:
+                    continue
+                try:
+                    status = _send(base, api_key, f"reviewer-alert/{mail_day}", row["payload"])
+                except Exception as error:
+                    logger.warning("reviewer alert mail failed error=%s", type(error).__name__)
+                    failed.append(mail_day.isoformat())
+                    continue
+                if status != 200:
+                    logger.warning("reviewer alert mail not sent status=%d", status)
+                    failed.append(mail_day.isoformat())
+                    continue
+                cur.execute(
+                    "update app.newsroom_alert_mail set sent_at = now() where alert_id = %s and day = %s",
+                    (ALERT_ID, mail_day),
+                )
+                sent.append(mail_day.isoformat())
+            return {"status": "failed" if failed else "sent", "sources": len(pending), "sent": sent, "failed": failed}
+    except Exception as error:
+        logger.warning("reviewer alerts not evaluated error=%s", type(error).__name__)
+        return {"status": "failed", "error": type(error).__name__}
