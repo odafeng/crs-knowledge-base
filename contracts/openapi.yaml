@@ -2706,7 +2706,10 @@ components:
               kind: {type: string, enum: [regulatory, news, paper]}
               title: {type: string}
               conclusion: {type: string, description: An entry's existing bottom line.}
-              url: {type: string, description: Path on the site.}
+              url:
+                type: string
+                pattern: '^(?!.*//)/[A-Za-z0-9._~/-]*$'
+                description: Path on the site; the web client's SITE_PATH check (apps/web/src/lib/safe-href.ts) uses the same pattern.
               date: {type: string, format: date}
     DailyBrief:
       type: object

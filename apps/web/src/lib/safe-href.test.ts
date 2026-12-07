@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { safeExternalUrl, safeSitePath, SITE_PATH } from "./safe-href";
 
@@ -40,6 +41,15 @@ describe("safeSitePath", () => {
 
   it.each([null, undefined, 42, {}])("rejects the non-string %j", (value) => {
     expect(safeSitePath(value)).toBeNull();
+  });
+  it("matches the DailyPick.url pattern in the API contract", () => {
+    const spec = readFileSync(
+      new URL("../../../../contracts/openapi.yaml", import.meta.url),
+      "utf8",
+    );
+    const dailyPick = spec.slice(spec.indexOf("\n    DailyPick:"));
+    const pattern = /\n {16}pattern: '([^']+)'/.exec(dailyPick)?.[1];
+    expect(pattern && new RegExp(pattern).source).toBe(SITE_PATH.source);
   });
 });
 

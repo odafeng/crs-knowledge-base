@@ -213,3 +213,18 @@ def test_open_writes_have_no_maintenance_answer() -> None:
     # Without a Supabase URL a signed-in endpoint is unavailable, but that outage carries no Retry-After.
     response = TestClient(create_app(Settings(environment="test"))).put(f"{API_PREFIX}/me")
     assert "retry-after" not in response.headers
+
+
+@pytest.mark.parametrize("url", ["/news/x/", "/papers/concur/", "/news/events/2026-12-05-abc/"])
+def test_daily_pick_url_accepts_the_site_paths_daily_builds(url: str) -> None:
+    pick = {"kind": "news", "title": "t", "conclusion": "c", "url": url, "date": "2026-12-08"}
+    schema("DailyPick").validate({"date": "2026-12-08", "pick": pick})
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["//evil.example/", "/\\evil", "/%2F%2Fevil/", "javascript:alert(1)", "https://evil.example/", " /news/x/", ""],
+)
+def test_daily_pick_url_rejects_anything_but_a_site_path(url: str) -> None:
+    pick = {"kind": "news", "title": "t", "conclusion": "c", "url": url, "date": "2026-12-08"}
+    assert not schema("DailyPick").is_valid({"date": "2026-12-08", "pick": pick})

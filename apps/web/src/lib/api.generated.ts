@@ -1945,7 +1945,7 @@ export interface components {
                 title: string;
                 /** @description An entry's existing bottom line. */
                 conclusion: string;
-                /** @description Path on the site. */
+                /** @description Path on the site; the web client's SITE_PATH check (apps/web/src/lib/safe-href.ts) uses the same pattern. */
                 url: string;
                 /** Format: date */
                 date: string;
