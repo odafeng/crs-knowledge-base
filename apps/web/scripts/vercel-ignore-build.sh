@@ -1,8 +1,8 @@
 #!/bin/sh
 # Vercel Ignored Build Step for the web app (apps/web).
 #
-# Vercel runs this from the project's Root Directory (the repository root or apps/web) through
-# "ignoreCommand" in vercel.json. Exit codes are Vercel's convention, not the Unix one:
+# Vercel runs this from the project's Root Directory (apps/web for both guthub and guthub-prod)
+# through "ignoreCommand" in apps/web/vercel.json. Exit codes are Vercel's convention, not the Unix one:
 #   exit 1 -> continue and build
 #   exit 0 -> skip the build (deployment ends as "Canceled by Ignored Build Step")
 #
@@ -35,8 +35,18 @@ say() {
 WATCH_PATHS="apps/web contracts/openapi.yaml contracts/taxonomy.json contracts/search-terms.json apps/web/vercel.json"
 
 # 1. guthub-prod: keep skipping preview deployments.
+# VERCEL_PROJECT_NAME needs system environment variables to be exposed; when it is absent, fall
+# back to VERCEL_PROJECT_ID (the guthub-prod project id, not a secret). Production deployments
+# (VERCEL_ENV=production) are never skipped here.
+GUTHUB_PROD_PROJECT_ID="prj_s11e4DO9oDypv6QDphBZ2bnXwMb4"
 project="${VERCEL_PROJECT_NAME:-}"
-if [ "$project" = "guthub-prod" ] && [ "${VERCEL_ENV:-}" = "preview" ]; then
+is_guthub_prod=0
+if [ -n "$project" ]; then
+  [ "$project" = "guthub-prod" ] && is_guthub_prod=1
+elif [ "${VERCEL_PROJECT_ID:-}" = "$GUTHUB_PROD_PROJECT_ID" ]; then
+  is_guthub_prod=1
+fi
+if [ "$is_guthub_prod" = "1" ] && [ "${VERCEL_ENV:-}" = "preview" ]; then
   say "guthub-prod preview deployment; skipping (production-only project)."
   exit $SKIP
 fi
@@ -55,25 +65,23 @@ is_commit() {
   git cat-file -e "$1^{commit}" 2>/dev/null
 }
 
-# 3. Base commit: the last successful deployment on this branch, else HEAD^.
+# 3. Base commit: the last successful deployment on this branch. There is no HEAD^ fallback:
+# VERCEL_GIT_PREVIOUS_SHA is empty on a branch's first deployment, and one push can carry several
+# commits, so HEAD^..HEAD could miss earlier web changes. No known base -> build.
 base="${VERCEL_GIT_PREVIOUS_SHA:-}"
-if [ -n "$base" ]; then
-  if ! is_commit "$base"; then
-    # Vercel clones with --depth=10; try to fetch the missing base commit.
-    say "previous deployment $base not in clone; fetching."
-    git fetch --quiet --no-tags --depth=100 origin "$base" >/dev/null 2>&1 ||
-      git fetch --quiet --no-tags --deepen=100 origin >/dev/null 2>&1 || true
-  fi
-  if ! is_commit "$base"; then
-    say "previous deployment $base unreachable; building."
-    exit $BUILD
-  fi
-else
-  base=$(git rev-parse --verify --quiet 'HEAD^') || base=""
-  if [ -z "$base" ]; then
-    say "no previous deployment SHA and no parent commit; building."
-    exit $BUILD
-  fi
+if [ -z "$base" ]; then
+  say "no previous deployment SHA; building."
+  exit $BUILD
+fi
+if ! is_commit "$base"; then
+  # Vercel clones with --depth=10; try to fetch the missing base commit.
+  say "previous deployment $base not in clone; fetching."
+  git fetch --quiet --no-tags --depth=100 origin "$base" >/dev/null 2>&1 ||
+    git fetch --quiet --no-tags --deepen=100 origin >/dev/null 2>&1 || true
+fi
+if ! is_commit "$base"; then
+  say "previous deployment $base unreachable; building."
+  exit $BUILD
 fi
 
 # 4. Compare.

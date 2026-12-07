@@ -150,14 +150,14 @@ gcloud iam workload-identity-pools providers update-oidc github-oidc --project=g
 
 2026-12-08 05:07（台北）起，Vercel `guthub-prod` 被每日部署上限擋住（"Deployment rate limited — retry in 24 hours"）；在那之前，只改後端、ADR 或 migration 的 `main` push 也會讓兩個 Vercel 專案各建置一次。
 
-- 規則：`apps/web/vercel.json` 的 `ignoreCommand` 呼叫 `apps/web/scripts/vercel-ignore-build.sh`。Vercel bot 在 PR 留言裡的資料顯示，`guthub` 和 `guthub-prod` 的 Root Directory 都是 `apps/web`，所以設定檔放在 `apps/web/vercel.json`；`ignoreCommand` 用 `$(git rev-parse --show-toplevel)` 找腳本。腳本比較同一分支上一次成功部署的 commit（`$VERCEL_GIT_PREVIOUS_SHA`，沒有時用 `HEAD^`）和 `HEAD`，只有下列路徑有變動才建置（exit 1），否則略過（exit 0）：
+- 規則：`apps/web/vercel.json` 的 `ignoreCommand` 呼叫 `apps/web/scripts/vercel-ignore-build.sh`。Vercel bot 在 PR 留言裡的資料顯示，`guthub` 和 `guthub-prod` 的 Root Directory 都是 `apps/web`，所以設定檔放在 `apps/web/vercel.json`；`ignoreCommand` 用 `$(git rev-parse --show-toplevel)` 找腳本。腳本比較同一分支上一次成功部署的 commit（`$VERCEL_GIT_PREVIOUS_SHA`）和 `HEAD`，只有下列路徑有變動才建置（exit 1），否則略過（exit 0）：
   - `apps/web/`（含 `package.json`、`package-lock.json`、`.nvmrc`）
   - `contracts/openapi.yaml`、`contracts/taxonomy.json`、`contracts/search-terms.json`（前端產生檔的來源）
   - `apps/web/vercel.json`
-- 失敗時照樣建置：找不到上一次部署的 SHA（例如淺層 clone 且抓不到），或 `git diff` 出錯，一律建置。
-- `guthub-prod` 原本在 dashboard 就會取消所有預覽部署（PR 分支上的狀態是 "Canceled by Ignored Build Step"）。`ignoreCommand` 會蓋掉 dashboard 的 Ignored Build Step，所以腳本保留這條規則：`VERCEL_PROJECT_NAME=guthub-prod` 且 `VERCEL_ENV=preview` 時略過。測試站 `guthub` 的 PR 預覽照舊，只是也套用上面的路徑規則。
+- 失敗時照樣建置：`$VERCEL_GIT_PREVIOUS_SHA` 是空的（分支第一次部署，或系統環境變數沒有開放），或找不到這個 SHA（例如淺層 clone 且抓不到），或 `git diff` 出錯，一律建置。腳本不會退回 `HEAD^`，因為一次 push 可能有多個 commit，只比最後一個會漏掉前面的前端變動。
+- `guthub-prod` 原本在 dashboard 就會取消所有預覽部署（PR 分支上的狀態是 "Canceled by Ignored Build Step"）。`ignoreCommand` 會蓋掉 dashboard 的 Ignored Build Step，所以腳本保留這條規則：判斷是 guthub-prod（`VERCEL_PROJECT_NAME=guthub-prod`；沒有這個變數時改看 `VERCEL_PROJECT_ID=prj_s11e4DO9oDypv6QDphBZ2bnXwMb4`）且 `VERCEL_ENV=preview` 時略過。測試站 `guthub` 的 PR 預覽照舊，只是也套用上面的路徑規則。
 - 注意：Vercel 文件寫明 Ignored Build Step 取消的建置仍計入部署額度與同時建置數。這個腳本省的是建置時間和排隊，不保證能避開每日部署上限；要確認是否計入，需在額度恢復後看 Vercel 的用量。
-- 本機測試：`VERCEL_GIT_PREVIOUS_SHA=<sha> sh apps/web/scripts/vercel-ignore-build.sh; echo $?`（1 建置，0 略過）。
+- 本機測試：`sh apps/web/scripts/vercel-ignore-build.test.sh`（dash 和 bash 都可以），會建立暫存 git repo 測各種情況，全部通過時 exit 0。單一情況：`VERCEL_GIT_PREVIOUS_SHA=<sha> sh apps/web/scripts/vercel-ignore-build.sh; echo $?`（1 建置，0 略過）。
 
 ## Rollback
 
