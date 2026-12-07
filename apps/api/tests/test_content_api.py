@@ -634,3 +634,82 @@ def test_daily_brief_returns_published_events_only_and_empty_on_quiet_days(clien
             assert [e["id"] for e in body["events"]] == [pub_id]
         finally:
             conn.execute("delete from app.news_events where id = any(%s)", ([pub_id, draft_id],))
+
+
+def test_hidden_news_events_leave_every_public_read(client: TestClient) -> None:
+    """ADR-0049: a hidden event is still published in the table but absent from the list (and so the web list,
+    sitemap, feeds and search.json built from it), its page, search, the daily brief and the daily pick."""
+    assert DB_URL
+    shown_id, hidden_id = "n48-shown-event", "n48-hidden-event"
+    shown_day, hidden_day = "2033-05-01", "2033-05-03"
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            for eid, day, hidden in ((shown_id, shown_day, False), (hidden_id, hidden_day, True)):
+                conn.execute(
+                    "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier,"
+                    " status, review_status, published_at, hidden_at)"
+                    " values (%s, %s, 'regulatory', 'taiwan', 'approved', 'low', 'published', 'auto', %s,"
+                    " case when %s then now() end)",
+                    (eid, f"dedup-{eid}", day, hidden),
+                )
+                rev = conn.execute(
+                    "insert into app.news_revisions (event_id, revision_number, headline, what_happened,"
+                    " why_it_matters, clinical_relevance, evidence_limitations, created_by)"
+                    " values (%s, 1, %s, '重複事件測試', '測試', '測試', '測試', 'test') returning id",
+                    (eid, f"隱藏測試事件 {eid}"),
+                ).fetchone()
+                assert rev is not None
+                conn.execute("update app.news_events set current_revision_id = %s where id = %s", (rev[0], eid))
+
+            listed = {e["id"] for e in all_pages(client, "/news-events", limit=50)}
+            assert shown_id in listed and hidden_id not in listed
+            assert client.get(f"{API_PREFIX}/news-events/{shown_id}").status_code == 200
+            assert client.get(f"{API_PREFIX}/news-events/{hidden_id}").status_code == 404
+            assert all(h["id"] != hidden_id for h in all_pages(client, "/search", q=f"隱藏測試事件 {hidden_id}"))
+
+            assert get(client, "/daily-brief", date=hidden_day)["events"] == []
+            assert [e["id"] for e in get(client, "/daily-brief", date=shown_day)["events"]] == [shown_id]
+            assert get(client, "/daily-pick", date=hidden_day)["pick"] is None
+            # The latest day with something public is the shown event's, not the later hidden one's.
+            recent = get(client, "/daily-pick", date="2033-05-04", recent="true")["pick"]
+            assert recent["date"] == shown_day and recent["url"] == f"/news/events/{shown_id}/"
+        finally:
+            conn.execute("delete from app.news_events where id = any(%s)", ([shown_id, hidden_id],))
+
+
+def test_a_held_duplicate_event_stays_out_of_every_public_read(client: TestClient) -> None:
+    """ADR-0049: the duplicate check writes the event it held as pending_review, so a maintainer can see it in
+    /admin/news-events. app.public_news_events is published-only, so it reaches no public endpoint."""
+    assert DB_URL
+    shown_id, held_id = "n48b-shown-event", "n48b-held-event"
+    day = "2034-07-02"
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            for eid, status, reason in (
+                (shown_id, "published", None),
+                (held_id, "pending_review", "ambiguous_duplicate"),
+            ):
+                conn.execute(
+                    "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier,"
+                    " status, review_status, published_at, hold_reason)"
+                    " values (%s, %s, 'regulatory', 'taiwan', 'approved', 'low', %s, 'auto', %s, %s)",
+                    (eid, f"dedup-{eid}", status, day, reason),
+                )
+                rev = conn.execute(
+                    "insert into app.news_revisions (event_id, revision_number, headline, what_happened,"
+                    " why_it_matters, clinical_relevance, evidence_limitations, created_by)"
+                    " values (%s, 1, %s, '重複事件測試', '測試', '測試', '測試', 'test') returning id",
+                    (eid, f"待看測試事件 {eid}"),
+                ).fetchone()
+                assert rev is not None
+                conn.execute("update app.news_events set current_revision_id = %s where id = %s", (rev[0], eid))
+
+            listed = {e["id"] for e in all_pages(client, "/news-events", limit=50)}
+            assert shown_id in listed and held_id not in listed
+            assert client.get(f"{API_PREFIX}/news-events/{held_id}").status_code == 404
+            assert all(h["id"] != held_id for h in all_pages(client, "/search", q=f"待看測試事件 {held_id}"))
+            assert [e["id"] for e in get(client, "/daily-brief", date=day)["events"]] == [shown_id]
+            pick = get(client, "/daily-pick", date=day)["pick"]
+            assert pick is not None and pick["url"] == f"/news/events/{shown_id}/"
+        finally:
+            conn.execute("delete from app.news_events where id = any(%s)", ([shown_id, held_id],))

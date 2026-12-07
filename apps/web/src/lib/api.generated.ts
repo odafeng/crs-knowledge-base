@@ -522,6 +522,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/news-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Newsroom events held for a human to look at (status pending_review), newest first, with the reason code each was held for (ADR-0049).
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. Read-only: there is no approve or reject action (ADR-0034), and a pending_review event is never public, since app.public_news_events is published-only. At most 100 items.
+         */
+        get: operations["listPendingNewsEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me/surgeon": {
         parameters: {
             query?: never;
@@ -1951,6 +1971,26 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        PendingNewsEvent: {
+            id: string;
+            /** @enum {string} */
+            status: "pending_review";
+            /**
+             * @description Why the pre-publish duplicate check held it; null for an event held for another reason.
+             * @enum {string|null}
+             */
+            holdReason: "duplicate_story_key" | "duplicate_drug_event_type" | "ambiguous_duplicate" | null;
+            category: string;
+            /** @enum {string} */
+            riskTier: "low" | "medium" | "high" | "reject";
+            publishedAt: string;
+            createdAt: string;
+            headline: string;
+            primaryDomain: string | null;
+            sources: {
+                [key: string]: unknown;
+            }[];
+        };
         ContentRequestQueued: {
             id: number;
             started: boolean;
@@ -3377,6 +3417,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ContentRequestQueued"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listPendingNewsEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["PendingNewsEvent"][];
+                    };
                 };
             };
             401: components["responses"]["Unauthorized"];

@@ -127,8 +127,8 @@ def test_news_events_can_only_be_withdrawn_or_revised(
     admin: uuid.UUID,
     started: list[str],
 ) -> None:
-    # The event gate approves Newsroom events (ADR-0034): the admin queue and approve/reject are gone.
-    assert client.get(f"{API_PREFIX}/admin/news-events", headers=bearer(admin)).status_code == 404
+    # The event gate approves Newsroom events (ADR-0034): approve and reject are gone and stay gone. The admin
+    # queue is back as a read-only list (ADR-0049, test_pending_news_events_* below), with no action of its own.
     for action in ("approve", "reject"):
         refused = client.post(
             URL, headers=bearer(admin), json={"action": action, "kind": "news_event", "target": "azur1"}
@@ -147,3 +147,62 @@ def test_news_events_can_only_be_withdrawn_or_revised(
     assert ok.status_code == 202
     assert started == [JOB]
     assert rows("azur1") == [("withdraw", "news_event", admin, None)]
+
+
+# --- the read-only queue of held Newsroom events (ADR-0049) ---------------------------------------------------------
+
+QUEUE = f"{API_PREFIX}/admin/news-events"
+HELD_ID = "n48-held-event"
+PUBLISHED_ID = "n48-published-event"
+
+
+@pytest.fixture
+def held_events() -> Iterator[None]:
+    """One duplicate held for review and one published event, as a pipeline run would leave them."""
+    assert DB_URL
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            for eid, status, reason in (
+                (HELD_ID, "pending_review", "duplicate_story_key"),
+                (PUBLISHED_ID, "published", None),
+            ):
+                conn.execute(
+                    "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier,"
+                    " status, review_status, published_at, hold_reason)"
+                    " values (%s, %s, 'regulatory', 'taiwan', 'approved', 'low', %s, 'auto', '2033-06-01', %s)",
+                    (eid, f"dedup-{eid}", status, reason),
+                )
+                rev = conn.execute(
+                    "insert into app.news_revisions (event_id, revision_number, headline, what_happened,"
+                    " why_it_matters, clinical_relevance, evidence_limitations, created_by)"
+                    " values (%s, 1, %s, '重複事件測試', '測試', '測試', '測試', 'test') returning id",
+                    (eid, f"待看事件 {eid}"),
+                ).fetchone()
+                assert rev is not None
+                conn.execute("update app.news_events set current_revision_id = %s where id = %s", (rev[0], eid))
+            yield
+        finally:
+            conn.execute("delete from app.news_events where id = any(%s)", ([HELD_ID, PUBLISHED_ID],))
+
+
+def test_pending_news_events_are_listed_with_their_reason_code(
+    client: TestClient, admin: uuid.UUID, held_events: None
+) -> None:
+    response = client.get(QUEUE, headers=bearer(admin))
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    items = response.json()["items"]
+    for item in items:
+        schema("PendingNewsEvent").validate(item)
+    held = [item for item in items if item["id"] == HELD_ID]
+    assert len(held) == 1
+    assert held[0]["holdReason"] == "duplicate_story_key" and held[0]["status"] == "pending_review"
+    assert held[0]["headline"] == f"待看事件 {HELD_ID}"
+    # Only what a human still has to look at: the published event is not in the queue.
+    assert PUBLISHED_ID not in {item["id"] for item in items}
+
+
+def test_only_an_admin_can_read_the_queue(client: TestClient, users: list[uuid.UUID]) -> None:  # noqa: F811
+    client.put(f"{API_PREFIX}/me", headers=bearer(users[1]), json={"displayName": "Reader"})
+    assert client.get(QUEUE).status_code == 401
+    assert client.get(QUEUE, headers=bearer(users[1])).status_code == 403
