@@ -28,6 +28,10 @@ type Kind = Literal["regulatory", "news", "paper"]
 TAIPEI = ZoneInfo("Asia/Taipei")
 PRIORITY: dict[str, int] = {"regulatory": 0, "news": 1, "paper": 2}
 MEANING_HEADINGS = ("為什麼重要", "對臨床的意義")
+# The Taiwan day GutHub first published a Newsroom event. published_at is the source's own date, which can be days
+# earlier, so a day filtered on it misses what actually went up that day. Events published before
+# first_published_at was recorded fall back to the source date.
+EVENT_DAY: LiteralString = "coalesce((first_published_at at time zone 'Asia/Taipei')::date, published_at)"
 
 
 @dataclass(frozen=True)
@@ -103,10 +107,11 @@ def _paper_copy(row: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def collect(conn: Connection[Any], day: date) -> list[Candidate]:
-    """Published Newsroom events, legacy news, and papers for `day`, by the same dates the site lists them with."""
+    """Published Newsroom events, legacy news, and papers for `day`. An event counts on the Taiwan day GutHub first
+    published it, not on its source's date (EVENT_DAY)."""
     return _collect(
         conn,
-        "e.published_at = %(day)s",
+        "coalesce((e.first_published_at at time zone 'Asia/Taipei')::date, e.published_at) = %(day)s",
         "n.published_at = %(day)s",
         "coalesce(p.review_published_at, p.added_at, p.reviewed_at) = %(day)s",
         {"day": day},
@@ -211,7 +216,7 @@ def latest_day(conn: Connection[Any], before: date) -> date | None:
         conn.cursor(row_factory=dict_row)
         .execute(
             "select max(day) as day from ("
-            " select published_at as day from app.public_news_events where published_at < %(before)s"
+            f" select {EVENT_DAY} as day from app.public_news_events where {EVENT_DAY} < %(before)s"
             " union all select published_at as day from app.public_news where published_at < %(before)s"
             " union all select coalesce(review_published_at, added_at, reviewed_at) from app.public_papers"
             "  where coalesce(review_published_at, added_at, reviewed_at) < %(before)s and not backfill) as days",
@@ -228,11 +233,12 @@ def daily_brief(
     response: Response,
     day: Annotated[date | None, Query(alias="date")] = None,
 ) -> dict[str, Any]:
-    """Published Newsroom events, legacy news, and papers for `date` (default: today in Taiwan). Empty on quiet days."""
+    """Published Newsroom events, legacy news, and papers for `date` (default: today in Taiwan). Empty on quiet days.
+    Events are those GutHub first published that day; each keeps its source date as publishedAt."""
     day = day or datetime.now(TAIPEI).date()
     response.headers["Cache-Control"] = PUBLIC_CACHE
     event_rows = db.execute(
-        "select * from app.public_news_events where published_at = %s order by id",
+        f"select * from app.public_news_events where {EVENT_DAY} = %s order by id",
         (day,),
     ).fetchall()
     news_rows = db.execute(

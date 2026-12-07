@@ -547,6 +547,50 @@ def test_daily_pick_can_fall_back_to_the_latest_day_with_one(client: TestClient)
     assert first["pick"] is None
 
 
+def test_daily_views_list_a_newsroom_event_on_the_day_guthub_first_published_it(client: TestClient) -> None:
+    # Newsroom stamps published_at with the source's date; events that went up on 12/5 and 12/6 carried 12/3-12/4,
+    # so both daily views showed nothing for the days they were actually published.
+    assert DB_URL
+    eid = "first-published-day"
+    source_day, first_day, later = "2033-03-01", "2033-03-04", "2033-03-06"
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            conn.execute(
+                "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
+                " published_at, first_published_at) values (%s, %s, 'clinical', 'global', 'peer_reviewed', 'low',"
+                " 'published', %s, %s)",
+                # 23:30 UTC on 03-03 is 07:30 on 03-04 in Taipei: the UTC date would be a day early too.
+                (eid, f"dedup-{eid}", source_day, "2033-03-03T23:30:00+00:00"),
+            )
+            rev = conn.execute(
+                "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
+                " clinical_relevance, evidence_limitations, created_by)"
+                " values (%s, 1, '新試驗結果', '試驗達到主要終點', '可能改變治療', '仍待確認', '單一試驗', 'test')"
+                " returning id",
+                (eid,),
+            ).fetchone()
+            assert rev is not None
+            conn.execute("update app.news_events set current_revision_id = %s where id = %s", (rev[0], eid))
+
+            brief = get(client, "/daily-brief", date=first_day)
+            schema("DailyBrief").validate(brief)
+            assert [e["id"] for e in brief["events"]] == [eid]
+            assert brief["events"][0]["publishedAt"] == source_day  # the payload keeps the source's date
+            assert get(client, "/daily-brief", date=source_day)["events"] == []
+
+            pick = get(client, "/daily-pick", date=first_day)
+            schema("DailyPick").validate(pick)
+            assert pick["pick"]["url"] == f"/news/events/{eid}/" and pick["pick"]["date"] == first_day
+            assert get(client, "/daily-pick", date=source_day)["pick"] is None
+
+            recent = get(client, "/daily-pick", date=later, recent="true")
+            schema("DailyPick").validate(recent)
+            assert recent["date"] == later
+            assert recent["pick"]["url"] == f"/news/events/{eid}/" and recent["pick"]["date"] == first_day
+        finally:
+            conn.execute("delete from app.news_events where id = %s", (eid,))
+
+
 # --- daily brief (N7 #292, ADR-0031) -------------------------------------------------------------------------------
 
 
