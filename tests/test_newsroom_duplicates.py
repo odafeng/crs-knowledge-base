@@ -18,7 +18,7 @@ from newsroom.duplicates import (
     drug_names,
     find_duplicate,
 )
-from newsroom.pipeline import run
+from newsroom.pipeline import event_id_for, run
 from newsroom.publisher import NewsroomFlags
 from newsroom.story import story_key
 
@@ -99,8 +99,8 @@ def test_candidate_story_key_prefers_the_stored_key_and_computes_one_otherwise()
 
 
 def test_the_dedupe_migrations_never_delete_or_drop_data() -> None:
-    files = sorted((ROOT / "supabase/migrations").glob("20261208030[0-2]00_*.sql"))
-    assert len(files) == 3
+    files = sorted((ROOT / "supabase/migrations").glob("20261208030[0-3]00_*.sql"))
+    assert len(files) == 4
     for path in files:
         code = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8")).lower()
         assert not re.search(r"\b(delete|drop|truncate)\b", code), path.name
@@ -173,12 +173,14 @@ def _candidate(conn: Any, dedup_key: str, title: str, story: str | None) -> None
     )
 
 
-def _event(conn: Any, eid: str, story: str | None, source_title: str, *, hidden: bool = False) -> None:
+def _event(
+    conn: Any, eid: str, story: str | None, source_title: str, *, hidden: bool = False, status: str = "published"
+) -> None:
     conn.execute(
         "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
         " published_at, first_published_at, hidden_at) values (%s, %s, 'trial', 'global', 'peer_reviewed', 'low',"
-        " 'published', '2026-11-27', now(), case when %s then now() end)",
-        (eid, f"seed-{eid}", hidden),
+        " %s, '2026-11-27', case when %s = 'published' then now() end, case when %s then now() end)",
+        (eid, f"seed-{eid}", status, status, hidden),
     )
     rev = conn.execute(
         "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
@@ -261,6 +263,10 @@ def test_a_second_candidate_of_the_same_story_in_one_run_is_held_not_published()
         assert "url" not in stopped and "http" not in json.dumps(stopped)
         assert _held(conn, stopped["candidate"]) == ("held", stopped["reason"])
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
+        # The duplicate is kept as pending_review so a human can see it; it was never published.
+        assert conn.execute(
+            "select status, hold_reason, first_published_at from app.news_events where id = %s", (stopped["event"],)
+        ).fetchone() == ("pending_review", "duplicate_story_key", None)
 
 
 @needs_db
@@ -274,6 +280,11 @@ def test_a_hidden_event_still_blocks_its_duplicate() -> None:
         assert out["draft"]["counts"] == {"held_duplicate": 1}
         assert _held(conn, "dup-c") == ("held", "duplicate_story_key: event dedupe-hidden-1")
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (0,)
+        held_id = event_id_for({"dedup_key": "dup-c"}, TODAY)
+        assert conn.execute("select status, hold_reason from app.news_events where id = %s", (held_id,)).fetchone() == (
+            "pending_review",
+            "duplicate_story_key",
+        )
 
 
 @needs_db
@@ -288,10 +299,75 @@ def test_a_keyless_candidate_is_held_by_drug_and_category_or_as_ambiguous() -> N
         assert _held(conn, "dup-d") == ("held", "duplicate_drug_event_type: event dedupe-infl-1")
 
         # A second earlier event about the same drug: the match is no longer certain; still held, never published.
+        # The event dup-d left behind is pending_review, so the check compares against it too.
         _event(conn, "dedupe-infl-2", None, "Infliximab label change")
         _candidate(conn, "dup-e", title, None)
         out = _run(conn)
         assert out["draft"]["counts"] == {"held_duplicate": 1}
-        assert _held(conn, "dup-e") == ("held", "ambiguous_duplicate: event dedupe-infl-1, dedupe-infl-2")
+        matched = sorted({"dedupe-infl-1", "dedupe-infl-2", event_id_for({"dedup_key": "dup-d"}, TODAY)})
+        assert _held(conn, "dup-e") == ("held", f"ambiguous_duplicate: event {', '.join(matched)}")
         public = conn.execute("select id from app.public_news_events order by id").fetchall()
         assert public == [("dedupe-infl-1",), ("dedupe-infl-2",)]
+
+
+@needs_db
+def test_a_held_duplicate_is_stored_for_review_and_appears_in_the_admin_queue() -> None:
+    """ADR-0048: the duplicate is kept as a pending_review event with its reason code, so the existing admin review
+    queue (app.admin_news_review_queue, read by GET /admin/news-events) shows it. It is not public."""
+    key = "nct:NCT05123456|trial"
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        _event(conn, "dedupe-queue-1", key, "PERIQxA results")
+        _candidate(conn, "dup-f", "PERIQxA (NCT05123456) results", key)
+        out = _run(conn)
+        assert out["draft"]["counts"] == {"held_duplicate": 1}
+        (stopped,) = out["draft"]["rejections"]
+        held_id = stopped["event"]
+        assert held_id == event_id_for({"dedup_key": "dup-f"}, TODAY)
+        assert conn.execute(
+            "select status, hold_reason, story_key, review_status from app.news_events where id = %s", (held_id,)
+        ).fetchone() == ("pending_review", "duplicate_story_key", key, "auto")
+        # The whole event is there, not a stub: a revision, its verified claims, a domain and the source.
+        assert conn.execute(
+            "select r.headline from app.news_events e join app.news_revisions r on r.id = e.current_revision_id"
+            " where e.id = %s",
+            (held_id,),
+        ).fetchone() == (DRAFT["headline"],)
+        assert conn.execute(
+            "select count(*) from app.news_event_sources where event_id = %s", (held_id,)
+        ).fetchone() == (1,)
+        # Visible to an admin through the view, and only there.
+        assert conn.execute(
+            "select status, hold_reason, headline from app.admin_news_review_queue where id = %s", (held_id,)
+        ).fetchone() == ("pending_review", "duplicate_story_key", DRAFT["headline"])
+        assert conn.execute("select id from app.public_news_events order by id").fetchall() == [("dedupe-queue-1",)]
+        # The candidate is held with the reason text, never counted as drafted or published.
+        assert _held(conn, "dup-f") == ("held", "duplicate_story_key: event dedupe-queue-1")
+
+
+@needs_db
+def test_a_pending_review_duplicate_blocks_a_later_candidate_of_the_same_story() -> None:
+    key = "nct:NCT05123456|trial"
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        _event(conn, "dedupe-pending-1", key, "PERIQxA results", status="pending_review")
+        assert conn.execute("select count(*) from app.public_news_events").fetchone() == (0,)
+        _candidate(conn, "dup-g", "PERIQxA (NCT05123456) results", key)
+        out = _run(conn)
+        assert out["draft"]["counts"] == {"held_duplicate": 1}
+        assert _held(conn, "dup-g") == ("held", "duplicate_story_key: event dedupe-pending-1")
+        # Auto-publish was on for this run and still nothing went public.
+        assert conn.execute("select count(*) from app.public_news_events").fetchone() == (0,)
+        assert conn.execute("select count(*) from app.news_events where status = 'pending_review'").fetchone() == (2,)
+
+
+@needs_db
+def test_the_hold_reason_column_takes_reason_codes_only() -> None:
+    """The reason text names event ids; only the bare code may reach the column (migration 20261208030300)."""
+    import psycopg
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        _event(conn, "dedupe-code-1", None, "PERIQxA results")
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "update app.news_events set hold_reason = %s where id = %s",
+                ("duplicate_story_key: event dedupe-code-1", "dedupe-code-1"),
+            )

@@ -33,7 +33,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from newsroom.duplicates import candidate_story_key, check_before_publish  # noqa: E402
+from newsroom.duplicates import DuplicateHit, candidate_story_key, check_before_publish  # noqa: E402
 from newsroom.editorial import (  # noqa: E402
     MAX_DAILY_CANDIDATES,
     MAX_DAILY_DRAFTS,
@@ -323,15 +323,23 @@ def store_event(
     today: date,
     registry: TaxonomyRegistry,
     model_name: str,
+    *,
+    hold: DuplicateHit | None = None,
 ) -> str:
-    """Insert the event, its first revision, claims, domains and source in one transaction, as a draft."""
+    """Insert the event, its first revision, claims, domains and source in one transaction.
+
+    A duplicate (hold set) is stored as `pending_review` with the reason code, so it waits in the admin review
+    queue (GET /admin/news-events) and no publish path picks it up; its candidate is `held`, not `drafted`
+    (ADR-0048). Everything else is stored as a draft, which the caller may then auto-publish.
+    """
     event_id = event_id_for(candidate, today)
     published_at = ctx.published_at or today.isoformat()
     host = urllib.parse.urlparse(candidate["canonical_url"]).hostname or "unknown"
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
-            " event_date, published_at, effective_date) values (%s, %s, %s, %s, %s, %s, 'draft', %s, %s, %s)",
+            " event_date, published_at, effective_date, hold_reason) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,"
+            " %s)",
             (
                 event_id,
                 candidate["dedup_key"],
@@ -339,9 +347,11 @@ def store_event(
                 ctx.geography,
                 ctx.evidence_status,
                 risk_tier,
+                "pending_review" if hold else "draft",
                 ctx.event_date,
                 published_at,
                 ctx.effective_date,
+                hold.reason if hold else None,
             ),
         )
         row = cur.execute(
@@ -392,10 +402,18 @@ def store_event(
                 " values (%s, %s, %s, %s, 'related', %s) on conflict (event_id, url) do nothing",
                 (event_id, url, candidate["title"], related_host, ctx.published_at),
             )
-        cur.execute(
-            "update app.news_candidates set status = 'drafted', updated_at = now() where dedup_key = %s",
-            (candidate["dedup_key"],),
-        )
+        if hold is not None:
+            # Same row the old held-only path wrote, in the same transaction as the event it belongs to.
+            cur.execute(
+                "update app.news_candidates set status = 'held', rejection_reason = %s, updated_at = now()"
+                " where dedup_key = %s",
+                (hold.reason_text(), candidate["dedup_key"]),
+            )
+        else:
+            cur.execute(
+                "update app.news_candidates set status = 'drafted', updated_at = now() where dedup_key = %s",
+                (candidate["dedup_key"],),
+            )
     return event_id
 
 
@@ -496,11 +514,19 @@ def draft_and_gate(
             continue
         duplicate = check_before_publish(conn, cand, ctx.category, today)
         if duplicate is not None:
-            # Held, never published; the log names the candidate and event ids only (ADR-0048).
-            mark_candidate(conn, cand["dedup_key"], "held", duplicate.reason_text())
+            # Stored for review, never published and never public; the log names ids and the reason code only
+            # (ADR-0048). store_event also marks the candidate held, so no later path treats it as drafted.
+            held_id = store_event(
+                conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name, hold=duplicate
+            )
             counts["held_duplicate"] = counts.get("held_duplicate", 0) + 1
             rejections.append(
-                {"candidate": cand["dedup_key"], "status": "held_duplicate", "reason": duplicate.reason_text()}
+                {
+                    "candidate": cand["dedup_key"],
+                    "status": "held_duplicate",
+                    "reason": duplicate.reason_text(),
+                    "event": held_id,
+                }
             )
             continue
         event_id = store_event(conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name)
