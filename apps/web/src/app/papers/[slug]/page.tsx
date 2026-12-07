@@ -31,8 +31,8 @@ import {
   isAutoPublished,
   MCRC,
   newsPath,
+  paperLead,
   paperPath,
-  paperTitle,
   ROBOTIC,
   SOURCE_LABELS,
   topicPath,
@@ -49,7 +49,8 @@ type Props = { params: Promise<{ slug: string }> };
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const paper = await getPaperBySlug((await params).slug);
   return paper
-    ? pageMetadata(paperTitle(paper), paper.bottomLine, paperPath(paper), {
+    ? // The same words as the page's h1, not the long regimen sentence (#402).
+      pageMetadata(paperLead(paper).title, paper.bottomLine, paperPath(paper), {
         type: "article",
       })
     : {};
