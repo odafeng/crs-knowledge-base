@@ -18,6 +18,9 @@ const OUTPUTS = [
   ['icons/icon-512.png', 512, 0.62, 'square'],
   ['icons/icon-maskable-512.png', 512, 0.5, 'square'], // inside the central 80% safe zone
   ['icons/mark-96.png', 96, 0.62, 'disc'], // the header mark, shown at 32 px: sharp up to 3x screens
+  // The header serves lossless WebP copies of mark-96.png: mark-96.webp (cwebp -lossless -exact), and mark-30/60.webp
+  // taken from Chromium drawing mark-96.png at 30 and 60 px, so they match what the browser showed. cwebp's own
+  // -resize blurs the colon at 30 px. Redo all three after this script.
   ['icons/badge-96.png', 96, 0.9, 'badge'], // Android draws only the alpha channel: white on transparent
 ];
 
