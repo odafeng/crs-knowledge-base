@@ -52,9 +52,12 @@ async function fetchQueue(token: string): Promise<Queue | null> {
     apiFetch("/admin/surgeon-applications", token).catch(() => null),
     apiFetch("/admin/surgeons", token).catch(() => null),
   ]);
-  if (!p?.ok || !a?.ok || !m?.ok) return null;
+  // Until the API that serves /admin/surgeon-provisional is deployed (the web goes live first), a 404 there means
+  // "no provisional members yet", so the pending applications stay reviewable instead of the whole queue failing.
+  const provisionalMissing = p?.status === 404;
+  if ((!p?.ok && !provisionalMissing) || !a?.ok || !m?.ok) return null;
   return {
-    provisional: (await p.json()).members,
+    provisional: provisionalMissing ? [] : (await p!.json()).members,
     applications: (await a.json()).applications,
     members: (await m.json()).surgeons,
   };
