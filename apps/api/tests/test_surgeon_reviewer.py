@@ -28,14 +28,15 @@ from guthub_api import surgeon_reviewer
 from guthub_api.auth import TokenVerifier
 from guthub_api.db import get_conn
 from guthub_api.main import API_PREFIX, create_app
-from guthub_api.settings import Settings
-from guthub_api.surgeon_reviewer import QUEUE, ROUTE, ReviewerQueue, reason_for
-from guthub_api.surgeon_roster import RosterSource
+from guthub_api.settings import REVIEWER_TOKEN_MIN_LENGTH, Settings
+from guthub_api.surgeon_autoapprove import Reason, evaluate_rules
+from guthub_api.surgeon_reviewer import QUEUE, ROUTE, ReviewerQueue
+from guthub_api.surgeon_roster import RosterSource, check, parse_roster
 
 SPEC = yaml.safe_load((Path(__file__).resolve().parents[3] / "contracts/openapi.yaml").read_text())
 ROSTER_PAGE = (Path(__file__).parent / "fixtures" / "crs_roster.html").read_text(encoding="utf-8")
 QUEUE_URL = f"{API_PREFIX}{ROUTE}"
-TOKEN = "rvw-7Qm2xK9pL4sT8vB1nC6d"
+TOKEN = "rvw-7Qm2xK9pL4sT8vB1nC6d-Hs3Jw5RaZe0U"
 ISSUER = "http://auth.test/auth/v1"
 KEY = ec.generate_private_key(ec.SECP256R1())
 
@@ -43,6 +44,9 @@ PENDING = uuid.UUID("11111111-1111-4111-8111-111111111111")
 PROVISIONAL = uuid.UUID("22222222-2222-4222-8222-222222222222")
 REPEAT = uuid.UUID("33333333-3333-4333-8333-333333333333")
 MISMATCH = uuid.UUID("44444444-4444-4444-8444-444444444444")
+BRANCH = uuid.UUID("55555555-5555-4555-8555-555555555555")
+OFF_LIST = uuid.UUID("66666666-6666-4666-8666-666666666666")
+REJECTED = uuid.UUID("77777777-7777-4777-8777-777777777777")
 
 
 def row(account_id: uuid.UUID, real_name: str, hospital: str, digits: str, **flags: Any) -> dict[str, Any]:
@@ -55,6 +59,7 @@ def row(account_id: uuid.UUID, real_name: str, hospital: str, digits: str, **fla
         "certificate_digits": digits,
         "hospital_email": False,
         "repeat_identity": False,
+        "decided_against": False,
         "applied_at": datetime(2026, 12, 1, 8, 0, tzinfo=UTC),
         "submitted_at": datetime(2026, 12, 1, 8, 0, tzinfo=UTC),
         "display_name": f"{real_name}醫師的暱稱",
@@ -74,7 +79,8 @@ SECRETS = {
     for r in ROWS
     for value in (r["real_name"], r["hospital"], r["certificate_digits"], r["display_name"], r["email"])
 }
-ALLOWED_KEYS = {"accountId", "appliedAt", "kind", "rosterListed", "mailDomainMatch", "repeatIdentity", "reason"}
+RULES = {"onRoster", "sameHospital", "hospitalMail", "newIdentity"}
+ALLOWED_KEYS = {"accountId", "appliedAt", "kind", *RULES, "reason"}
 WRITES = re.compile(r"\b(insert|update|delete|merge|truncate|alter|create|drop|grant|copy|call|lock)\b", re.IGNORECASE)
 
 
@@ -155,63 +161,117 @@ def test_the_reviewer_reads_every_queued_row_with_only_its_rule_results(client: 
             "accountId": str(PENDING),
             "appliedAt": "2026-12-01T08:00:00+00:00",
             "kind": "pending",
-            "rosterListed": False,
-            "mailDomainMatch": False,
-            "repeatIdentity": False,
-            "reason": "roster_unlisted",
+            "onRoster": False,
+            "sameHospital": False,
+            "hospitalMail": False,
+            "newIdentity": True,
+            "reason": "no_hospital_mail",
         },
         {
             "accountId": str(PROVISIONAL),
             "appliedAt": "2026-12-01T08:00:00+00:00",
             "kind": "provisional",
-            "rosterListed": True,
-            "mailDomainMatch": True,
-            "repeatIdentity": False,
-            "reason": "passed",
+            "onRoster": True,
+            "sameHospital": True,
+            "hospitalMail": True,
+            "newIdentity": True,
+            "reason": "approved",
         },
         {
             "accountId": str(REPEAT),
             "appliedAt": "2026-12-01T08:00:00+00:00",
             "kind": "pending",
-            "rosterListed": True,
-            "mailDomainMatch": True,
-            "repeatIdentity": True,
+            "onRoster": True,
+            "sameHospital": True,
+            "hospitalMail": True,
+            "newIdentity": False,
             "reason": "repeat_identity",
         },
         {
             "accountId": str(MISMATCH),
             "appliedAt": "2026-12-01T08:00:00+00:00",
             "kind": "pending",
-            "rosterListed": True,
-            "mailDomainMatch": False,
-            "repeatIdentity": False,
-            "reason": "email_mismatch",
+            "onRoster": True,
+            "sameHospital": True,
+            "hospitalMail": False,
+            "newIdentity": True,
+            "reason": "no_hospital_mail",
         },
     ]
 
 
-def test_an_unreadable_roster_fails_the_roster_rule_with_its_own_reason(conn: Conn) -> None:
-    client = make_client(conn, page="<html>改版</html>")
-    rows = client.get(QUEUE_URL, headers=reviewer()).json()["rows"]
-    assert {(r["rosterListed"], r["reason"]) for r in rows if not r["repeatIdentity"]} == {
-        (False, "roster_unavailable")
+# A doctor posted only at a branch (分院), and one at a hospital missing from HOSPITALS: the admin page's loose `listed`
+# matches both, the grant neither.
+LOOSELY_LISTED = (
+    '<div class="td-box"> <div class="td" data-mtit="姓名/性別"><img src="/data/member/example.jpg" alt="林志明">'
+    " 林志明 男 </div> <ul> <li>長庚紀念醫院嘉義分院|主治醫師</li> </ul> </div>"
+    '<div class="td-box"> <div class="td" data-mtit="姓名/性別"><img src="/data/member/example.jpg" alt="張美玲">'
+    " 張美玲 女 </div> <ul> <li>某醫學中心|主治醫師</li> </ul> </div>"
+)
+
+
+def test_a_branch_or_off_list_posting_fails_the_hospital_rule_though_loosely_listed() -> None:
+    page = ROSTER_PAGE + LOOSELY_LISTED
+    rows = [
+        # Signed in from the main hospital's mailbox (cgmh.org.tw), so only the hospital rule can stop it.
+        row(BRANCH, "林志明", "長庚紀念醫院", "246", hospital_email=True),
+        # No HOSPITALS entry, so no mailbox can match either: apply() recorded hospital_email false.
+        row(OFF_LIST, "張美玲", "某醫學中心", "468"),
+    ]
+    for r in rows:  # the old `.listed` view showed these as on the map at that hospital
+        assert check(parse_roster(page), r["real_name"], r["hospital"], None).listed is True
+    response = make_client(Conn(rows), page=page).get(QUEUE_URL, headers=reviewer())
+    answer = {r["accountId"]: r for r in response.json()["rows"]}
+    branch, off_list = answer[str(BRANCH)], answer[str(OFF_LIST)]
+    rules = ("onRoster", "sameHospital", "hospitalMail", "newIdentity")
+    assert [branch[k] for k in rules] == [True, False, True, True]
+    assert branch["reason"] == "hospital_mismatch"
+    assert [off_list[k] for k in rules] == [True, False, False, True]
+    for r in (branch, off_list):
+        assert r["sameHospital"] is False and r["reason"] != "approved"
+
+
+def test_every_row_is_what_the_automatic_rules_decide() -> None:
+    rows = [*ROWS, row(REJECTED, "陳小華", "雲林長庚紀念醫院", "802", hospital_email=True, decided_against=True)]
+    answer = make_client(Conn(rows)).get(QUEUE_URL, headers=reviewer()).json()["rows"]
+    roster = parse_roster(ROSTER_PAGE)
+    for r, shown in zip(rows, answer, strict=True):
+        outcome = evaluate_rules(
+            roster,
+            r["real_name"],
+            r["hospital"],
+            hospital_mail=r["hospital_email"],
+            repeat=r["repeat_identity"],
+            decided_against=r["decided_against"],
+        )
+        rules = (outcome.on_roster, outcome.same_hospital, outcome.hospital_mail, outcome.new_identity)
+        assert (shown["onRoster"], shown["sameHospital"], shown["hospitalMail"], shown["newIdentity"]) == rules
+        assert shown["reason"] == outcome.reason.value
+    # Someone the maintainer once rejected fails rule (d) even when everything else holds.
+    assert answer[-1] | {"appliedAt": None} == {
+        "accountId": str(REJECTED),
+        "appliedAt": None,
+        "kind": "pending",
+        "onRoster": True,
+        "sameHospital": True,
+        "hospitalMail": True,
+        "newIdentity": False,
+        "reason": "repeat_identity",
     }
 
 
-@pytest.mark.parametrize(
-    ("listed", "mail", "repeat", "reason"),
-    [
-        (True, True, False, "passed"),
-        (True, True, True, "repeat_identity"),
-        (None, False, True, "repeat_identity"),
-        (None, True, False, "roster_unavailable"),
-        (False, True, False, "roster_unlisted"),
-        (False, False, False, "roster_unlisted"),
-        (True, False, False, "email_mismatch"),
-    ],
-)
-def test_the_reason_is_the_first_rule_that_failed(listed: bool | None, mail: bool, repeat: bool, reason: str) -> None:
-    assert reason_for(listed, mail, repeat) == reason
+def test_an_unreadable_roster_fails_the_roster_rules_with_their_own_reason(conn: Conn) -> None:
+    client = make_client(conn, page="<html>改版</html>")
+    rows = client.get(QUEUE_URL, headers=reviewer()).json()["rows"]
+    assert not any(r["onRoster"] or r["sameHospital"] for r in rows)
+    # Without a hospital mailbox that, not the map, is the reason, as in evaluate().
+    reasons = ["no_hospital_mail", "roster_unavailable", "roster_unavailable", "no_hospital_mail"]
+    assert [r["reason"] for r in rows] == reasons
+
+
+def test_the_reason_is_the_automatic_rules_fixed_list() -> None:
+    contract = SPEC["components"]["schemas"]["SurgeonReviewerQueue"]["properties"]["rows"]["items"]
+    assert contract["properties"]["reason"]["enum"] == [reason.value for reason in Reason]
 
 
 def test_an_empty_queue_reads_as_no_rows() -> None:
@@ -249,6 +309,7 @@ def test_a_missing_or_wrong_token_is_refused(client: TestClient, conn: Conn, hea
     response = client.get(QUEUE_URL, headers=headers)
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthenticated"
+    assert response.headers["WWW-Authenticate"] == "Bearer"
     assert conn.statements == []  # refused before the database is touched
 
 
@@ -260,6 +321,7 @@ def test_without_a_configured_token_the_route_does_not_exist(token: str | None, 
     response = client.get(QUEUE_URL, headers=reviewer(sent) if sent is not None else {})
     unknown = client.get(f"{API_PREFIX}/admin/no-such-route")
     assert response.status_code == unknown.status_code == 404
+    assert "WWW-Authenticate" not in response.headers
     assert response.json()["error"] | {"requestId": None} == unknown.json()["error"] | {"requestId": None}
     assert conn.statements == []
 
@@ -395,10 +457,16 @@ def test_the_identifying_check_knows_every_detail(name: str) -> None:
 
 
 def test_neither_the_model_nor_the_contract_can_carry_a_detail() -> None:
-    model = list(property_names(ReviewerQueue.model_json_schema(by_alias=True)))
-    contract = list(property_names(SPEC["components"]["schemas"]["SurgeonReviewerQueue"]))
+    model_schema = ReviewerQueue.model_json_schema(by_alias=True)
+    contract_schema = SPEC["components"]["schemas"]["SurgeonReviewerQueue"]
+    model, contract = list(property_names(model_schema)), list(property_names(contract_schema))
     assert set(model) == set(contract) == ALLOWED_KEYS | {"rows"}
-    assert not [name for name in model + contract if identifying(name)]
+    # The rule names say "hospital" (sameHospital, hospitalMail), but a boolean cannot carry one.
+    assert not [name for name in model + contract if identifying(name) and name not in RULES]
+    model_row = model_schema["$defs"]["ReviewerRow"]["properties"]
+    contract_row = contract_schema["properties"]["rows"]["items"]["properties"]
+    for name in RULES:
+        assert model_row[name]["type"] == contract_row[name]["type"] == "boolean"
 
 
 def test_no_detail_reaches_the_answer(client: TestClient) -> None:
@@ -407,7 +475,8 @@ def test_no_detail_reaches_the_answer(client: TestClient) -> None:
     for value in SECRETS:
         assert value not in response.text
     for r in response.json()["rows"]:
-        assert not [key for key in r if identifying(key)]
+        assert not [key for key in r if identifying(key) and key not in RULES]
+        assert all(isinstance(r[key], bool) for key in RULES)
 
 
 # --- logs -------------------------------------------------------------------------------------------------------------
@@ -449,3 +518,56 @@ def test_a_disabled_route_logs_nothing_of_its_own(conn: Conn, caplog: pytest.Log
     assert make_client(conn, token=None).get(QUEUE_URL, headers=reviewer()).status_code == 404
     assert [r for r in caplog.records if r.name == "guthub_api.surgeon_reviewer"] == []
     assert TOKEN not in logged(caplog)
+
+
+# --- the configured token's length ------------------------------------------------------------------------------------
+
+LONG_ENOUGH = "Zp4Qw8Er2Ty6Ui0Op3As7Df1Gh5Jk9Lx"  # exactly REVIEWER_TOKEN_MIN_LENGTH characters
+SHORT = LONG_ENOUGH[1:]
+
+
+def test_the_test_tokens_have_the_lengths_they_claim() -> None:
+    assert len(LONG_ENOUGH) == REVIEWER_TOKEN_MIN_LENGTH == 32
+    assert len(SHORT) == 31
+    assert len(TOKEN) > REVIEWER_TOKEN_MIN_LENGTH
+
+
+@pytest.mark.parametrize("configured", [SHORT, f"  {SHORT}\n"])
+def test_a_short_token_is_unset_with_one_warning_that_holds_no_value(
+    conn: Conn, caplog: pytest.LogCaptureFixture, configured: str
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    assert Settings(environment="test", reviewer_token=SecretStr(configured)).reviewer_token is None
+    [record] = [r for r in caplog.records if r.name == "guthub_api.settings"]
+    assert record.levelno == logging.WARNING
+    assert SHORT not in logged(caplog)
+    caplog.clear()
+    client = make_client(conn, token=configured)
+    assert client.get(QUEUE_URL, headers=reviewer(SHORT)).status_code == 404
+    assert conn.statements == []
+    assert SHORT not in logged(caplog)
+
+
+def test_a_short_token_from_the_environment_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GUTHUB_REVIEWER_TOKEN", SHORT)
+    assert Settings(environment="test").reviewer_token is None
+    monkeypatch.setenv("GUTHUB_REVIEWER_TOKEN", LONG_ENOUGH)
+    assert Settings(environment="test").reviewer_token == SecretStr(LONG_ENOUGH)
+
+
+def test_a_token_of_the_minimum_length_opens_the_route(conn: Conn, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    client = make_client(conn, token=LONG_ENOUGH)
+    assert client.get(QUEUE_URL, headers=reviewer(LONG_ENOUGH)).status_code == 200
+    assert [r for r in caplog.records if r.name == "guthub_api.settings"] == []
+    assert LONG_ENOUGH not in logged(caplog)
+
+
+@pytest.mark.parametrize("configured", [None, "", "   ", "\n"])
+def test_a_missing_or_blank_token_is_unset_without_a_warning(
+    caplog: pytest.LogCaptureFixture, configured: str | None
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    token = SecretStr(configured) if configured is not None else None
+    assert Settings(environment="test", reviewer_token=token).reviewer_token is None
+    assert [r for r in caplog.records if r.name == "guthub_api.settings"] == []

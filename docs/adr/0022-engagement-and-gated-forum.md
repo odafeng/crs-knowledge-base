@@ -61,8 +61,8 @@
 
 目的是讓外部審查者檢查自動審核怎麼處理申請，同時看不到申請人是誰。
 
-- **範圍**：只開 `GET /api/v1/admin/surgeon-reviewer/queue` 這一條路由，列出的就是維護者兩個審核頁讀的那些列：待審的申請和臨時會員。token 放在 `Authorization: Bearer`，用 `hmac.compare_digest` 跟設定 `GUTHUB_REVIEWER_TOKEN`（Secret Manager）比對。它不是登入 session，也不是 admin 角色，拿去打核准、退回、撤銷、抽查確認或其他後台路由一律回 401。沒設定時這條路由回 404，等於不存在。
-- **去識別在伺服器端做完**：每列只回帳號 id、申請時間（臨時會員是取得資格的時間）、種類（pending 或 provisional）、三條規則各自過了沒（醫師地圖有此人、登入信箱屬於該院網域、不是重複身分），以及一個固定選項的原因：`passed`、`repeat_identity`、`roster_unavailable`、`roster_unlisted`、`email_mismatch`。姓名、院所、證書號碼末三碼、信箱、顯示名稱和指紋都不會離開伺服器；姓名和院所只在伺服器上拿來重跑醫師地圖比對。
+- **範圍**：只開 `GET /api/v1/admin/surgeon-reviewer/queue` 這一條路由，列出的就是維護者兩個審核頁讀的那些列：待審的申請和臨時會員。token 放在 `Authorization: Bearer`，用 `hmac.compare_digest` 跟設定 `GUTHUB_REVIEWER_TOKEN`（Secret Manager）比對。它不是登入 session，也不是 admin 角色，拿去打核准、退回、撤銷、抽查確認或其他後台路由一律回 401。沒設定、空白，或去掉前後空白後不到 32 個字元時，這條路由回 404，等於不存在；太短的情況在啟動時記一行警告，不記 token 本身。token 錯誤回 401 並帶 `WWW-Authenticate: Bearer`。原本規格寫 403；token 錯誤是憑證本身不對，不是有憑證卻沒權限，所以用 401，品保審查（PR #410）已同意。
+- **去識別在伺服器端做完**：每列只回帳號 id、申請時間（臨時會員是取得資格的時間）、種類（pending 或 provisional）、自動核可的四條規則各自過了沒，以及原因。四條規則和原因直接取自 `surgeon_autoapprove.evaluate_rules()`（[ADR-0047](0047-auto-approval-cap-and-versioned-identity-pepper.md)），也就是真正決定核可的那套：`onRoster`（醫師地圖上有這個姓名）、`sameHospital`（他的執業院所正是申請的那家，分院或不在院所清單上的醫院都不算；後台頁面顯示的寬鬆比對 `listed` 不用）、`hospitalMail`（從寄到該院網域信箱的連結或驗證碼登入；取申請當時記下的布林值，信箱地址本身從不儲存）、`newIdentity`（不是重複身分，這個帳號也沒被退回或撤銷過）。原因用 ADR-0047 的固定清單 `Reason`，不另立詞彙：四條都過是 `approved`，否則是第一條沒過的規則（`no_hospital_mail`、`roster_unavailable`、`not_on_roster`、`hospital_mismatch`、`repeat_identity`）。每日上限和自動核可開關只在申請當下作用，這裡不重套，所以不會出現 `disabled`、`identity_key_missing`、`daily_cap_reached`。這是用現在的醫師地圖重新判斷，臨時會員當初核可之後地圖若有變，看到的結果可能和當時不同。姓名、院所、證書號碼末三碼、信箱、顯示名稱和指紋都不會離開伺服器；姓名和院所只在伺服器上拿來重跑醫師地圖比對。
 - **永遠唯讀**：查詢在 read only transaction 裡跑，資料庫會擋下任何寫入，也不寫稽核列。以後也不替這個 token 加寫入能力，要改資料只能用維護者的 admin 登入。
 - **紀錄**：每次讀取記一行，只有路由、筆數和 HTTP 狀態，時間是紀錄本身帶的；token 不對時只記路由和狀態。token、request 內容和任何個資都不記。
 - **輪替**：每 90 天換一次。在 Secret Manager 加一個新的隨機版本，重新部署，舊 token 立刻失效，因為服務只認目前部署的那個值。

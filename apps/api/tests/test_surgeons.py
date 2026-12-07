@@ -666,7 +666,9 @@ def test_a_failed_mail_leaves_the_application_waiting(
 # --- the reviewer token (ADR-0022) ------------------------------------------------------------------------------------
 
 REVIEWER = f"{API_PREFIX}/admin/surgeon-reviewer/queue"
-REVIEWER_KEYS = {"accountId", "appliedAt", "kind", "rosterListed", "mailDomainMatch", "repeatIdentity", "reason"}
+REVIEWER_KEYS = {
+    "accountId", "appliedAt", "kind", "onRoster", "sameHospital", "hospitalMail", "newIdentity", "reason"
+}  # fmt: skip
 
 
 @pytest.fixture
@@ -705,19 +707,21 @@ def test_the_reviewer_reads_the_queue_without_any_detail(
         "accountId": str(applicant),
         "appliedAt": None,
         "kind": "pending",
-        "rosterListed": False,
-        "mailDomainMatch": False,
-        "repeatIdentity": False,
-        "reason": "roster_unlisted",
+        "onRoster": False,
+        "sameHospital": False,
+        "hospitalMail": False,
+        "newIdentity": True,
+        "reason": "no_hospital_mail",
     }
     assert rows[str(other)] | {"appliedAt": None} == {
         "accountId": str(other),
         "appliedAt": None,
         "kind": "provisional",
-        "rosterListed": True,
-        "mailDomainMatch": True,
-        "repeatIdentity": False,
-        "reason": "passed",
+        "onRoster": True,
+        "sameHospital": True,
+        "hospitalMail": True,
+        "newIdentity": True,
+        "reason": "approved",
     }
     # Names, hospitals, display names, mail addresses and the token itself are recognisable, so any leak shows. (The
     # certificate digits are three digits that an id or a time may contain by chance; the exact keys above cover them.)
@@ -746,6 +750,32 @@ def test_the_reviewer_token_decides_nothing_against_the_database(
     ):
         assert client.request(method, path, headers=reviewer, json=body).status_code == 401, (method, path)
     assert kept(applicant, other) == before
+
+
+def test_the_reviewer_sees_a_revoked_member_who_applies_again_fail_the_identity_rule(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], reviewer: dict[str, str]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert client.delete(f"{MEMBERS}/{applicant}", headers=bearer(admin)).status_code == 204
+    assert client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED).json()["status"] == "pending"
+    [row] = [r for r in client.get(REVIEWER, headers=reviewer).json()["rows"] if r["accountId"] == str(applicant)]
+    assert row | {"appliedAt": None} == {
+        "accountId": str(applicant),
+        "appliedAt": None,
+        "kind": "pending",
+        "onRoster": True,
+        "sameHospital": True,
+        "hospitalMail": True,
+        "newIdentity": False,
+        "reason": "repeat_identity",
+    }
+
+
+def test_a_wrong_reviewer_token_is_refused_as_a_bearer_challenge(client: TestClient, reviewer: dict[str, str]) -> None:
+    response = client.get(REVIEWER, headers={"Authorization": f"{reviewer['Authorization']}x"})
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
 
 
 def test_without_a_reviewer_token_the_route_does_not_exist(

@@ -678,8 +678,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * The pending applications and provisional members, de-identified for an outside reviewer, oldest first. Per row only the account id, when it applied, its kind, whether each automatic rule passed and a fixed reason; never a name, hospital, certificate digits, mail address or display name. Read-only.
-         * @description The bearer is the separate reviewer token (GUTHUB_REVIEWER_TOKEN), not a session, and opens this route only; sessions and the admin role do not open it. 404 while no reviewer token is configured. Set Cache-Control: private, no-store.
+         * The pending applications and provisional members, de-identified for an outside reviewer, oldest first. Per row only the account id, when it applied, its kind, the four automatic-approval rules as they decide now and the reason from their fixed list; never a name, hospital, certificate digits, mail address or display name. Read-only.
+         * @description The bearer is the separate reviewer token (GUTHUB_REVIEWER_TOKEN), not a session, and opens this route only; sessions and the admin role do not open it. 404 while no reviewer token is configured (a configured token shorter than 32 characters counts as none). Set Cache-Control: private, no-store.
          */
         get: operations["listSurgeonQueueForReviewer"];
         put?: never;
@@ -2015,17 +2015,19 @@ export interface components {
                 appliedAt: string;
                 /** @enum {string} */
                 kind: "pending" | "provisional";
-                /** @description The society's doctor map shows this name at this hospital; false when the map could not be read. */
-                rosterListed: boolean;
-                /** @description The applicant signed in from a mailbox at the stated hospital's domain. */
-                mailDomainMatch: boolean;
-                /** @description The identity matches another account's application, a member, someone rejected or revoked, or a provisional account deleted before its check. */
-                repeatIdentity: boolean;
+                /** @description (a) The society's doctor map lists exactly this name; false when the map could not be read. */
+                onRoster: boolean;
+                /** @description (b) One of that doctor's postings is the very hospital applied for, the strict match that grants; a branch (分院) or a hospital outside the known list never is. */
+                sameHospital: boolean;
+                /** @description (c) The application was made from a mailed sign-in at that hospital's domain, as recorded when it was submitted. */
+                hospitalMail: boolean;
+                /** @description (d) No other application, member, rejected or revoked applicant, or provisional account deleted before its check shares the identity, and this account was never rejected or revoked. */
+                newIdentity: boolean;
                 /**
-                 * @description The first rule that failed, in this order (repeat identity, the map, the mailbox), or passed.
+                 * @description The automatic-approval reason (ADR-0047), from the four rules re-evaluated now; approved when all four hold. The daily cap and the on/off switch are not re-applied, so disabled, identity_key_missing and daily_cap_reached do not occur here.
                  * @enum {string}
                  */
-                reason: "passed" | "repeat_identity" | "roster_unavailable" | "roster_unlisted" | "email_mismatch";
+                reason: "approved" | "disabled" | "identity_key_missing" | "no_hospital_mail" | "roster_unavailable" | "not_on_roster" | "hospital_mismatch" | "repeat_identity" | "daily_cap_reached";
             }[];
         };
         PaperFollows: {
@@ -3596,7 +3598,17 @@ export interface operations {
                     "application/json": components["schemas"]["SurgeonReviewerQueue"];
                 };
             };
-            401: components["responses"]["Unauthorized"];
+            /** @description The reviewer token is missing or wrong. */
+            401: {
+                headers: {
+                    /** @description Always Bearer. */
+                    "WWW-Authenticate"?: "Bearer";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["NotFound"];
             422: components["responses"]["InvalidRequest"];
             503: components["responses"]["Unavailable"];
