@@ -6,6 +6,7 @@ GUTHUB_REQUIRE_DB=1.
 """
 
 import json
+import logging
 import os
 import time
 import uuid
@@ -25,7 +26,9 @@ from jsonschema import Draft202012Validator
 
 from guthub_api.auth import TokenVerifier
 from guthub_api.main import API_PREFIX, create_app
+from guthub_api.phi_filter import MESSAGE
 from guthub_api.settings import Settings
+from test_phi_filter import CASE, LEAKS
 
 SPEC = yaml.safe_load((Path(__file__).resolve().parents[3] / "contracts/openapi.yaml").read_text())
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
@@ -805,3 +808,29 @@ def test_a_topic_the_site_does_not_have_yet_is_refused(client: TestClient, world
 def test_topics_need_a_display_name_first(client: TestClient, world: World) -> None:
     response = client.put(f"{API_PREFIX}/me/topics", headers=world.headers(world.newbie), json={"topics": []})
     assert response.status_code == 403
+
+
+def test_patient_identifiers_are_refused_before_anything_is_stored(
+    client: TestClient, world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    comment = published(client, world, world.author, "Original")
+    count = "select count(*) from app.comments where paper_id = %s"
+    before = sql(count, (world.paper,))
+    for leak, secret in LEAKS:
+        text = f"這篇的病人和我們的個案很像：{leak}"
+        for response in (
+            post(client, world, world.author, text),
+            client.patch(f"{API_PREFIX}/comments/{comment}", headers=world.headers(world.author), json={"body": text}),
+        ):
+            assert response.status_code == 422, response.text
+            schema("Error").validate(response.json())
+            assert response.json()["error"]["message"] == MESSAGE
+            assert secret not in response.text
+    assert sql(count, (world.paper,)) == before
+    assert [c["body"] for c in listed(client, world)["items"]] == ["Original"]
+    logged = " ".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
+    for _, secret in LEAKS:
+        assert secret not in logged
+
+    assert post(client, world, world.author, CASE).status_code == 201

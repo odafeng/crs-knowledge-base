@@ -5,6 +5,7 @@ surgeon) runs through the API, because ADR-0016 keeps these rules in FastAPI. Th
 GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1.
 """
 
+import logging
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -15,8 +16,10 @@ from fastapi.testclient import TestClient
 
 from guthub_api.auth import TokenVerifier
 from guthub_api.main import API_PREFIX, create_app
+from guthub_api.phi_filter import MESSAGE
 from guthub_api.settings import Settings
 from test_comments import API_DB_URL, ISSUER, KEY, World, schema, sql
+from test_phi_filter import CASE, LEAKS
 
 THREADS = f"{API_PREFIX}/forum/threads"
 POSTS = f"{API_PREFIX}/forum/posts"
@@ -509,3 +512,42 @@ def test_threads_support_new_specialty_domain_keys(client: TestClient, forum: Fo
     assert [t["id"] for t in filtered if t["id"] == thread] == [thread]
     detail = thread_of(client, f, f.peer, thread)
     assert detail["thread"]["topicKey"] == "endoscopy"
+
+
+def test_patient_identifiers_are_refused_before_anything_is_stored(
+    client: TestClient, forum: Forum, caplog: pytest.LogCaptureFixture
+) -> None:
+    f = forum
+    caplog.set_level(logging.DEBUG)
+    thread = published_thread(client, f, f.surgeon)
+    answer = reply(client, f, f.surgeon, thread).json()["id"]
+    count = "select count(*) from app.forum_posts where author_id = %s"
+    before = sql(count, (f.surgeon,))
+    me = f.headers(f.surgeon)
+    for leak, secret in LEAKS:
+        text = f"請教這個個案 {leak}，術後第三天發燒。"
+        for response in (
+            client.post(THREADS, headers=me, json={"title": leak, "body": "術後追蹤", "anonymous": False}),
+            client.post(THREADS, headers=me, json={"title": "術後追蹤", "body": text, "anonymous": True}),
+            reply(client, f, f.surgeon, thread, text),
+            client.patch(f"{POSTS}/{thread}", headers=me, json={"body": "Edited", "title": leak}),
+            client.patch(f"{POSTS}/{answer}", headers=me, json={"body": text}),
+        ):
+            assert response.status_code == 422, response.text
+            schema("Error").validate(response.json())
+            assert response.json()["error"]["message"] == MESSAGE
+            assert secret not in response.text
+    assert sql(count, (f.surgeon,)) == before
+    detail = thread_of(client, f, f.peer, thread)
+    assert (detail["thread"]["title"], detail["thread"]["body"]) == (
+        "Watch and wait after TNT?",
+        "How long do you follow cCR?",
+    )
+    assert [r["body"] for r in detail["replies"]] == ["Five years."]
+    logged = " ".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
+    for _, secret in LEAKS:
+        assert secret not in logged
+
+    # A case discussion full of numbers is not an identifier.
+    assert reply(client, f, f.surgeon, thread, CASE).status_code == 201
+    assert client.patch(f"{POSTS}/{answer}", headers=me, json={"body": CASE}).status_code == 200
