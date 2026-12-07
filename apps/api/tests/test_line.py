@@ -526,7 +526,8 @@ def test_the_weekly_job_needs_the_reader_token(monkeypatch: pytest.MonkeyPatch) 
 def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(line: tuple[str, MockLine]) -> None:
     """A Fast Track story dated three days back that GutHub published at 07:30 yesterday is this morning's pick.
 
-    The old day-based read looked for events dated yesterday and missed it."""
+    The day-based read once filtered on the source date and missed it; it now dates an event by the Taipei day GutHub
+    first published it (daily.EVENT_DAY), so it finds the story on that day and not on its source date."""
     run = uuid.uuid4().hex[:8]
     the_day = date(2033, 3, 1 + int(run, 16) % 27)
     event_id = f"win-{run}"
@@ -550,7 +551,9 @@ def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(
         sql("update app.news_events set current_revision_id = %s where id = %s", (rev_id, event_id))
         path = f"/news/events/{event_id}/"
         with psycopg.connect(API_DB_URL) as conn:
-            assert compose(conn, the_day, ORIGIN) is None  # the day-based read misses it
+            assert compose(conn, the_day - timedelta(days=3), ORIGIN) is None  # not on its source date
+            by_day = compose(conn, the_day, ORIGIN)  # but on the day it went up
+            assert by_day is not None and by_day.path == path
             made = compose_window(conn, morning, ORIGIN)
             assert made is not None and made.path == path
             sent = morning.date()  # the heading is the morning readers get it, not the day it went up (H18 #394)
