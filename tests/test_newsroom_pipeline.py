@@ -122,6 +122,113 @@ def test_collect_flag_off_reads_nothing() -> None:
     assert polled == [] and calls == []
 
 
+class RecordingConn:
+    """Stands in for the database where a run only records itself."""
+
+    def __init__(self, fail_on: str | None = None) -> None:
+        self.runs: list[tuple[str, str, dict[str, Any]]] = []
+        self.fail_on = fail_on
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()) -> None:
+        if "insert into app.news_runs" in query:
+            stage, status, summary = params[0], params[1], params[5].obj
+            if stage == self.fail_on:
+                raise RuntimeError("insert failed for https://secret.example/path")
+            self.runs.append((stage, status, summary))
+
+
+def test_a_run_ends_with_one_numbers_only_summary_row_and_log_line(capsys: pytest.CaptureFixture[str]) -> None:
+    conn = RecordingConn()
+    factory, _ = _caller(_draft())
+    out = run(conn, flags=NewsroomFlags(), today=TODAY, poll=lambda: [], repo="o/inbox", fetcher=_fetcher,
+              model_caller=factory)  # fmt: skip
+    assert [(stage, status) for stage, status, _ in conn.runs] == [("intake", "disabled"), ("summary", "disabled")]
+    (line,) = capsys.readouterr().out.splitlines()
+    logged = json.loads(line)
+    assert logged == conn.runs[-1][2] == out["summary"]
+    assert logged["event"] == "run_summary" and logged["draft"]["status"] == "not_run"
+
+
+def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() -> None:
+    out = {
+        "today": "2026-12-08",
+        "intake": {
+            "issues": 4,
+            "outcomes": {"ingested": 1, "duplicate_noop": 2},
+            "candidates_inserted": 2,
+            "invalid": ["#7: items[0] canonical_url/url must be https://, got 'http://leak.example/a'"],
+            "issues_untrusted": 0,
+            "issues_invalid": 1,
+            "issues_new": 1,
+            "issues_with_items": 1,
+            "items": 3,
+            "items_known": 1,
+        },
+        "direct": {
+            "sources": {
+                "fda-oncology": {"ok": False, "items": 0, "new": 0, "baseline": 0, "known": 0, "error": "HTTP 403 x"},
+                "onclive": {"ok": True, "items": 12, "new": 1, "baseline": 0, "known": 11},
+            },
+            "candidates_inserted": 1,
+            "failed": ["fda-oncology"],
+        },
+        "draft": {
+            "status": "budget_stopped",
+            "candidates": 5,
+            "drafted": 2,
+            "counts": {"published": 1, "gate_hold": 1, "rejected": 1, "budget_stopped": 2},
+            "events": [{"id": "2026-12-08-abc", "risk_tier": "low", "published": True}],
+            "rejections": [{"url": "https://leak.example/b", "status": "gate_hold", "reason": "PERIQxA 41%"}],
+        },
+    }
+    summary = pipeline.run_summary(out, "budget_stopped")
+    text = json.dumps(summary, ensure_ascii=False)
+    for leaked in ("http", "leak.example", "PERIQxA", "HTTP 403", "#7", "2026-12-08-abc"):
+        assert leaked not in text
+    assert summary["intake"] == {
+        "issues_seen": 4, "issues_untrusted": 0, "issues_invalid": 1, "issues_new": 1, "issues_with_items": 1,
+        "items": 3, "items_known": 1, "candidates_inserted": 2,
+    }  # fmt: skip
+    assert summary["sources"]["fda-oncology"] == {"fetched": 0, "parsed": 0, "new": 0, "baseline": 0, "known": 0}
+    assert summary["sources_fetched"] == 1 and summary["sources_with_items"] == 1
+    assert summary["draft"] == {
+        "status": "budget_stopped", "candidates": 5, "drafted": 2, "published": 1, "stored_draft": 0, "held": 1,
+        "rejected": 1, "budget_stopped": 2, "not_selected": 0,
+    }  # fmt: skip
+
+    def numbers_or_names(value: Any) -> bool:
+        if isinstance(value, dict):
+            return all(isinstance(k, str) and numbers_or_names(v) for k, v in value.items())
+        return isinstance(value, int) or (isinstance(value, str) and len(value) <= 20 and " " not in value)
+
+    assert numbers_or_names(summary)
+
+
+def test_a_summary_row_that_cannot_be_stored_does_not_stop_the_run(capsys: pytest.CaptureFixture[str]) -> None:
+    conn = RecordingConn(fail_on="summary")
+    factory, _ = _caller(_draft())
+    out = run(conn, flags=NewsroomFlags(), today=TODAY, poll=lambda: [], repo="o/inbox", fetcher=_fetcher,
+              model_caller=factory)  # fmt: skip
+    assert out["intake"] == "disabled"
+    logged = json.loads(capsys.readouterr().out)
+    assert logged["summary_row"] == "not stored: RuntimeError" and "secret.example" not in json.dumps(logged)
+
+
+def test_main_prints_only_the_summary_line(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import contextlib
+
+    import psycopg
+
+    monkeypatch.setenv(pipeline.DATABASE_ENV, "postgresql://unused")
+    monkeypatch.setenv(pipeline.INBOX_REPO_ENV, "o/inbox")
+    for flag in ("NEWSROOM_COLLECT_ENABLED", "NEWSROOM_DRAFT_ENABLED", "NEWSROOM_AUTO_PUBLISH_ENABLED"):
+        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: contextlib.nullcontext(RecordingConn()))
+    assert pipeline.main() == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["event"] == "run_summary"
+
+
 needs_db = pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
 
 
@@ -324,6 +431,12 @@ def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budge
         ).fetchone()
         assert failed is not None and float(failed[0]) == 0.5 and failed[1] == 1
         assert pipeline.budget_for_today(conn, TODAY).monthly_spent_usd == 0.5
+        # The run that raised still left its numbers-only summary.
+        summary = conn.execute(
+            "select status, summary->'draft'->>'status' from app.news_runs where stage = 'summary'"
+            " order by started_at desc limit 1"
+        ).fetchone()
+        assert summary == ("failed", "failed")
 
 
 @needs_db
@@ -592,3 +705,25 @@ def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
         assert url == targeted_url
         assert onclive_url in (meta or {}).get("related_urls", [])
         assert (meta or {}).get("story_key") == "drug:arr-217|fast-track"
+
+
+@needs_db
+def test_held_and_gate_stopped_candidates_are_marked_for_the_admin_list() -> None:
+    bad, _ = _caller(_draft(numbers="12% 與 41%"))
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        out = run(
+            conn,
+            flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+            today=TODAY,
+            poll=lambda: [{"number": 41, "body": _body(ITEMS), "author_association": "OWNER"}],
+            repo="o/inbox",
+            fetcher=_fetcher,
+            model_caller=bad,
+        )
+        assert out["draft"]["counts"] == {"gate_hold": 1, "not_selected": 1}
+        assert out["summary"]["draft"]["held"] == 1
+        routes = dict(conn.execute("select canonical_url, gate_route from app.news_candidates").fetchall())
+        # The gate's hold is listed; the knee study closed as not selected is not.
+        assert routes == {TRIAL_URL: "gate_hold", OTHER_URL: None}
+        listed = conn.execute("select canonical_url, gate_route from app.admin_news_gate_queue").fetchall()
+        assert listed == [(TRIAL_URL, "gate_hold")]
