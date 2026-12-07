@@ -72,6 +72,8 @@ TABLES = [
     "surgeon_identity_fingerprints",
     "corrections",
     "newsroom_alert_mail",
+    "reviewer_auth_failures",
+    "reviewer_auth_alerts",
 ]
 VIEWS = [
     "public_papers",

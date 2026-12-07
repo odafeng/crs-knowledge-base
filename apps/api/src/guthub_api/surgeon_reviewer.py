@@ -12,7 +12,9 @@ repeat the roster check, and never leave this module.
 
 Access is a static bearer token (GUTHUB_REVIEWER_TOKEN, settings.py), separate from sessions and the admin role: it
 opens this route and nothing else, and it can never write. Unset, the route answers 404 as if it did not exist. Every
-read logs one line: the route, the number of rows and the status, never the token or any detail.
+read logs one line: the route, the number of rows and the status, never the token or any detail. A 401 is counted per
+source, and an accepted token resets that count, so the daily mail can tell the admins about a source that keeps
+guessing (reviewer_alerts.py); that count is the only row the route's use ever writes, outside the read-only query.
 """
 
 import hmac
@@ -23,6 +25,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from guthub_api import reviewer_alerts
 from guthub_api.accounts import PRIVATE
 from guthub_api.db import Conn, get_conn
 from guthub_api.surgeon_autoapprove import Reason, evaluate_rules
@@ -46,7 +49,9 @@ def require_reviewer(request: Request) -> None:
     presented = token.strip().encode() if scheme.lower() == "bearer" else b""
     if not hmac.compare_digest(presented, expected):
         logger.warning("reviewer queue refused route=%s status=%d", ROUTE, 401)
+        reviewer_alerts.refused(request)  # never raises, so the answer stays this 401
         raise HTTPException(status_code=401, detail="Reviewer token required", headers={"WWW-Authenticate": "Bearer"})
+    reviewer_alerts.accepted(request)
 
 
 class ReviewerRow(BaseModel):
