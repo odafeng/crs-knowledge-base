@@ -72,7 +72,8 @@ def content() -> Iterator[None]:
             )
         conn.execute(
             "insert into app.news (id, paper_id, published_at, headline, dek, key, body, review_status)"
-            " values (%s, %s, '2026-12-01', '[\"Q2\"]', 'dek', '{}', '[]', 'auto')",
+            " values (%s, %s, '2026-12-01', '[\"Q2\"]', 'dek', '{\"label\": \"PFS HR\", \"value\": \"0.60\"}', '[]',"
+            " 'auto')",
             (NEWS, PAPER),
         )
         for eid, status in ((EVENT, "published"), (DRAFT_EVENT, "draft")):
