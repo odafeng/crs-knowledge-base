@@ -332,6 +332,38 @@ def test_scan_is_fast_on_the_longest_post() -> None:
 
 # --- the reusable refusal ---------------------------------------------------------------------------------------------
 
+#: Attributes every LogRecord carries on its own, plus the two a Formatter adds.
+_LOG_RECORD_BUILTINS = frozenset(logging.LogRecord("", logging.INFO, "", 0, "", None, None).__dict__) | {
+    "message",
+    "asctime",
+}
+
+
+def logged_text(record: logging.LogRecord) -> str:
+    """What the application wrote into `record`: the formatted message and every `extra` attribute.
+
+    LogRecord's own runtime metadata (created, msecs, thread, process, ...) is left out: a timestamp such as
+    `created=1796684841.9198568` contains "1985" by chance, which made the PHI checks below fail at random.
+    """
+    extras = {key: value for key, value in record.__dict__.items() if key not in _LOG_RECORD_BUILTINS}
+    return f"{record.getMessage()} {extras}"
+
+
+def test_logged_text_keeps_message_and_extras_but_not_runtime_metadata() -> None:
+    logger = logging.getLogger("guthub_api.test")
+    extra = {"where": "test.endpoint", "phi": {"phone": 1}, "note": "生日 1985/03/12"}
+    record = logger.makeRecord(
+        logger.name, logging.INFO, __file__, 1, "patient %s", ("data refused",), None, extra=extra
+    )
+    record.created = 1796684841.9198568  # this record only; the logging clock is untouched
+    record.message = record.getMessage()  # as a Formatter would set it
+    text = logged_text(record)
+    for part in ("patient data refused", "test.endpoint", "'phone': 1", "1985/03/12"):
+        assert part in text
+    for key in ("created", "msecs", "relativeCreated", "thread", "process", "pathname", "lineno", "message"):
+        assert key not in text
+    assert "9198568" not in text
+
 
 def test_reject_if_phi_raises_one_generic_422_and_logs_counts_only(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO, logger="guthub_api")
@@ -342,7 +374,7 @@ def test_reject_if_phi_raises_one_generic_422_and_logs_counts_only(caplog: pytes
     [record] = [r for r in caplog.records if r.getMessage() == "patient data refused"]
     assert record.__dict__["where"] == "test.endpoint"
     assert record.__dict__["phi"] == {"phone": 1, "email": 1}
-    logged = " ".join(str(value) for value in record.__dict__.values())
+    logged = logged_text(record)
     for secret in (FAKE_PHONE, "0900135246", FAKE_EMAIL, "example.test"):
         assert secret not in logged
 
@@ -421,7 +453,7 @@ def test_every_public_text_endpoint_refuses_before_touching_the_database(
         assert response.headers["Cache-Control"] == "no-store"
         for secret in secrets:
             assert secret not in response.text
-    logged = " ".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
+    logged = " ".join(logged_text(r) for r in caplog.records)
     for secret in secrets:
         assert secret not in logged
     refusals = [r for r in caplog.records if r.getMessage() == "patient data refused"]
