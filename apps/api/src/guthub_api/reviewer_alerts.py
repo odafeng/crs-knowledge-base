@@ -16,17 +16,25 @@ its exception type only, and the 401 goes out as before. It never waits for the 
 most 10): it records only while no other recording runs in the process (RECORDERS) and the pool has an idle connection
 with no request waiting for one, and otherwise skips. The one wait left is RACE_TIMEOUT, when another thread takes that
 idle connection between the check and the checkout. An accepted token's reset is skipped the same way. Skips are
-counted and logged as numbers only, at most once a minute (SKIP_LOG_EVERY).
+logged as numbers only, at most once a minute (SKIP_LOG_EVERY).
 
-The counter table is bounded on write: a new source is tracked only while fewer than MAX_SOURCES are, so a flood of
-sources (many IPv6 /64s) cannot grow it without end, and sources already tracked keep counting. Before a new source
-is added, up to PRUNE_BATCH rows untouched for a day are deleted, so stale rows go without the daily job. The API does not send the mail. The daily comment-digest job
+Skips are also counted for the daily mail, so a busy pool or a full table cannot hide a source silently. A skip has no
+connection to write with, so the process keeps it in memory and the next recording that gets a connection adds every
+pending count to app.reviewer_auth_skips with the same checkout (FLUSH), and so does the app's shutdown. Each process
+writes only its own row (WRITER), so instances never contend for a row and their counts add up in the job. Counts are
+lost only if the process dies without a graceful shutdown before any later recording got a connection.
+
+The counter table is bounded on write: a new source is tracked only while fewer than MAX_SOURCES are. At the cap, rows
+untouched for a day (the oldest first, at most EVICT_BATCH, rows another recording holds skipped) are evicted to make
+room; if there are none, the new source is not tracked and counted as at_cap, and sources already tracked keep
+counting. Below the cap the daily job prunes stale rows. The API does not send the mail. The daily comment-digest job
 (maintenance.py) mails every alert not mailed yet to the admin accounts, at most one mail per Taiwan day, with the
 stored-payload pattern of the Newsroom alerts (app.newsroom_alert_mail, alert id reviewer_auth_failures): the mail is
 stored before it is sent and every retry sends that payload. So the alert is not immediate; it comes with the 07:30
 mail, and nothing is sent where that job is off (COMMENT_DIGEST_ENABLED). A mail carries the alert id, the threshold,
-and per source its 12-character hash prefix, its count of consecutive 401s and the window. Logs carry numbers and the
-hash prefix only.
+the skip counts since the previous mail, and per source its 12-character hash prefix, its count of consecutive 401s
+and the window. Skipped 401s or sources at the cap are worth a mail of their own even with no source alerted. Logs
+carry numbers and the hash prefix only.
 """
 
 import hashlib
@@ -38,6 +46,7 @@ from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import psycopg
 from fastapi import Request
@@ -67,8 +76,11 @@ LISTED = 20  # sources listed in one mail; the rest are counted
 RECORDERS = 1  # recordings at once per process, so they never hold more than this many of the pool's connections
 RACE_TIMEOUT = 0.01  # seconds, only if another thread takes the idle connection between the check and the checkout
 SKIP_LOG_EVERY = 60.0  # seconds between two log lines counting skipped recordings
-MAX_SOURCES = 1000  # sources tracked at once; a new source beyond this is not tracked
-PRUNE_BATCH = 100  # stale rows deleted at most, each time a new source is added
+MAX_SOURCES = 1000  # sources tracked at once; beyond this a new source needs a stale row to evict
+EVICT_BATCH = 100  # stale rows evicted at most, when a new source finds the table full
+SHUTDOWN_TIMEOUT = 1.0  # seconds the shutdown waits for a connection to save the pending skip counts
+REASONS = ("busy_401", "busy_200", "at_cap")
+WRITER = uuid4()  # this process's row in app.reviewer_auth_skips: random, so it says nothing about the host
 CONTEXT = b"guthub/reviewer-401-source/v1"
 
 
@@ -102,9 +114,9 @@ BUMP = (
     " where f.source_hash = %(source)s"
     " returning recent, failures"
 )
-# Before a new source: a bounded batch of rows untouched for a day, oldest first, through the updated_at index. Rows
-# another recording has locked are skipped, never waited for.
-PRUNE = (
+# At the cap: a bounded batch of rows untouched for a day, oldest first, through the updated_at index. Rows another
+# recording has locked are skipped, never waited for.
+EVICT = (
     "delete from app.reviewer_auth_failures where source_hash in ("
     " select source_hash from app.reviewer_auth_failures where updated_at < %(cutoff)s"
     " order by updated_at limit %(limit)s for update skip locked)"
@@ -127,18 +139,36 @@ ALERT = (
     " failures = greatest(a.failures, excluded.failures), last_at = greatest(a.last_at, excluded.last_at)"
     " returning (xmax = 0) as inserted"
 )
+# This process's pending skip counts, added to its own row.
+FLUSH = (
+    "insert into app.reviewer_auth_skips as s (writer, busy_401, busy_200, at_cap)"
+    " values (%(writer)s, %(busy_401)s, %(busy_200)s, %(at_cap)s)"
+    " on conflict (writer) do update set busy_401 = s.busy_401 + excluded.busy_401,"
+    " busy_200 = s.busy_200 + excluded.busy_200, at_cap = s.at_cap + excluded.at_cap"
+)
+SKIPPED = (
+    "select coalesce(sum(busy_401), 0)::bigint as busy_401, coalesce(sum(busy_200), 0)::bigint as busy_200,"
+    " coalesce(sum(at_cap), 0)::bigint as at_cap from app.reviewer_auth_skips"
+)
+# Every instance's counts, read and reset at once: run only in the transaction that stores the mail carrying them.
+TAKE_SKIPPED = (
+    "with taken as (delete from app.reviewer_auth_skips returning busy_401, busy_200, at_cap)"
+    " select coalesce(sum(busy_401), 0)::bigint as busy_401, coalesce(sum(busy_200), 0)::bigint as busy_200,"
+    " coalesce(sum(at_cap), 0)::bigint as at_cap from taken"
+)
 
 
 def record_failure(conn: Conn, source: bytes, now: datetime) -> tuple[int, bool] | None:
     """Count one 401 from `source` at `now`. Returns its consecutive 401s and whether this one made the day's alert, or
-    None when `source` is new and MAX_SOURCES are tracked already, so it is not tracked."""
+    None when `source` is new, MAX_SOURCES are tracked already and none of them is a day stale, so it is not tracked."""
     with conn.transaction():
         row = conn.execute(BUMP, {"source": source, "now": now}).fetchone()
         if row is None:
-            conn.execute(PRUNE, {"cutoff": now - KEEP_SOURCES, "limit": PRUNE_BATCH})
             tracked = conn.execute(TRACKED, {"cap": MAX_SOURCES}).fetchone()
             if tracked is not None and tracked["n"] >= MAX_SOURCES:
-                return None
+                evicted = conn.execute(EVICT, {"cutoff": now - KEEP_SOURCES, "limit": EVICT_BATCH}).rowcount
+                if evicted < 1:
+                    return None
             row = conn.execute(FAIL, {"source": source, "now": now}).fetchone()
             assert row is not None
         recent: list[datetime] = row["recent"]
@@ -164,17 +194,19 @@ def record_success(conn: Conn, source: bytes) -> None:
 
 
 class _Skips:
-    """Recordings skipped since the last log line, logged at most once every SKIP_LOG_EVERY seconds: counts only, so a
-    flood cannot flood the log."""
+    """Skipped recordings, counted twice: since the last log line, logged at most once every SKIP_LOG_EVERY seconds
+    (counts only, so a flood cannot flood the log), and since the last flush to app.reviewer_auth_skips (pending)."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.counts: Counter[str] = Counter()
+        self.pending: Counter[str] = Counter()
         self.logged_at: float | None = None
 
     def add(self, reason: str) -> None:
         with self.lock:
             self.counts[reason] += 1
+            self.pending[reason] += 1
             now = monotonic()
             if self.logged_at is not None and now - self.logged_at < SKIP_LOG_EVERY:
                 return
@@ -186,9 +218,43 @@ class _Skips:
             counts["at_cap"],
         )
 
+    def take(self) -> Counter[str]:
+        with self.lock:
+            pending, self.pending = self.pending, Counter()
+        return pending
+
+    def restore(self, pending: Counter[str]) -> None:
+        with self.lock:
+            self.pending.update(pending)
+
 
 _skips = _Skips()
 _recorders = threading.BoundedSemaphore(RECORDERS)
+
+
+def _flush(conn: Conn) -> None:
+    """Add the pending skip counts to this process's row, on a connection a recording already holds. One statement,
+    and none when nothing is pending. On failure the counts stay pending for the next connection."""
+    pending = _skips.take()
+    if not pending:
+        return
+    try:
+        conn.execute(FLUSH, {"writer": WRITER, **{reason: pending[reason] for reason in REASONS}})
+    except Exception as error:
+        _skips.restore(pending)
+        logger.warning("reviewer 401 skip counts not saved error=%s", type(error).__name__)
+
+
+def flush_at_shutdown(pool: "ConnectionPool[Conn] | None") -> None:
+    """Save the pending skip counts before the pool closes, so a graceful shutdown loses none. No request is waiting
+    any more; it still waits at most SHUTDOWN_TIMEOUT. Never raises."""
+    if pool is None or not _skips.pending:
+        return
+    try:
+        with pool.connection(timeout=SHUTDOWN_TIMEOUT) as conn:
+            _flush(conn)
+    except Exception as error:
+        logger.warning("reviewer 401 skip counts not saved at shutdown error=%s", type(error).__name__)
 
 
 def _idle(pool: "ConnectionPool[Conn]") -> bool:
@@ -215,13 +281,16 @@ def _record(request: Request, status: int) -> None:
             with pool.connection(timeout=RACE_TIMEOUT) as conn:
                 if status != 401:
                     record_success(conn, source)
+                    _flush(conn)
                     return
                 counted = record_failure(conn, source, datetime.now(UTC))
+                if counted is None:
+                    _skips.add("at_cap")
+                _flush(conn)  # this at_cap and every skip still pending, with the same checkout
         except PoolTimeout:  # the idle connection went to another thread first
             _skips.add(busy)
             return
         if counted is None:
-            _skips.add("at_cap")
             return
         failures, alerted = counted
         if alerted:
@@ -250,13 +319,21 @@ def _taipei(at: datetime) -> str:
     return at.astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M")
 
 
-def render(alerts: list[dict[str, Any]], to: list[str]) -> dict[str, Any]:
-    """The alert id, the rule, and per source its hash prefix, consecutive 401s and window. Nothing else."""
+def worth_a_mail(skipped: dict[str, int]) -> bool:
+    """Skipped 401s or sources turned away at the cap could hide a source, so they are mailed even with no alert. A
+    skipped reset alone is not: it waits in the table for the next mail."""
+    return skipped["busy_401"] > 0 or skipped["at_cap"] > 0
+
+
+def render(alerts: list[dict[str, Any]], skipped: dict[str, int], to: list[str]) -> dict[str, Any]:
+    """The alert id, the rule, the skip counts, and per source its hash prefix, consecutive 401s and window. Nothing
+    else."""
     lines = [
         f"alert: {ALERT_ID}",
         f"route: {ROUTE}",
         f"threshold: {THRESHOLD} consecutive 401s within {int(WINDOW.total_seconds()) // 60} minutes",
         f"sources: {len(alerts)}",
+        "skipped since the previous mail: " + " ".join(f"{reason}={skipped[reason]}" for reason in REASONS),
         "",
     ]
     for a in alerts[:LISTED]:
@@ -276,12 +353,17 @@ def render(alerts: list[dict[str, Any]], to: list[str]) -> dict[str, Any]:
     }
 
 
+def _counts(row: dict[str, Any] | None) -> dict[str, int]:
+    return {reason: int(row[reason]) if row else 0 for reason in REASONS}
+
+
 def send_reviewer_alerts(
     url: str, api_key: str | None, base: str = RESEND_API, now: datetime | None = None
 ) -> dict[str, Any]:
-    """Mail the alerts not mailed yet, as one mail per Taiwan day, to the admin accounts, and retry a stored mail not
-    yet accepted. Without a key it is a dry run that sends, records and prunes nothing. Never raises: a failure is
-    reported by the exception's type only."""
+    """Mail the alerts not mailed yet and the skip counts, as one mail per Taiwan day, to the admin accounts, and retry
+    a stored mail not yet accepted. The counts are reset only in the transaction that stores the mail carrying them, so
+    a failed send loses none: the retry sends them as stored. Without a key it is a dry run that sends, records, resets
+    and prunes nothing. Never raises: a failure is reported by the exception's type only."""
     now = now or datetime.now(UTC)
     day: date = now.astimezone(TAIPEI).date()
     try:
@@ -295,38 +377,45 @@ def send_reviewer_alerts(
                 (ALERT_ID, day - timedelta(days=RETRY_DAYS)),
             ).fetchall()
             retry: list[date] = [r["day"] for r in stored if r["sent_at"] is None]
-            # One mail a day: once today's is stored, alerts due later wait for tomorrow's.
+            # One mail a day: once today's is stored, alerts due and skips counted later wait for tomorrow's.
+            stored_today = any(r["day"] == day for r in stored)
             pending = (
                 []
-                if any(r["day"] == day for r in stored)
+                if stored_today
                 else cur.execute(
                     "select source_hash, day, failures, first_at, last_at from app.reviewer_auth_alerts"
                     " where mail_day is null order by first_at, source_hash"
                 ).fetchall()
             )
-            if not retry and not pending:
+            skipped: dict[str, int] = (
+                dict.fromkeys(REASONS, 0) if stored_today else _counts(cur.execute(SKIPPED).fetchone())
+            )
+            if not retry and not pending and not worth_a_mail(skipped):
                 return {"status": "nothing"}
             if api_key is None:
-                return {"status": "dry-run", "sources": len(pending), "retry": len(retry)}
-            if pending:
+                return {"status": "dry-run", "sources": len(pending), "retry": len(retry), "skipped": skipped}
+            if pending or worth_a_mail(skipped):
                 recipients = [r["email"] for r in cur.execute("select email from app.feedback_recipients()").fetchall()]
                 if not recipients and not retry:
-                    return {"status": "no-recipients", "sources": len(pending)}
+                    return {"status": "no-recipients", "sources": len(pending), "skipped": skipped}
                 if recipients:
                     with conn.transaction():
-                        stored_today = cur.execute(
+                        skipped = _counts(cur.execute(TAKE_SKIPPED).fetchone())
+                        inserted = cur.execute(
                             "insert into app.newsroom_alert_mail (alert_id, day, payload) values (%s, %s, %s)"
                             " on conflict do nothing returning day",
-                            (ALERT_ID, day, Jsonb(render(pending, recipients))),
+                            (ALERT_ID, day, Jsonb(render(pending, skipped, recipients))),
                         ).fetchone()
-                        if stored_today is not None:
-                            cur.execute(
-                                "update app.reviewer_auth_alerts a set mail_day = %s"
-                                " from unnest(%s::bytea[], %s::date[]) as p(source_hash, day)"
-                                " where a.source_hash = p.source_hash and a.day = p.day and a.mail_day is null",
-                                (day, [r["source_hash"] for r in pending], [r["day"] for r in pending]),
-                            )
-                            retry.append(day)
+                        if inserted is None:
+                            # Another run stored today's mail first: undo the reset, the counts wait for tomorrow's.
+                            raise psycopg.Rollback
+                        cur.execute(
+                            "update app.reviewer_auth_alerts a set mail_day = %s"
+                            " from unnest(%s::bytea[], %s::date[]) as p(source_hash, day)"
+                            " where a.source_hash = p.source_hash and a.day = p.day and a.mail_day is null",
+                            (day, [r["source_hash"] for r in pending], [r["day"] for r in pending]),
+                        )
+                        retry.append(day)
             sent: list[str] = []
             failed: list[str] = []
             for mail_day in retry:
@@ -352,7 +441,13 @@ def send_reviewer_alerts(
                     (ALERT_ID, mail_day),
                 )
                 sent.append(mail_day.isoformat())
-            return {"status": "failed" if failed else "sent", "sources": len(pending), "sent": sent, "failed": failed}
+            return {
+                "status": "failed" if failed else "sent",
+                "sources": len(pending),
+                "skipped": skipped,
+                "sent": sent,
+                "failed": failed,
+            }
     except Exception as error:
         logger.warning("reviewer alerts not evaluated error=%s", type(error).__name__)
         return {"status": "failed", "error": type(error).__name__}
