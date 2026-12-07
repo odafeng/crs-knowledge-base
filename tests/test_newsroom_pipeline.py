@@ -431,12 +431,13 @@ def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budge
         ).fetchone()
         assert failed is not None and float(failed[0]) == 0.5 and failed[1] == 1
         assert pipeline.budget_for_today(conn, TODAY).monthly_spent_usd == 0.5
-        # The run that raised still left its numbers-only summary.
-        summary = conn.execute(
+        # The run that raised still left its numbers-only summary. Both runs share this transaction, so their rows
+        # carry the same started_at (now() is the transaction's start) and cannot be told apart by ordering on it.
+        summaries = conn.execute(
             "select status, summary->'draft'->>'status' from app.news_runs where stage = 'summary'"
-            " order by started_at desc limit 1"
-        ).fetchone()
-        assert summary == ("failed", "failed")
+            " and started_at = now()"
+        ).fetchall()
+        assert sorted(summaries) == [("failed", "failed"), ("partial", "disabled")]
 
 
 @needs_db
