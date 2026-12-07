@@ -670,6 +670,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/surgeon-reviewer/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The pending applications and provisional members, de-identified for an outside reviewer, oldest first. Per row only the account id, when it applied, its kind, whether each automatic rule passed and a fixed reason; never a name, hospital, certificate digits, mail address or display name. Read-only.
+         * @description The bearer is the separate reviewer token (GUTHUB_REVIEWER_TOKEN), not a session, and opens this route only; sessions and the admin role do not open it. 404 while no reviewer token is configured. Set Cache-Control: private, no-store.
+         */
+        get: operations["listSurgeonQueueForReviewer"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/daily-pick": {
         parameters: {
             query?: never;
@@ -1982,6 +2002,30 @@ export interface components {
                 displayName: string;
                 /** Format: date-time */
                 since: string;
+            }[];
+        };
+        SurgeonReviewerQueue: {
+            rows: {
+                /** Format: uuid */
+                accountId: string;
+                /**
+                 * Format: date-time
+                 * @description When the application was submitted; for a provisional member, when it was granted.
+                 */
+                appliedAt: string;
+                /** @enum {string} */
+                kind: "pending" | "provisional";
+                /** @description The society's doctor map shows this name at this hospital; false when the map could not be read. */
+                rosterListed: boolean;
+                /** @description The applicant signed in from a mailbox at the stated hospital's domain. */
+                mailDomainMatch: boolean;
+                /** @description The identity matches another account's application, a member, someone rejected or revoked, or a provisional account deleted before its check. */
+                repeatIdentity: boolean;
+                /**
+                 * @description The first rule that failed, in this order (repeat identity, the map, the mailbox), or passed.
+                 * @enum {string}
+                 */
+                reason: "passed" | "repeat_identity" | "roster_unavailable" | "roster_unlisted" | "email_mismatch";
             }[];
         };
         PaperFollows: {
@@ -3529,6 +3573,30 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listSurgeonQueueForReviewer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SurgeonReviewerQueue"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             422: components["responses"]["InvalidRequest"];
             503: components["responses"]["Unavailable"];

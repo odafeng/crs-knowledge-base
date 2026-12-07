@@ -145,6 +145,8 @@ def test_comment_requests_cannot_choose_an_author_or_moderation_state():
 ANONYMOUS_WRITES = {"/push/subscription", "/semantic-search", "/digest/unsubscribe", "/feedback", "/line/webhook"}
 # Public, but a session adds to the answer: semantic search returns forum threads to verified members (H8).
 OPTIONAL_SESSION = {"/semantic-search"}
+# Opened by the outside reviewer's own token, not the admin role (ADR-0022): read-only and de-identified.
+REVIEWER_TOKEN_READS = {"/admin/surgeon-reviewer/queue"}
 
 
 def test_authentication_and_private_response_boundaries_are_explicit():
@@ -163,7 +165,8 @@ def test_authentication_and_private_response_boundaries_are_explicit():
             if private:
                 assert "private, no-store" in operation["description"]
             if path.startswith("/admin/"):
-                assert operation["x-required-permission"] == "comments:moderate"
+                permission = "reviewer-token" if path in REVIEWER_TOKEN_READS else "comments:moderate"
+                assert operation["x-required-permission"] == permission
 
 
 def test_invalid_research_and_unknown_response_fields_fail_validation():

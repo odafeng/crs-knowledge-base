@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     # granted automatically and no fingerprint is stored (ADR-0047).
     identity_pepper: SecretStr | None = None
     identity_pepper_v2: SecretStr | None = None
+    # The outside reviewer's bearer token (surgeon_reviewer.py, ADR-0022): opens GET /admin/surgeon-reviewer/queue, a
+    # read-only, de-identified view of the surgeon queue, and no other route; it can never write. Only from the
+    # environment (Secret Manager), never in the repo or a log; surrounding whitespace is ignored. Unset or blank: the
+    # route answers 404. Rotate every 90 days: add a new random Secret Manager version, redeploy, and the old token
+    # stops working at once, since only the value deployed is accepted.
+    reviewer_token: SecretStr | None = None
     # Natural-language search (H3 #125): the Voyage AI key (Secret Manager voyage-api-key). Unset: the endpoint
     # answers 503 and the site offers keyword search only.
     voyage_api_key: SecretStr | None = None
