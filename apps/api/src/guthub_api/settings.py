@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     # Approve at once when the map and a hospital mailbox match. Off until Supabase email confirmations are on: with
     # them off, an email change applies without confirming the new address, so the token's email proves nothing.
     surgeon_auto_approve: bool = False
+    # The HMAC key for surgeon identity fingerprints (surgeon_identity.py; Secret Manager identity-pepper, a random
+    # 32-byte value). Never logged. Unset: nobody is granted automatically and no fingerprint is stored.
+    identity_pepper: SecretStr | None = None
     # Natural-language search (H3 #125): the Voyage AI key (Secret Manager voyage-api-key). Unset: the endpoint
     # answers 503 and the site offers keyword search only.
     voyage_api_key: SecretStr | None = None

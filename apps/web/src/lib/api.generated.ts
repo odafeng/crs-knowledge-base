@@ -530,18 +530,18 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Whether the signed-in reader is a verified colorectal surgeon member, or has applied.
+         * Whether the signed-in reader is a colorectal surgeon member (full or provisional), or has applied.
          * @description Requires a verified session. Set Cache-Control: private, no-store.
          */
         get: operations["getSurgeonMembership"];
         /**
          * Apply, or replace a pending application; 403 until a display name is chosen, 409 once verified.
-         * @description Requires a verified session. Set Cache-Control: private, no-store. The details are deleted once the application is decided or withdrawn.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. The details are deleted once the application is decided or withdrawn; a provisional membership keeps them until the maintainer's spot-check.
          */
         put: operations["applyForSurgeonMembership"];
         post?: never;
         /**
-         * Withdraw a pending application and delete its details; a verified membership is unaffected.
+         * Withdraw a pending application and delete its details; a verified membership is unaffected, a provisional one cannot be withdrawn (409).
          * @description Requires a verified session. Set Cache-Control: private, no-store.
          */
         delete: operations["withdrawSurgeonApplication"];
@@ -558,7 +558,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Pending applications, oldest first, with the details the maintainer checks.
+         * Pending applications (not provisional members), oldest first, with the details the maintainer checks.
          * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission.
          */
         get: operations["listSurgeonApplications"];
@@ -590,6 +590,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/surgeon-provisional": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Provisional members awaiting the spot-check, oldest first, with the details to check; overdue once older than 24 hours, never confirmed automatically.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission.
+         */
+        get: operations["listProvisionalSurgeons"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/surgeon-provisional/{accountId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm (full membership) or revoke a provisional member; the details are deleted either way.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. Records who decided, never the details.
+         */
+        post: operations["spotCheckProvisionalSurgeon"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/surgeons": {
         parameters: {
             query?: never;
@@ -598,7 +638,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Verified colorectal surgeon members.
+         * Full colorectal surgeon members; provisional ones are listed under /admin/surgeon-provisional.
          * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission.
          */
         get: operations["listSurgeonMembers"];
@@ -621,7 +661,7 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Revoke a membership; recorded in the audit trail.
+         * Revoke a full or provisional membership; recorded in the audit trail.
          * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission.
          */
         delete: operations["revokeSurgeonMembership"];
@@ -1734,8 +1774,11 @@ export interface components {
             started: boolean;
         };
         SurgeonMembership: {
-            /** @enum {string} */
-            status: "none" | "pending" | "verified";
+            /**
+             * @description provisional opens the forum like verified, until the maintainer's spot-check.
+             * @enum {string}
+             */
+            status: "none" | "pending" | "provisional" | "verified";
             /** Format: date-time */
             since: string | null;
         };
@@ -1762,6 +1805,8 @@ export interface components {
                  * @enum {string}
                  */
                 roster: "listed" | "unlisted" | "unavailable";
+                /** @description The name with the hospital, or with the certificate digits, matches another account's application, a member, or someone rejected or revoked. */
+                repeatIdentity: boolean;
             }[];
         };
         SemanticQuery: {
@@ -1785,6 +1830,28 @@ export interface components {
         SurgeonDecisionResult: {
             /** @enum {string} */
             status: "verified" | "rejected";
+        };
+        SurgeonProvisionalList: {
+            members: {
+                /** Format: uuid */
+                accountId: string;
+                displayName: string;
+                realName: string;
+                hospital: string;
+                certificateDigits: string;
+                /** Format: date-time */
+                grantedAt: string;
+                /** @description Granted more than 24 hours ago and still not checked. */
+                overdue: boolean;
+            }[];
+        };
+        SurgeonSpotCheck: {
+            /** @enum {string} */
+            decision: "confirm" | "revoke";
+        };
+        SurgeonSpotCheckResult: {
+            /** @enum {string} */
+            status: "verified" | "revoked";
         };
         SurgeonMemberList: {
             surgeons: {
@@ -3146,7 +3213,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Accepted. Pending review, or verified at once when the society's doctor map lists the name at the hospital and the session was opened from a link mailed to that hospital's domain (H10). */
+            /** @description Accepted. Pending review, or provisional at once when the society's doctor map lists the name at the hospital, the session was opened from a link mailed to that hospital's domain (H10), and no other application, member, or rejected or revoked applicant shares the name with the hospital or with the certificate digits. A provisional member uses the forum like a full one until the maintainer confirms or revokes; nothing confirms it automatically. */
             202: {
                 headers: {
                     [name: string]: unknown;
@@ -3180,6 +3247,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["InvalidRequest"];
             503: components["responses"]["Unavailable"];
         };
@@ -3230,6 +3298,61 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SurgeonDecisionResult"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listProvisionalSurgeons: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SurgeonProvisionalList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    spotCheckProvisionalSurgeon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: components["parameters"]["AccountId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SurgeonSpotCheck"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SurgeonSpotCheckResult"];
                 };
             };
             401: components["responses"]["Unauthorized"];

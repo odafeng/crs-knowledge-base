@@ -1,9 +1,11 @@
-"""Colorectal surgeon membership (H5 #127): apply, decide, revoke, and what is kept afterwards.
+"""Colorectal surgeon membership (H5 #127): apply, decide, revoke, provisional membership and its spot-check, repeat
+identities, and what is kept afterwards.
 
 Runs as guthub_api against the real database like test_accounts.py; skips without GUTHUB_TEST_DATABASE_URL unless
 GUTHUB_REQUIRE_DB=1.
 """
 
+import logging
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -25,10 +27,13 @@ from test_feedback import Resend, resend  # noqa: F401
 
 ME = f"{API_PREFIX}/me/surgeon"
 APPLICATIONS = f"{API_PREFIX}/admin/surgeon-applications"
+PROVISIONAL = f"{API_PREFIX}/admin/surgeon-provisional"
 MEMBERS = f"{API_PREFIX}/admin/surgeons"
 FORM = {"realName": "王小明", "hospital": "某醫學中心", "certificateDigits": "042"}
 # The fixture lists 陳小華 at two Chang Gung hospitals (fictional people, the map page's real markup).
 LISTED = {**FORM, "realName": "陳小華", "hospital": "雲林長庚紀念醫院"}
+# The fixture's other doctor, at 台北榮民總醫院 (vghtpe.gov.tw).
+LISTED_VGH = {"realName": "王大明", "hospital": "臺北榮民總醫院", "certificateDigits": "123"}
 ROSTER_PAGE = (Path(__file__).parent / "fixtures" / "crs_roster.html").read_text(encoding="utf-8")
 
 
@@ -39,8 +44,15 @@ def mailed(user: uuid.UUID, email: str, method: str = "otp") -> dict[str, str]:
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
+    # A fresh key per test, so fingerprints other tests leave behind can never match.
     app = create_app(
-        Settings(environment="test", database_url=API_DB_URL, surgeon_roster_url=None, surgeon_auto_approve=True)  # pyright: ignore[reportArgumentType]
+        Settings(
+            environment="test",
+            database_url=API_DB_URL,  # pyright: ignore[reportArgumentType]
+            surgeon_roster_url=None,
+            surgeon_auto_approve=True,
+            identity_pepper=SecretStr(uuid.uuid4().hex),
+        )
     )
     app.state.roster = RosterSource(lambda: ROSTER_PAGE)
 
@@ -61,6 +73,23 @@ def people(client: TestClient, users: list[uuid.UUID]) -> tuple[uuid.UUID, uuid.
     client.put(f"{API_PREFIX}/me", headers=bearer(applicant), json={"displayName": "R2"})
     sql("update app.accounts set is_admin = true where id = %s", admin)
     return admin, applicant
+
+
+@pytest.fixture
+def other(client: TestClient) -> Iterator[uuid.UUID]:
+    """A third account with a display name, for repeat identities."""
+    uid = uuid.uuid4()
+    sql("insert into auth.users (id, email) values (%s, %s)", uid, f"{uid}@example.test")
+    client.put(f"{API_PREFIX}/me", headers=bearer(uid), json={"displayName": "R3"})
+    yield uid
+    sql("delete from auth.users where id = %s", uid)
+
+
+@pytest.fixture(autouse=True)
+def forget_fingerprints() -> Iterator[None]:
+    """Fingerprints decided against outlive the test accounts; set up first, so this runs after their removal."""
+    yield
+    sql("delete from app.surgeon_identity_fingerprints where account_id is null")
 
 
 def sql(statement: str, *params: Any) -> list[tuple[Any, ...]]:
@@ -97,6 +126,7 @@ def test_apply_approve_and_revoke(client: TestClient, people: tuple[uuid.UUID, u
         "submittedAt": None,
         "hospitalEmail": False,
         "roster": "unlisted",
+        "repeatIdentity": False,
     }
 
     decided = client.post(f"{APPLICATIONS}/{applicant}", headers=bearer(admin), json={"decision": "approve"})
@@ -180,17 +210,282 @@ def test_deleting_the_account_drops_membership_and_application(
     assert sql("select 1 from app.surgeon_applications where account_id = %s", admin) == []
 
 
-def test_a_listed_surgeon_signed_in_from_the_hospital_mailbox_is_approved_at_once(
+def provisional_queue(client: TestClient, admin: uuid.UUID) -> list[dict[str, Any]]:
+    response = client.get(PROVISIONAL, headers=bearer(admin))
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "private, no-store"
+    schema("SurgeonProvisionalList").validate(response.json())
+    return response.json()["members"]
+
+
+def test_a_listed_surgeon_signed_in_from_the_hospital_mailbox_is_granted_a_provisional_membership(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, applicant = people
+    applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.status_code == 202 and applied.json()["status"] == "provisional"
+    assert applied.json()["since"] is not None
+    assert status(client, applicant)["status"] == "provisional"
+    # The forum opens exactly as for a full member.
+    assert client.get(f"{API_PREFIX}/_test/forum", headers=bearer(applicant)).status_code == 200
+    assert sql("select action, decided_by from app.surgeon_verification_events where account_id = %s", applicant) == [
+        ("auto_provisional", None)
+    ]
+    # The details stay for the spot-check, outside the pending queue and the full member list.
+    assert sql(
+        "select real_name, hospital, certificate_digits, provisional from app.surgeon_applications"
+        " where account_id = %s",
+        applicant,
+    ) == [("陳小華", "雲林長庚紀念醫院", "042", True)]
+    assert client.get(APPLICATIONS, headers=bearer(admin)).json()["applications"] == []
+    assert str(applicant) not in {m["accountId"] for m in client.get(MEMBERS, headers=bearer(admin)).json()["surgeons"]}
+    [entry] = provisional_queue(client, admin)
+    assert entry | {"grantedAt": None} == {
+        "accountId": str(applicant),
+        "displayName": "R2",
+        "realName": "陳小華",
+        "hospital": "雲林長庚紀念醫院",
+        "certificateDigits": "042",
+        "grantedAt": None,
+        "overdue": False,
+    }
+    # Provisional details can be neither swapped nor withdrawn before the check.
+    assert client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED).status_code == 409
+    assert client.delete(ME, headers=bearer(applicant)).status_code == 409
+    assert sql("select 1 from app.surgeon_applications where account_id = %s", applicant) == [(1,)]
+
+
+def test_confirming_a_provisional_member_makes_it_full_and_deletes_the_details(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    since = status(client, applicant)["since"]
+    confirmed = client.post(f"{PROVISIONAL}/{applicant}", headers=bearer(admin), json={"decision": "confirm"})
+    assert confirmed.status_code == 200 and confirmed.json() == {"status": "verified"}
+    schema("SurgeonSpotCheckResult").validate(confirmed.json())
+    assert status(client, applicant) == {"status": "verified", "since": since}
+    assert client.get(f"{API_PREFIX}/_test/forum", headers=bearer(applicant)).status_code == 200
+    assert sql("select 1 from app.surgeon_applications where account_id = %s", applicant) == []
+    actions = sql(
+        "select action, decided_by from app.surgeon_verification_events where account_id = %s order by id", applicant
+    )
+    assert actions == [("auto_provisional", None), ("confirm", admin)]
+    assert provisional_queue(client, admin) == []
+    assert str(applicant) in {m["accountId"] for m in client.get(MEMBERS, headers=bearer(admin)).json()["surgeons"]}
+    again = client.post(f"{PROVISIONAL}/{applicant}", headers=bearer(admin), json={"decision": "revoke"})
+    assert again.status_code == 404
+
+
+def test_revoking_a_provisional_member_ends_it_and_deletes_the_details(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    revoked = client.post(f"{PROVISIONAL}/{applicant}", headers=bearer(admin), json={"decision": "revoke"})
+    assert revoked.status_code == 200 and revoked.json() == {"status": "revoked"}
+    assert status(client, applicant) == {"status": "none", "since": None}
+    assert client.get(f"{API_PREFIX}/_test/forum", headers=bearer(applicant)).status_code == 403
+    assert sql("select 1 from app.surgeon_applications where account_id = %s", applicant) == []
+    actions = sql(
+        "select action, decided_by from app.surgeon_verification_events where account_id = %s order by id", applicant
+    )
+    assert actions == [("auto_provisional", None), ("revoke", admin)]
+    # Only digests are kept, marked so they outlive the account.
+    kept = sql(
+        "select fingerprint, decided_against from app.surgeon_identity_fingerprints where account_id = %s", applicant
+    )
+    assert len(kept) == 2 and all(len(f) == 32 and against for f, against in kept)
+    # Back to the maintainer from now on.
+    assert client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED).json()["status"] == "pending"
+
+
+def test_revoking_through_the_member_list_also_deletes_provisional_details(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert client.delete(f"{MEMBERS}/{applicant}", headers=bearer(admin)).status_code == 204
+    assert sql("select 1 from app.surgeon_applications where account_id = %s", applicant) == []
+    assert status(client, applicant)["status"] == "none"
+
+
+def test_a_provisional_membership_is_never_confirmed_by_waiting(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    client.put(ME, headers=mailed(admin, "wang@vghtpe.gov.tw"), json=LISTED_VGH)
+    # Granted 25 hours ago and never checked.
+    sql("update app.accounts set surgeon_since = now() - interval '25 hours' where id = %s", applicant)
+    assert status(client, applicant)["status"] == "provisional"
+    assert sql("select provisional from app.surgeon_applications where account_id = %s", applicant) == [(True,)]
+    queue = provisional_queue(client, admin)
+    # Oldest first, the overdue one flagged; the recent one too, not yet overdue.
+    assert [(m["accountId"], m["overdue"]) for m in queue] == [(str(applicant), True), (str(admin), False)]
+    sql("update app.accounts set surgeon_since = now() - interval '30 days' where id = %s", applicant)
+    assert status(client, applicant)["status"] == "provisional"
+    assert [m["overdue"] for m in provisional_queue(client, admin)] == [True, False]
+
+
+def test_only_the_maintainer_sees_or_decides_the_spot_check(
     client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
 ) -> None:
     _, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert client.get(PROVISIONAL, headers=bearer(applicant)).status_code == 403
+    assert client.get(PROVISIONAL).status_code == 401
+    mine = client.post(f"{PROVISIONAL}/{applicant}", headers=bearer(applicant), json={"decision": "confirm"})
+    assert mine.status_code == 403
+    assert status(client, applicant)["status"] == "provisional"
+
+
+def test_a_spot_check_decision_must_be_confirm_or_revoke(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    for body in ({"decision": "approve"}, {"decision": "confirm", "extra": 1}, {}):
+        assert client.post(f"{PROVISIONAL}/{applicant}", headers=bearer(admin), json=body).status_code == 422
+    # A pending application is not in the spot-check, and a provisional one is not in the pending queue.
+    client.put(ME, headers=bearer(admin), json=FORM)
+    assert client.post(f"{PROVISIONAL}/{admin}", headers=bearer(admin), json={"decision": "confirm"}).status_code == 404
+    assert (
+        client.post(f"{APPLICATIONS}/{applicant}", headers=bearer(admin), json={"decision": "approve"}).status_code
+        == 404
+    )
+
+
+# --- repeat identities ------------------------------------------------------------------------------------------------
+
+
+def first_comes(client: TestClient, admin: uuid.UUID, other: uuid.UUID, form: dict[str, str], state: str) -> None:
+    """Another account applies with `form` and ends in `state`."""
+    if state == "provisional":
+        applied = client.put(ME, headers=mailed(other, "chen@cgmh.org.tw"), json=form)
+        assert applied.json()["status"] == "provisional"
+        return
+    assert client.put(ME, headers=bearer(other), json=form).json()["status"] == "pending"
+    if state in ("member", "rejected", "revoked", "purged"):
+        decision = "reject" if state in ("rejected", "purged") else "approve"
+        client.post(f"{APPLICATIONS}/{other}", headers=bearer(admin), json={"decision": decision})
+    if state == "revoked":
+        assert client.delete(f"{MEMBERS}/{other}", headers=bearer(admin)).status_code == 204
+    if state == "purged":  # rejected, then the account deleted and purged: the fingerprints stay without it
+        sql("delete from auth.users where id = %s", other)
+
+
+@pytest.mark.parametrize(
+    ("earlier", "state"),
+    [
+        # (a) the same name and certificate digits, at another hospital
+        ({**LISTED, "hospital": "某醫學中心"}, "pending"),
+        # (b) the same name at the same hospital, written differently and with other digits
+        ({**LISTED, "realName": "陳　小華 ", "hospital": "雲林長庚紀念醫院", "certificateDigits": "999"}, "pending"),
+        ({**LISTED, "hospital": "林口長庚", "certificateDigits": "999"}, "pending"),
+        # (c) whatever became of the earlier applicant
+        (LISTED, "provisional"),
+        ({**LISTED, "hospital": "某醫學中心"}, "member"),
+        ({**LISTED, "hospital": "某醫學中心"}, "rejected"),
+        ({**LISTED, "hospital": "某醫學中心"}, "revoked"),
+        ({**LISTED, "hospital": "某醫學中心"}, "purged"),
+    ],
+)
+def test_a_repeat_identity_waits_for_the_maintainer(
+    client: TestClient,
+    people: tuple[uuid.UUID, uuid.UUID],
+    other: uuid.UUID,
+    earlier: dict[str, str],
+    state: str,
+) -> None:
+    admin, applicant = people
+    first_comes(client, admin, other, earlier, state)
+    applied = client.put(ME, headers=mailed(applicant, "chen2@cgmh.org.tw"), json=LISTED)
+    assert applied.json()["status"] == "pending"
+    assert client.get(f"{API_PREFIX}/_test/forum", headers=bearer(applicant)).status_code == 403
+    [entry] = [a for a in client.get(APPLICATIONS, headers=bearer(admin)).json()["applications"]
+               if a["accountId"] == str(applicant)]  # fmt: skip
+    assert entry["repeatIdentity"] is True
+    assert (entry["roster"], entry["hospitalEmail"]) == ("listed", True)
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        # Only the certificate digits shared: one in a thousand, not an identity.
+        {"realName": "林志明", "hospital": "雲林長庚紀念醫院", "certificateDigits": "042"},
+        # The same name elsewhere with other digits: namesakes exist.
+        {**LISTED, "hospital": "某醫學中心", "certificateDigits": "777"},
+    ],
+)
+def test_a_partial_overlap_is_not_a_repeat(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID, earlier: dict[str, str]
+) -> None:
+    admin, applicant = people
+    first_comes(client, admin, other, earlier, "rejected")
     applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
-    assert applied.status_code == 202 and applied.json()["status"] == "verified"
-    assert client.get(f"{API_PREFIX}/_test/forum", headers=bearer(applicant)).status_code == 200
+    assert applied.json()["status"] == "provisional"
+
+
+def test_editing_or_withdrawing_replaces_the_applicants_own_fingerprints(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID
+) -> None:
+    _, applicant = people
+    client.put(ME, headers=bearer(other), json=LISTED)  # pending, so not a repeat of itself when edited
+    client.put(ME, headers=bearer(other), json={**LISTED, "certificateDigits": "321"})
+    assert len(sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", other)) == 2
+    assert client.delete(ME, headers=bearer(other)).status_code == 204
+    assert sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", other) == []
+    # Withdrawn, so no longer in the way.
+    applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.json()["status"] == "provisional"
+
+
+def test_deleting_a_provisional_account_drops_details_and_fingerprints_except_decided_ones(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    first_comes(client, admin, other, LISTED_VGH, "rejected")
+    sql("update app.accounts set deleted_at = now() where id = any(%s)", [applicant, other])
+    assert sql("select surgeon_since from app.accounts where id = %s", applicant) == [(None,)]
     assert sql("select 1 from app.surgeon_applications where account_id = %s", applicant) == []
-    assert sql("select action, decided_by from app.surgeon_verification_events where account_id = %s", applicant) == [
-        ("auto_approve", None)
-    ]
+    assert sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", applicant) == []
+    assert len(sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", other)) == 2
+
+
+def test_removing_an_account_outright_keeps_only_fingerprints_decided_against(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=bearer(applicant), json=LISTED)  # pending
+    first_comes(client, admin, other, LISTED_VGH, "rejected")
+    before = {
+        f for (f,) in sql("select fingerprint from app.surgeon_identity_fingerprints where account_id = %s", other)
+    }
+    sql("delete from auth.users where id = any(%s)", [applicant, other])
+    orphans = {f for (f,) in sql("select fingerprint from app.surgeon_identity_fingerprints where account_id is null")}
+    assert len(before) == 2 and before <= orphans
+    # The pending applicant's own fingerprints went with the account, so the same person may apply afresh.
+    applied = client.put(ME, headers=mailed(admin, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.json()["status"] == "provisional"
+
+
+def test_without_the_identity_key_nobody_is_granted_automatically(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], caplog: pytest.LogCaptureFixture
+) -> None:
+    admin, applicant = people
+    app = cast("FastAPI", client.app)
+    app.state.settings = app.state.settings.model_copy(update={"identity_pepper": None})
+    with caplog.at_level(logging.WARNING, logger="guthub_api.surgeons"):
+        applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.json()["status"] == "pending"
+    assert sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", applicant) == []
+    [record] = [r for r in caplog.records if r.name == "guthub_api.surgeons"]
+    assert record.levelno == logging.WARNING and "identity key" in record.getMessage()
+    for value in LISTED.values():
+        assert value not in caplog.text
+    [entry] = client.get(APPLICATIONS, headers=bearer(admin)).json()["applications"]
+    assert entry["repeatIdentity"] is False
 
 
 @pytest.mark.parametrize(
@@ -271,9 +566,9 @@ def test_a_waiting_application_is_mailed_to_contact_without_its_details(
     client.put(ME, headers=bearer(applicant), json={**FORM, "hospital": "另一家醫院"})
     assert [k for k, _ in Resend.sent] == [key, key]
 
-    # One approved at once leaves nothing for the maintainer to do, so nothing is mailed.
+    # One granted at once is in the spot-check queue instead, so nothing is mailed.
     approved = client.put(ME, headers=mailed(admin, "chen@cgmh.org.tw"), json=LISTED)
-    assert approved.json()["status"] == "verified"
+    assert approved.json()["status"] == "provisional"
     assert len(Resend.sent) == 2
 
 
