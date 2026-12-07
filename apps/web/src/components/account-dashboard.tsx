@@ -15,6 +15,7 @@ import { PushToggle } from "@/components/push-toggle";
 import { Icon } from "@/components/reading";
 import { AccountSettings } from "@/components/sign-in";
 import { SurgeonMembership } from "@/components/surgeon-membership";
+import { ADMIN_LINKS } from "@/lib/admin-links";
 import { apiFetch, authEnabled } from "@/lib/auth";
 import type { OwnedComment } from "@/lib/comments";
 import {
@@ -240,11 +241,11 @@ function SignedInDashboard({
         {account.isAdmin && (
           <nav className="profile-hero__admin" aria-label="維護者捷徑">
             <span className="profile-hero__admin-label">管理工具</span>
-            <Link href="/admin/comments/">留言審核</Link>
-            <Link href="/admin/forum/">論壇審核</Link>
-            <Link href="/admin/surgeons/">醫師審核</Link>
-            <Link href="/admin/stats/">每週活動</Link>
-            <Link href="/admin/newsroom/">Newsroom 未上架</Link>
+            {ADMIN_LINKS.map(({ href, label }) => (
+              <Link key={href} href={href}>
+                {label}
+              </Link>
+            ))}
           </nav>
         )}
       </section>
