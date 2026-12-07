@@ -28,7 +28,7 @@
 
 前端（`apps/web/`）部署於 Vercel（正式網域 `https://guthub.tw`）；後端待部署變更由 `.github/workflows/deploy-pending.yml` 自動追蹤。詳細維運與還原程序見 [`docs/runbook-cutover.md`](docs/runbook-cutover.md)。
 
-Cloud Run 服務與排程 jobs 皆由 GitHub environment 變數控制（`PAPER_WATCH_ENABLED`、`CONTENT_REQUESTS_ENABLED`、`LINE_ENABLED`、`PUSH_ENABLED`、`SEARCH_ENABLED`、`REGULATORY_WATCH_ENABLED`、`COMMENT_DIGEST_ENABLED`、`REVALIDATE_ENABLED`、`SURGEON_AUTO_APPROVE`）：
+Cloud Run 服務與排程 jobs 皆由 GitHub environment 變數控制（`PAPER_WATCH_ENABLED`、`CONTENT_REQUESTS_ENABLED`、`LINE_ENABLED`、`PUSH_ENABLED`、`SEARCH_ENABLED`、`REGULATORY_WATCH_ENABLED`、`COMMENT_DIGEST_ENABLED`、`REVALIDATE_ENABLED`）。醫師自動核准不在其中，開關直接寫在 `.github/workflows/deploy.yml`，目前關閉，要打開得改那一行並經 PR review：
 
 - `guthub-api`：公開讀取與認證互動 API（`guthub_api` 角色無內容表寫入權）。
 - `paper-watch`：每日 16:00（Asia/Taipei）直接讀取 PostgreSQL 執行完整掃描並寫入新文獻與自動新聞稿。
