@@ -673,6 +673,34 @@ paths:
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
         permission. The API never writes content itself (ADR-0021).'
       x-required-permission: comments:moderate
+  /admin/news-events:
+    get:
+      operationId: listPendingNewsEvents
+      summary: Newsroom events held for a human to look at (status pending_review), newest first, with the reason
+        code each was held for (ADR-0048).
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/PendingNewsEvent'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission. Read-only: there is no approve or reject action (ADR-0034), and a pending_review event is never
+        public, since app.public_news_events is published-only. At most 100 items.'
+      x-required-permission: comments:moderate
   /me/surgeon:
     get:
       operationId: getSurgeonMembership
@@ -2708,6 +2736,25 @@ components:
         target: {type: string, minLength: 1, maxLength: 200, description: Paper, story, or news_event id.}
         reason: {type: [string, 'null'], minLength: 1, maxLength: 500}
         payload: {type: [object, 'null'], additionalProperties: true}
+    PendingNewsEvent:
+      type: object
+      additionalProperties: false
+      required: [id, status, holdReason, category, riskTier, publishedAt, createdAt, headline, primaryDomain,
+        sources]
+      properties:
+        id: {type: string}
+        status: {type: string, enum: [pending_review]}
+        holdReason:
+          type: [string, 'null']
+          enum: [duplicate_story_key, duplicate_drug_event_type, ambiguous_duplicate, null]
+          description: Why the pre-publish duplicate check held it; null for an event held for another reason.
+        category: {type: string}
+        riskTier: {type: string, enum: [low, medium, high, reject]}
+        publishedAt: {type: string}
+        createdAt: {type: string}
+        headline: {type: string}
+        primaryDomain: {type: [string, 'null']}
+        sources: {type: array, items: {type: object, additionalProperties: true}}
     ContentRequestQueued:
       type: object
       additionalProperties: false

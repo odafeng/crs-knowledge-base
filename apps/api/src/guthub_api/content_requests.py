@@ -31,6 +31,11 @@ TIMEOUT = 10
 _LEGACY_ACTIONS = ("review", "unpublish")
 _NEWS_EVENT_ACTIONS = ("withdraw", "revise")
 
+# The review queue below is read-only and fixed to the one status a human has to look at. Nothing in the API
+# publishes an event; the event gate does that (ADR-0034) and it never sees a pending_review row.
+PENDING_REVIEW = "pending_review"
+QUEUE_LIMIT = 100
+
 
 class ContentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -83,3 +88,39 @@ def request_change(body: ContentRequest, admin: Admin, db: Db, request: Request,
     assert row is not None
     started = start_job(request.app.state.settings.content_requests_job)
     return {"id": row["id"], "started": started}
+
+
+@router.get("/admin/news-events")
+def list_pending_news_events(admin: Admin, db: Db, response: Response) -> dict[str, Any]:
+    """Events the Newsroom held for a human to look at (ADR-0048): read-only, pending_review only.
+
+    The pipeline writes a duplicate it caught before publishing as a pending_review event with the reason code it
+    was held for (app.news_events.hold_reason), so it is out of every public read (app.public_news_events is
+    published-only) but still visible to whoever maintains the site. This endpoint is the only reader of
+    app.admin_news_review_queue. It adds no approve or reject action: those were removed with ADR-0034 and are not
+    coming back, and an admin can still withdraw or revise a published event through /admin/content-requests.
+    """
+    del admin
+    response.headers.update(PRIVATE)
+    rows = db.execute(
+        "select id, status, hold_reason, category, risk_tier, published_at, created_at, headline, primary_domain,"
+        " sources from app.admin_news_review_queue where status = %s order by created_at desc, id limit %s",
+        (PENDING_REVIEW, QUEUE_LIMIT),
+    ).fetchall()
+    return {
+        "items": [
+            {
+                "id": r["id"],
+                "status": r["status"],
+                "holdReason": r["hold_reason"],
+                "category": r["category"],
+                "riskTier": r["risk_tier"],
+                "publishedAt": r["published_at"].isoformat(),
+                "createdAt": r["created_at"].isoformat(),
+                "headline": r["headline"],
+                "primaryDomain": r["primary_domain"],
+                "sources": list(r["sources"] or []),
+            }
+            for r in rows
+        ]
+    }
