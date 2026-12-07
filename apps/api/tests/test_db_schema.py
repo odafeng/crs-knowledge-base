@@ -71,6 +71,7 @@ TABLES = [
     "news_event_push_announcements",
     "surgeon_identity_fingerprints",
     "corrections",
+    "newsroom_alert_mail",
 ]
 VIEWS = [
     "public_papers",
@@ -81,6 +82,8 @@ VIEWS = [
     "public_news_source_health",
     "admin_news_review_queue",
     "corrections_public",
+    "admin_news_gate_queue",
+    "admin_news_run_summaries",
 ]
 CLIENT_ROLES = ["anon", "authenticated", "service_role"]
 
