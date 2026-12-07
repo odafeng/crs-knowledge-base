@@ -20,8 +20,9 @@ digits, matches another account's application, member, anyone rejected or revoke
 before its check (surgeon_identity.py), the application waits for the maintainer, flagged. Without
 GUTHUB_IDENTITY_PEPPER no repeat can be recognised, so every application waits.
 
-An application left waiting is mailed to contact@ (H17 #392) so it does not sit unseen; the mail names only the display
-name and the review page, never the details, so nothing of an application outlives the decision in a mailbox.
+An application left waiting is mailed to contact@ (H17 #392) so it does not sit unseen, and so is a provisional grant,
+so its spot-check does not either; each mail names only the display name and the review page, never the details, so
+nothing of an application outlives the decision in a mailbox.
 """
 
 import html
@@ -195,6 +196,8 @@ def apply(
                 "insert into app.surgeon_verification_events (account_id, action) values (%s, 'auto_provisional')",
                 (user.id,),
             )
+            if settings.resend_api_key is not None:
+                background.add_task(notify_provisional, request.app, user.id, account["display_name"])
         elif settings.resend_api_key is not None:
             # After the answer, so a slow mail service never slows the applicant down.
             background.add_task(notify_maintainer, request.app, user.id, account["display_name"])
@@ -232,6 +235,39 @@ def notify_maintainer(app: Any, account_id: UUID, display_name: str) -> None:
         return
     if status != 200:
         logger.warning("application mail not sent", extra={"status": status})
+
+
+def render_provisional(display_name: str, origin: str) -> dict[str, Any]:
+    """The mail about a provisional member waiting for the spot-check: who by display name, and where to check. No real
+    name, hospital, certificate digits or mailbox."""
+    review = f"{origin.rstrip('/')}/admin/surgeons/"
+    return {
+        "from": SENDER,
+        "to": [MAINTAINER],
+        "subject": "GutHub｜有臨時會員待抽查",
+        "text": f"{display_name} 已自動核可為臨時會員，正在等你抽查。\n\n到後台抽查：{review}",
+        "html": f"<p>{html.escape(display_name)} 已自動核可為臨時會員，正在等你抽查。</p>"
+        f'<p><a href="{html.escape(review)}">到後台抽查</a></p>',
+    }
+
+
+def notify_provisional(app: Any, account_id: UUID, display_name: str) -> None:
+    """Mail contact@ about a provisional member. Never raises: the membership is granted either way and stays in the
+    spot-check queue. A refused send (Resend's daily cap answers 429) is logged by status only, a failed one by the
+    exception's type only, so no address, name or key reaches the log."""
+    settings = app.state.settings
+    try:
+        status = _send(
+            app.state.resend_base,
+            settings.resend_api_key.get_secret_value(),
+            f"surgeon-provisional/{account_id}",
+            render_provisional(display_name, settings.site_origin),
+        )
+    except Exception as error:
+        logger.warning("provisional mail failed", extra={"error": type(error).__name__})
+        return
+    if status != 200:
+        logger.warning("provisional mail not sent", extra={"status": status})
 
 
 @router.delete("/me/surgeon", status_code=204)
