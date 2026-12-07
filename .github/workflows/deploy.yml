@@ -153,8 +153,8 @@ jobs:
           [ "$REVIEWER_TOKEN" = true ] && SECRETS="$SECRETS,GUTHUB_REVIEWER_TOKEN=surgeon-reviewer-token:latest"
           # Automatic surgeon approvals per Taiwan day (ADR-0047); unset keeps the API's default.
           if [ -n "$AUTO_APPROVE_CAP" ]; then
-            if ! [[ "$AUTO_APPROVE_CAP" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::error::SURGEON_AUTO_APPROVE_DAILY_CAP must be a positive integer"
+            if ! [[ "$AUTO_APPROVE_CAP" =~ ^(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::SURGEON_AUTO_APPROVE_DAILY_CAP must be 0 (off) or a positive integer"
               exit 1
             fi
             ENV="$ENV@GUTHUB_SURGEON_AUTO_APPROVE_DAILY_CAP=${AUTO_APPROVE_CAP}"
