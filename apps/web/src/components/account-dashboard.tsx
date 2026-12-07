@@ -244,6 +244,7 @@ function SignedInDashboard({
             <Link href="/admin/forum/">論壇審核</Link>
             <Link href="/admin/surgeons/">醫師審核</Link>
             <Link href="/admin/stats/">每週活動</Link>
+            <Link href="/admin/newsroom/">Newsroom 未上架</Link>
           </nav>
         )}
       </section>
