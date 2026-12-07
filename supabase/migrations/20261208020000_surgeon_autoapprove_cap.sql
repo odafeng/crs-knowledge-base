@@ -4,15 +4,17 @@
 --    reason, and nothing else: the check below admits exactly those five keys, four booleans and a reason from a
 --    fixed list, so no name, hospital, address, certificate digits or fingerprint can be stored here. Only automatic
 --    grants carry a detail; the maintainer's decisions and every earlier row keep null. The daily cap counts these
---    rows per Asia/Taipei day (surgeon_autoapprove.py); refusals add no row.
+--    rows per Asia/Taipei day (surgeon_autoapprove.py); refusals add no row. All five keys are required: a missing
+--    key or a JSON null makes a term below NULL rather than false, and a CHECK lets NULL through, hence the coalesce.
 alter table app.surgeon_verification_events add column detail jsonb;
 alter table app.surgeon_verification_events
   add constraint surgeon_verification_events_detail_check
   check (
     detail is null
-    or (
+    or coalesce(
       action = 'auto_provisional'
       and jsonb_typeof(detail) = 'object'
+      and detail ?& array['on_roster', 'same_hospital', 'hospital_mail', 'new_identity', 'reason']
       and detail - array['on_roster', 'same_hospital', 'hospital_mail', 'new_identity', 'reason'] = '{}'::jsonb
       and jsonb_typeof(detail -> 'on_roster') = 'boolean'
       and jsonb_typeof(detail -> 'same_hospital') = 'boolean'
@@ -21,7 +23,8 @@ alter table app.surgeon_verification_events
       and detail ->> 'reason' in (
         'approved', 'disabled', 'identity_key_missing', 'no_hospital_mail', 'roster_unavailable', 'not_on_roster',
         'hospital_mismatch', 'repeat_identity', 'daily_cap_reached'
-      )
+      ),
+      false
     )
   );
 

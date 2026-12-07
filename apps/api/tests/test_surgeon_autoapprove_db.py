@@ -161,7 +161,12 @@ def test_a_taipei_day_runs_from_16_00_utc_to_16_00_utc() -> None:
         ("auto_provisional", {**GRANT_DETAIL, "hospital": "雲林長庚紀念醫院"}),  # no other key
         ("auto_provisional", {**GRANT_DETAIL, "reason": "陳小華"}),  # reasons from the fixed list only
         ("auto_provisional", {**GRANT_DETAIL, "on_roster": "陳小華"}),  # the rules are booleans
+        # Every key is required: a missing key or a JSON null is NULL to the check, which a CHECK would let through.
         ("auto_provisional", {k: v for k, v in GRANT_DETAIL.items() if k != "new_identity"}),
+        ("auto_provisional", {k: v for k, v in GRANT_DETAIL.items() if k != "reason"}),
+        ("auto_provisional", {**GRANT_DETAIL, "reason": None}),
+        ("auto_provisional", {**GRANT_DETAIL, "same_hospital": None}),
+        ("auto_provisional", {}),
         ("approve", GRANT_DETAIL),  # the maintainer's decisions carry none
     ],
 )
