@@ -1,0 +1,44 @@
+# ADR-0048: Date daily views by first publication, count every Newsroom run, and mail the admins when it stalls
+
+## Status
+Proposed (2026-12-08). Amends ADR-0034, which removed the admin review page for Newsroom events, and builds on ADR-0031 (run telemetry in `app.news_runs`) and ADR-0038 (direct sources).
+
+## Context
+Newsroom events published on 12/5 and 12/6 (Taipei) did not appear in `/daily-brief` or `/daily-pick` for either day. The daily views filtered on `app.news_events.published_at`, which the pipeline sets to the source's own date (12/3 and 12/4 here), not to the day GutHub published the event. The LINE morning digest (`collect_window`) already used `first_published_at`.
+
+Nobody noticed for two days. The pipeline printed one JSON line per run, and that line held titles, URLs and gate reasons, so it could not be shared or alerted on freely. Nothing compared one run with the next, so three kinds of silent failure went unseen:
+
+- The inbox had a batch with items, but intake inserted nothing. A format change, `test_mode` left on, or an edited issue all look like this.
+- No direct source listed anything, or no run happened at all.
+- Nothing was published for a day, or the draft budget stopped run after run.
+
+When the editorial check or the event gate stopped a candidate, the only record was a row in `app.news_candidates`, and only the database could show it. ADR-0034 removed `/admin/review/` because nobody has time to approve events, and that still holds.
+
+The pipeline runs as the `newsroom-pipeline` Cloud Run job. It has no Resend key, and adding one means changing the deploy workflow. The API image's `comment-digest` job already has that key. It runs daily at 07:30 Taipei and mails new home-page feedback to the admin accounts (`app.feedback_recipients()`).
+
+## Decision
+- `/daily-brief`, `/daily-pick` and the `recent` fallback put a Newsroom event on its Taipei date of `first_published_at`, falling back to `published_at` for events published before that column was filled. The payload's `publishedAt` stays the source's date.
+- Every pipeline run ends with one `summary` row in `app.news_runs`, also printed as the run's only log line. It holds counts, statuses and source ids: inbox issues seen, untrusted, invalid, new, and with items; items and items already known; candidates inserted; per source fetched (0/1), parsed, new, baseline and known; then drafted, published, held, rejected and budget-stopped. It holds no title, URL, issue body, author, address or error text. The row is written even when a stage raises, and a failed insert never stops the run. Titles, URLs and gate reasons stay in the existing stage rows and in `app.news_candidates`.
+- A candidate stopped by the editorial check or the event gate records which check stopped it in `app.news_candidates.gate_route` (`editorial_reject`, `classification_hold`, `gate_hold`, `gate_reject`). Baseline and not-selected candidates keep it null.
+- `guthub_api` still has no privilege on `app.news_runs` or `app.news_candidates`. It reads two views: `app.admin_news_run_summaries` (numeric columns plus a draft status from a fixed set) and `app.admin_news_gate_queue` (stopped candidates only).
+- `GET /admin/newsroom/gate-failures` (admins only) and the `/admin/newsroom/` page list the latest 200 stopped candidates as plain text. Nothing on the list waits for approval, and there is no approve button. Held items stay unpublished, as ADR-0034 says.
+- The `comment-digest` run evaluates five alerts from the summary rows and the public events view, and mails each one to the admin accounts:
+  - `inbox_unprocessed`: a run in the last 24 hours inserted no candidate, though it saw an issue it could not parse, or new batches whose items were not all already known.
+  - `no_source_items`: no run in the last 24 hours fetched a direct source that listed an item. This also fires when no run happened at all.
+  - `no_events_published`: no event was first published in the last 24 hours.
+  - `budget_stopped_twice`: two consecutive runs stopped on the draft budget, the later one in the last 24 hours.
+  - `gate_failures`: candidates were held or rejected since the last such mail.
+
+  The alerts are skipped where no summary row exists yet, or where the latest run says collection is off. Each alert is mailed at most once per Taipei day (`app.newsroom_alert_mail`), with a per-day Resend Idempotency-Key. A mail contains the alert id and its numbers, and the gate-failure mail also gives the admin page's URL. A failed send is logged by HTTP status or exception type only and never raises.
+
+## Consequences
+- The daily views count a day the way readers saw it: an event whose source is dated days earlier appears on the day it went up.
+- The alerts reuse the existing Resend key and recipients. No new secret, setting or workflow change is needed. They depend on `COMMENT_DIGEST_ENABLED`: where the comment-digest job is not deployed, no alert is mailed, though the summary rows and the admin list still work.
+- The alerts arrive once a day, at 07:30. A problem in the 12:30 run is mailed the next morning. Evaluating in the API job, not in the pipeline, means a pipeline that stopped entirely still raises `no_source_items` and `no_events_published`.
+- "Once per Taipei day" is not quite "once per 24 hours". The scheduled job runs at 07:30 every day, so normal mails are 24 hours apart. A manual rerun after midnight but before 07:30 could send a second mail about 17 hours after the first.
+- `inbox_unprocessed` keeps firing, once a day, while an issue that intake cannot parse stays open in the inbox, because intake never closes issues. Closing the issue stops it.
+- `budget_stopped_twice` can fire on busy news days, because three drafts a day is the intended cap (`MAX_DAILY_DRAFTS` is unchanged). Its numbers show how long the run of budget stops was.
+- `no_events_published` fires every day while `NEWSROOM_AUTO_PUBLISH_ENABLED` is off.
+- The per-run log line no longer lists rejected URLs and reasons (#336). They are on `/admin/newsroom/` and in `app.news_runs`.
+- Candidates stopped before this change have no `gate_route` and are not listed.
+- The two views run with their owner's rights, like `app.admin_news_review_queue`. A column added to `app.news_candidates` later stays private unless someone adds it to the view.
