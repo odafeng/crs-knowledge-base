@@ -56,12 +56,13 @@ logger = logging.getLogger("guthub_api.line")
 
 
 def line_day(now: datetime) -> date:
-    """The day line-daily reports on: the day before the run, so the 07:00 message carries the 16:00 papers (#114)."""
+    """The day line-daily claims in app.line_broadcasts: the day before the run (#114). Not the heading's date."""
     return now.astimezone(TAIPEI).date() - timedelta(days=1)
 
 
-def message(pick: Candidate, origin: str) -> str:
-    return f"{HEADING}｜{pick.date.month} 月 {pick.date.day} 日\n\n{pick_text(pick, origin)}"
+def message(pick: Candidate, day: date, origin: str) -> str:
+    """The single pick under a heading dated `day`, the morning it is sent (H18 #394), not the pick's own date."""
+    return f"{HEADING}｜{day.month} 月 {day.day} 日\n\n{pick_text(pick, origin)}"
 
 
 def roundup(season: str, day: date, picks: list[Candidate], origin: str) -> str:
@@ -89,7 +90,7 @@ def _made(day: date, picks: list[Candidate], origin: str) -> Roundup | None:
     season = season_on(day)
     if season:
         return Roundup(roundup(season, day, picks, origin), pick.path, tuple(p.path for p in picks[:ROUNDUP]))
-    return Roundup(message(pick, origin), pick.path, (pick.path,))
+    return Roundup(message(pick, day, origin), pick.path, (pick.path,))
 
 
 def compose(conn: Any, day: date, origin: str) -> Roundup | None:
@@ -144,14 +145,15 @@ def pushed_paths(conn: Any) -> set[str]:
 def compose_window(conn: Any, now: datetime, origin: str, *, exclude_pushed: bool = True) -> Roundup | None:
     """The morning roundup from what went public in the 24 hours before `now`, minus what was already pushed.
 
-    The heading keeps line_day(now), the day the 07:00 run has always reported on."""
+    The heading carries the Taiwan date of `now`, the morning readers receive it (H18 #394); the claim stays on
+    line_day(now)."""
     picks = ranked(collect_window(conn, now - WINDOW, now))
     already: list[str] = []
     if exclude_pushed:
         done = pushed_paths(conn)
         picks = [p for p in picks if p.path not in done]
         already = _titles_for_paths(conn, done)
-    return _made(line_day(now), collapse_same_story(picks, already), origin)
+    return _made(now.astimezone(TAIPEI).date(), collapse_same_story(picks, already), origin)
 
 
 def reply_text(conn: Any, origin: str, now: datetime) -> str:

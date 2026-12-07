@@ -156,7 +156,7 @@ def day() -> Iterator[date]:
     sql("delete from app.papers where id = %s", (paper,))
 
 
-def test_message_is_the_daily_pick_text_under_a_heading() -> None:
+def test_message_is_the_daily_pick_text_under_a_heading_dated_the_morning_it_is_sent() -> None:
     from guthub_api.daily import Candidate
 
     pick = Candidate(
@@ -168,8 +168,9 @@ def test_message_is_the_daily_pick_text_under_a_heading() -> None:
         date(2026, 11, 17),
         "長期追蹤結果支持術前免疫策略。",
     )
-    assert message(pick, ORIGIN) == (
-        "GutHub 晨間摘要｜11 月 17 日\n\n"
+    # Published the 17th, sent the morning of the 18th: the heading says the 18th (H18 #394).
+    assert message(pick, date(2026, 11, 18), ORIGIN) == (
+        "GutHub 晨間摘要｜11 月 18 日\n\n"
         "NICHE-2 五年追蹤\n\n"
         "重點：術前雙免疫後 5 年存活 58.7%\n\n"
         "臨床意義：長期追蹤結果支持術前免疫策略。\n\n"
@@ -552,7 +553,8 @@ def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(
             assert compose(conn, the_day, ORIGIN) is None  # the day-based read misses it
             made = compose_window(conn, morning, ORIGIN)
             assert made is not None and made.path == path
-            assert f"{the_day.month} 月 {the_day.day} 日" in made.text
+            sent = morning.date()  # the heading is the morning readers get it, not the day it went up (H18 #394)
+            assert made.text.startswith(f"GutHub 晨間摘要｜{sent.month} 月 {sent.day} 日\n")
 
         dry = broadcast_daily(API_DB_URL, None, ORIGIN, None, now=morning)
         assert dry["status"] == "dry-run" and dry["url"] == path
