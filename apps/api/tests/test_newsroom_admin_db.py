@@ -381,6 +381,33 @@ def test_quiet_days_with_auto_publish_off_or_the_daily_cap_used_up_mail_nothing(
     assert row == (False, "daily_drafts", 3)
 
 
+def test_a_pipeline_stopped_over_48_hours_ago_reads_auto_publish_from_its_last_run(resend: Any) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=60), auto_publish=0)
+    # Off in the last known run: no published event is expected, only the stop is reported.
+    stale_off = send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now)
+    assert stale_off["alerts"] == ["no_source_items"]
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=50))
+    # On in the last known run: the event alert returns.
+    stale_on = send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now)
+    assert stale_on["alerts"] == ["no_source_items", "no_events_published"]
+    assert requests == []
+
+
+def test_a_recent_run_with_auto_publish_off_still_silences_no_events_published(resend: Any) -> None:
+    base, _, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=2), auto_publish=0)
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now) == {"status": "nothing", "alerts": []}
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=1))
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now)["alerts"] == ["no_events_published"]
+
+
 def test_a_dry_run_sends_and_records_nothing(accounts: tuple[uuid.UUID, uuid.UUID], resend: Any) -> None:
     base, requests, _ = resend
     now = datetime.now(UTC)

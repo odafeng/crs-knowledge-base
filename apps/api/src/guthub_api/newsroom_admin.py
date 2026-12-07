@@ -8,7 +8,8 @@ to the admin accounts, reads those rows through app.admin_news_run_summaries and
   not every item was already known.
 - no_source_items: no run in the last 24 hours fetched a direct source that listed at least one item.
 - no_events_published: no Newsroom event was first published in the last 24 hours, while the latest run had
-  NEWSROOM_AUTO_PUBLISH_ENABLED on (off, nothing is meant to be published).
+  NEWSROOM_AUTO_PUBLISH_ENABLED on (off, nothing is meant to be published). The latest run is the newest summary row
+  of any age, so a pipeline stopped for days with the flag off stays quiet here and is caught by no_source_items.
 - budget_stopped_twice: the draft budget stopped a run for a reason other than the day's MAX_DAILY_DRAFTS being used
   up, in the last 24 hours: two runs in a row stopped on the monthly budget, or the day's first run stopped before
   the day had its drafts. A stop on the daily draft cap is the designed limit and never counts.
@@ -120,9 +121,18 @@ def _first_of_day(runs: list[Run]) -> list[bool]:
     return [i == 0 or days[i - 1] != day for i, day in enumerate(days)]
 
 
-def evaluate(runs: list[Run], *, events_published: int, held: int, rejected: int, now: datetime) -> list[Alert]:
+def evaluate(
+    runs: list[Run],
+    *,
+    events_published: int,
+    held: int,
+    rejected: int,
+    now: datetime,
+    last_auto_publish: bool = True,
+) -> list[Alert]:
     """The alerts that hold at `now`. `runs` are the summary rows of the last 48 hours, oldest first, so the run just
-    before the 24-hour window can still pair with the first one inside it for budget_stopped_twice."""
+    before the 24-hour window can still pair with the first one inside it for budget_stopped_twice.
+    `last_auto_publish` is the flag of the newest summary row of any age; it decides when no run is that recent."""
     since = now - WINDOW
     recent = [r for r in runs if r.started_at > since]
     alerts: list[Alert] = []
@@ -152,8 +162,9 @@ def evaluate(runs: list[Run], *, events_published: int, held: int, rejected: int
             )
         )
 
-    # With auto-publish off every passing event stays a draft, so a day without one is expected (ADR-0034).
-    auto_publish = runs[-1].auto_publish if runs else True
+    # With auto-publish off every passing event stays a draft, so a day without one is expected (ADR-0034). A pipeline
+    # that stopped more than 48 hours ago keeps the flag of its last run; no_source_items still reports the stop.
+    auto_publish = runs[-1].auto_publish if runs else last_auto_publish
     if events_published == 0 and auto_publish:
         alerts.append(
             Alert(
@@ -234,7 +245,7 @@ def send_newsroom_alerts(
         with psycopg.connect(url, autocommit=True) as conn:
             cur = conn.cursor(row_factory=dict_row)
             latest = cur.execute(
-                "select status from app.admin_news_run_summaries order by started_at desc, id limit 1"
+                "select status, auto_publish from app.admin_news_run_summaries order by started_at desc, id limit 1"
             ).fetchone()
             if latest is None:
                 return {"status": "not-running"}
@@ -265,6 +276,7 @@ def send_newsroom_alerts(
                 held=int(gate["held"]) if gate else 0,
                 rejected=int(gate["rejected"]) if gate else 0,
                 now=now,
+                last_auto_publish=latest["auto_publish"],
             )
             ids = [a.id for a in alerts]
             today = {

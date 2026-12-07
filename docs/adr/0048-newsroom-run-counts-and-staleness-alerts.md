@@ -25,7 +25,7 @@ The pipeline runs as the `newsroom-pipeline` Cloud Run job. It has no Resend key
 - The `comment-digest` run evaluates five alerts from the summary rows and the public events view, and mails each one to the admin accounts:
   - `inbox_unprocessed`: a run in the last 24 hours inserted no candidate, though it saw an issue it could not parse, or new batches whose items were not all already known.
   - `no_source_items`: no run in the last 24 hours fetched a direct source that listed an item. This also fires when no run happened at all.
-  - `no_events_published`: no event was first published in the last 24 hours, and the latest run had `NEWSROOM_AUTO_PUBLISH_ENABLED` on.
+  - `no_events_published`: no event was first published in the last 24 hours, and the latest run had `NEWSROOM_AUTO_PUBLISH_ENABLED` on. The latest run is the newest summary row of any age, not only one from the last 48 hours.
   - `budget_stopped_twice`: in the last 24 hours, the draft budget ran out. Either two consecutive runs stopped on the monthly budget, or the first run of a Taipei day stopped on the budget before the day had `MAX_DAILY_DRAFTS` drafts. One run is enough for the second case, since a day has only one first run. A run that stops because the day's drafts are already written has hit the designed cap and never counts, and neither does a later run of the day that stops on the daily candidate cap.
   - `gate_failures`: candidates were held or rejected since the last such mail went out. The count ends at a cutoff taken before the query. The mail stores that cutoff, and once the mail is sent the next count starts from it.
 
@@ -34,12 +34,12 @@ The pipeline runs as the `newsroom-pipeline` Cloud Run job. It has no Resend key
 ## Consequences
 - The daily views count a day the way readers saw it: an event whose source is dated days earlier appears on the day it went up.
 - The alerts reuse the existing Resend key and recipients. No new secret, setting or workflow change is needed. They depend on `COMMENT_DIGEST_ENABLED`: where the comment-digest job is not deployed, no alert is mailed, though the summary rows and the admin list still work.
-- The alerts arrive once a day, at 07:30. A problem in the 12:30 run is mailed the next morning. Evaluating in the API job, not in the pipeline, means a pipeline that stopped entirely still raises `no_source_items` and `no_events_published`.
+- The alerts arrive once a day, at 07:30. A problem in the 12:30 run is mailed the next morning. Evaluating in the API job, not in the pipeline, means a pipeline that stopped entirely still raises `no_source_items`, and `no_events_published` too unless its last run had auto-publish off.
 - "Once per Taipei day" is not quite "once per 24 hours". The scheduled job runs at 07:30 every day, so normal mails are 24 hours apart. A manual rerun after midnight but before 07:30 could send a second mail about 17 hours after the first.
 - `inbox_unprocessed` keeps firing, once a day, while an issue that intake cannot parse stays open in the inbox, because intake never closes issues. Closing the issue stops it.
 - A busy news day sends no budget mail. Once the day's three drafts are written (`MAX_DAILY_DRAFTS` is unchanged), the 12:30 and 18:30 stops are expected. The alert needs the pipeline to say which cap stopped it, so it relies on the summary row's `budget_cap`.
 - A monthly budget that runs out after the first run of the day is mailed only once a second run has stopped on it too. With runs at 07:30, 12:30 and 18:30, that is the same day or the next morning's first run.
-- `no_events_published` is not mailed while `NEWSROOM_AUTO_PUBLISH_ENABLED` is off. The API job does not have the flag, so the alert reads it from the latest run's summary row.
+- `no_events_published` is not mailed while `NEWSROOM_AUTO_PUBLISH_ENABLED` is off. The API job does not have the flag, so the alert reads it from the latest run's summary row, however old. A row without the flag counts as on.
 - A stored mail that was never marked sent is retried only on its own Taipei day. If a `gate_failures` mail was never marked sent, the window does not move, so the next mail counts its candidates again.
 - `app.newsroom_alert_mail` holds the admin addresses each mail went to, because the retry must send the same body.
 - The per-run log line no longer lists rejected URLs and reasons (#336). They are on `/admin/newsroom/` and in `app.news_runs`.

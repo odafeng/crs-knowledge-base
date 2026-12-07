@@ -92,6 +92,30 @@ def test_no_events_published_stays_quiet_while_auto_publish_is_off() -> None:
     assert ids(evaluate(back_on, events_published=0, held=0, rejected=0, now=NOW)) == ["no_events_published"]
 
 
+def test_a_pipeline_stopped_over_48_hours_ago_keeps_its_last_auto_publish_flag() -> None:
+    # No summary row in 48 hours: the newest row of any age decides. Off, only the stop itself is reported.
+    stale_off = evaluate([], events_published=0, held=0, rejected=0, now=NOW, last_auto_publish=False)
+    assert ids(stale_off) == ["no_source_items"]
+    stale_on = evaluate([], events_published=0, held=0, rejected=0, now=NOW, last_auto_publish=True)
+    assert ids(stale_on) == ["no_source_items", "no_events_published"]
+    assert stale_on[1].numbers == {"runs": 0, "events_published": 0, "published_by_runs": 0}
+    # A flag that was never recorded counts as on, as the view does.
+    assert ids(evaluate([], events_published=0, held=0, rejected=0, now=NOW)) == [
+        "no_source_items",
+        "no_events_published",
+    ]
+
+
+def test_a_run_inside_48_hours_still_decides_over_the_last_known_flag() -> None:
+    recent_off = [run(40, auto_publish=False)]
+    assert ids(evaluate(recent_off, events_published=0, held=0, rejected=0, now=NOW)) == ["no_source_items"]
+    recent_on = [run(40)]
+    assert ids(evaluate(recent_on, events_published=0, held=0, rejected=0, now=NOW)) == [
+        "no_source_items",
+        "no_events_published",
+    ]
+
+
 # The Taipei day before NOW (12-08) has its runs at 07:30, 12:30 and 18:30, 24, 19 and 13 hours before NOW; 37 hours
 # before NOW is the 18:30 run of 12-07.
 def day(first: dict[str, int | str], second: dict[str, int | str], third: dict[str, int | str]) -> list[Run]:
