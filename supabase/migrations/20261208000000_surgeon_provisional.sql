@@ -24,47 +24,59 @@ alter table app.surgeon_verification_events
 -- cannot be tested against guesses. The last three digits alone are never fingerprinted: they are not an identity.
 --
 -- Retention: an applicant's own fingerprints are replaced when the application is edited and deleted when a pending
--- application is withdrawn or the account is deleted. Once the maintainer rejects or revokes, they are marked
--- decided_against and kept, also after the account is purged (account_id becomes null), so the same person cannot
--- come back through a new account and be granted automatically. Rotating the key forgets every fingerprint.
+-- application is withdrawn or the account is deleted. They are marked retained, and kept also after the account is
+-- purged (account_id becomes null), when the maintainer rejects or revokes, or when the account is deleted while still
+-- provisional (unchecked), so the same person cannot come back through a new account and be granted automatically.
+-- Rotating the key forgets every fingerprint.
 create table app.surgeon_identity_fingerprints (
   id bigint generated always as identity primary key,
   account_id uuid references app.accounts (id) on delete set null,
   fingerprint bytea not null check (octet_length(fingerprint) = 32),
-  decided_against boolean not null default false,
+  retained boolean not null default false,
   created_at timestamptz not null default now(),
   unique (account_id, fingerprint)
 );
 
 create index surgeon_identity_fingerprints_fingerprint_idx on app.surgeon_identity_fingerprints (fingerprint);
 
--- A deleted account loses its membership, its application and its fingerprints at once, except those the maintainer
--- decided against.
+-- An account deleted while provisional was never checked: its fingerprints stay, so deleting the account cannot dodge
+-- the spot-check. Called by both triggers below, before the application row goes.
+create function app.forget_surgeon_fingerprints(account uuid) returns void
+language sql security definer set search_path = '' as $$
+  update app.surgeon_identity_fingerprints set retained = true
+  where account_id = account
+    and exists (select 1 from app.surgeon_applications s where s.account_id = account and s.provisional);
+  delete from app.surgeon_identity_fingerprints where account_id = account and not retained;
+$$;
+
+revoke all on function app.forget_surgeon_fingerprints(uuid) from public, anon, authenticated, service_role;
+
+-- A deleted account loses its membership, its application and its fingerprints at once, except retained ones.
 create or replace function app.drop_surgeon_data_on_account_delete() returns trigger
 language plpgsql security definer set search_path = '' as $$
 begin
   if new.deleted_at is not null and old.deleted_at is null then
+    perform app.forget_surgeon_fingerprints(new.id);
     delete from app.surgeon_applications where account_id = new.id;
-    delete from app.surgeon_identity_fingerprints where account_id = new.id and not decided_against;
     new.surgeon_since := null;
   end if;
   return new;
 end $$;
 
--- An account removed outright (the 90-day purge, or its auth user deleted) takes its undecided fingerprints with it;
--- without this, on delete set null would keep them as if decided against.
-create function app.drop_undecided_fingerprints() returns trigger
+-- An account removed outright (the 90-day purge, or its auth user deleted) is handled the same way; without this,
+-- on delete set null would keep every fingerprint as if retained.
+create function app.drop_surgeon_fingerprints_on_account_purge() returns trigger
 language plpgsql security definer set search_path = '' as $$
 begin
-  delete from app.surgeon_identity_fingerprints where account_id = old.id and not decided_against;
+  perform app.forget_surgeon_fingerprints(old.id);
   return old;
 end $$;
 
-create trigger accounts_drop_undecided_fingerprints
+create trigger accounts_drop_surgeon_fingerprints
 before delete on app.accounts
-for each row execute function app.drop_undecided_fingerprints();
+for each row execute function app.drop_surgeon_fingerprints_on_account_purge();
 
 alter table app.surgeon_identity_fingerprints enable row level security;
 revoke all on app.surgeon_identity_fingerprints from public, anon, authenticated, service_role;
-grant select, insert, delete, update (decided_against) on app.surgeon_identity_fingerprints to guthub_api;
+grant select, insert, delete, update (retained) on app.surgeon_identity_fingerprints to guthub_api;
 create policy guthub_api_access on app.surgeon_identity_fingerprints to guthub_api using (true) with check (true);

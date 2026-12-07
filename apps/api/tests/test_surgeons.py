@@ -87,7 +87,7 @@ def other(client: TestClient) -> Iterator[uuid.UUID]:
 
 @pytest.fixture(autouse=True)
 def forget_fingerprints() -> Iterator[None]:
-    """Fingerprints decided against outlive the test accounts; set up first, so this runs after their removal."""
+    """Retained fingerprints outlive the test accounts; set up first, so this runs after their removal."""
     yield
     sql("delete from app.surgeon_identity_fingerprints where account_id is null")
 
@@ -291,10 +291,8 @@ def test_revoking_a_provisional_member_ends_it_and_deletes_the_details(
     )
     assert actions == [("auto_provisional", None), ("revoke", admin)]
     # Only digests are kept, marked so they outlive the account.
-    kept = sql(
-        "select fingerprint, decided_against from app.surgeon_identity_fingerprints where account_id = %s", applicant
-    )
-    assert len(kept) == 2 and all(len(f) == 32 and against for f, against in kept)
+    kept = sql("select fingerprint, retained from app.surgeon_identity_fingerprints where account_id = %s", applicant)
+    assert len(kept) == 2 and all(len(f) == 32 and retained for f, retained in kept)
     # Back to the maintainer from now on.
     assert client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED).json()["status"] == "pending"
 
@@ -440,20 +438,24 @@ def test_editing_or_withdrawing_replaces_the_applicants_own_fingerprints(
     assert applied.json()["status"] == "provisional"
 
 
-def test_deleting_a_provisional_account_drops_details_and_fingerprints_except_decided_ones(
+def test_deleting_a_provisional_account_before_the_check_keeps_its_fingerprints(
     client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID
 ) -> None:
     admin, applicant = people
-    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
-    first_comes(client, admin, other, LISTED_VGH, "rejected")
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)  # provisional
+    client.put(ME, headers=bearer(other), json=LISTED_VGH)  # pending
     sql("update app.accounts set deleted_at = now() where id = any(%s)", [applicant, other])
     assert sql("select surgeon_since from app.accounts where id = %s", applicant) == [(None,)]
-    assert sql("select 1 from app.surgeon_applications where account_id = %s", applicant) == []
-    assert sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", applicant) == []
-    assert len(sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", other)) == 2
+    assert sql("select 1 from app.surgeon_applications where account_id = any(%s)", [applicant, other]) == []
+    # Never checked, so deleting the account cannot dodge the spot-check: only the digests stay.
+    kept = sql("select retained from app.surgeon_identity_fingerprints where account_id = %s", applicant)
+    assert kept == [(True,), (True,)]
+    assert sql("select 1 from app.surgeon_identity_fingerprints where account_id = %s", other) == []
+    # The same person through another account waits for the maintainer.
+    assert client.put(ME, headers=mailed(admin, "chen@cgmh.org.tw"), json=LISTED).json()["status"] == "pending"
 
 
-def test_removing_an_account_outright_keeps_only_fingerprints_decided_against(
+def test_removing_an_account_outright_keeps_only_retained_fingerprints(
     client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID
 ) -> None:
     admin, applicant = people

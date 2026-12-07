@@ -12,12 +12,13 @@ a full member; nothing else differs. The application row stays, marked provision
 the details against the public registers; confirming makes the membership full, revoking ends it, and either deletes
 the details in the same transaction with an audit row. Nothing confirms a provisional member by itself, however long
 it waits: the spot-check queue flags those older than SPOT_CHECK_HOURS instead. While provisional, the applicant can
-neither edit nor withdraw the application (deleting the account still removes everything).
+neither edit nor withdraw the application. Deleting the account deletes the details too, but keeps the identity
+fingerprints, so the check cannot be dodged by starting over.
 
 Repeat identities are never granted automatically: when the name with the hospital, or the name with the certificate
-digits, matches another account's application, member, or anyone rejected or revoked (surgeon_identity.py), the
-application waits for the maintainer, flagged. Without GUTHUB_IDENTITY_PEPPER no repeat can be recognised, so every
-application waits.
+digits, matches another account's application, member, anyone rejected or revoked, or a provisional account deleted
+before its check (surgeon_identity.py), the application waits for the maintainer, flagged. Without
+GUTHUB_IDENTITY_PEPPER no repeat can be recognised, so every application waits.
 
 An application left waiting is mailed to contact@ (H17 #392) so it does not sit unseen; the mail names only the display
 name and the review page, never the details, so nothing of an application outlives the decision in a mailbox.
@@ -177,9 +178,9 @@ def apply(
              provisional, repeat),
         )  # fmt: skip
         if prints is not None:
-            # The edited application replaces the old fingerprints; those decided against stay.
+            # The edited application replaces the old fingerprints; retained ones stay.
             db.execute(
-                "delete from app.surgeon_identity_fingerprints where account_id = %s and not decided_against",
+                "delete from app.surgeon_identity_fingerprints where account_id = %s and not retained",
                 (user.id,),
             )
             for fingerprint in prints:
@@ -245,7 +246,7 @@ def withdraw(user: SignedIn, db: Db, response: Response) -> None:
         ).fetchone()
         if removed is not None:
             db.execute(
-                "delete from app.surgeon_identity_fingerprints where account_id = %s and not decided_against",
+                "delete from app.surgeon_identity_fingerprints where account_id = %s and not retained",
                 (user.id,),
             )
         elif db.execute(
@@ -305,7 +306,7 @@ def decide(account_id: UUID, decision: Decision, admin: Admin, db: Db, response:
         if decision.decision == "approve":
             db.execute("update app.accounts set surgeon_since = now() where id = %s", (account_id,))
         else:
-            _decided_against(db, account_id)
+            _retain(db, account_id)
         db.execute(
             "insert into app.surgeon_verification_events (account_id, action, decided_by) values (%s, %s, %s)",
             (account_id, decision.decision, admin.id),
@@ -341,18 +342,17 @@ def revoke(account_id: UUID, admin: Admin, db: Db, response: Response) -> None:
         if row is None:
             raise HTTPException(status_code=404, detail="Not a verified member")
         db.execute("delete from app.surgeon_applications where account_id = %s", (account_id,))
-        _decided_against(db, account_id)
+        _retain(db, account_id)
         db.execute(
             "insert into app.surgeon_verification_events (account_id, action, decided_by) values (%s, 'revoke', %s)",
             (account_id, admin.id),
         )
 
 
-def _decided_against(db: Conn, account_id: UUID) -> None:
-    """Keep this applicant's fingerprints past the account, so they never come back in automatically."""
-    db.execute(
-        "update app.surgeon_identity_fingerprints set decided_against = true where account_id = %s", (account_id,)
-    )
+def _retain(db: Conn, account_id: UUID) -> None:
+    """Rejected or revoked: keep this applicant's fingerprints past the account, so they never come back in
+    automatically."""
+    db.execute("update app.surgeon_identity_fingerprints set retained = true where account_id = %s", (account_id,))
 
 
 @router.get("/admin/surgeon-provisional")
@@ -396,7 +396,7 @@ def spot_check(account_id: UUID, spot: SpotCheck, admin: Admin, db: Db, response
             raise HTTPException(status_code=404, detail="No provisional membership")
         if spot.decision == "revoke":
             db.execute("update app.accounts set surgeon_since = null where id = %s", (account_id,))
-            _decided_against(db, account_id)
+            _retain(db, account_id)
         db.execute(
             "insert into app.surgeon_verification_events (account_id, action, decided_by) values (%s, %s, %s)",
             (account_id, spot.decision, admin.id),

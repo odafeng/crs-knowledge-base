@@ -1805,7 +1805,7 @@ export interface components {
                  * @enum {string}
                  */
                 roster: "listed" | "unlisted" | "unavailable";
-                /** @description The name with the hospital, or with the certificate digits, matches another account's application, a member, or someone rejected or revoked. */
+                /** @description The name with the hospital, or with the certificate digits, matches another account's application, a member, someone rejected or revoked, or a provisional account deleted before its check. */
                 repeatIdentity: boolean;
             }[];
         };
