@@ -111,7 +111,6 @@ jobs:
           # Each environment names its own sites; production never falls back to the staging list.
           CORS_ORIGINS: ${{ inputs.environment == 'staging' && vars.STAGING_WEB_ORIGINS || vars.WEB_ORIGINS || '[]' }}
           CONTENT_REQUESTS: ${{ vars.CONTENT_REQUESTS_ENABLED }}
-          SURGEON_AUTO_APPROVE: ${{ vars.SURGEON_AUTO_APPROVE }}
           SEARCH: ${{ vars.SEARCH_ENABLED }}
           DIGEST: ${{ vars.COMMENT_DIGEST_ENABLED }}
           LINE_WEBHOOK: ${{ vars.LINE_WEBHOOK_ENABLED }}
@@ -126,8 +125,9 @@ jobs:
           ENV="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME}@GUTHUB_SUPABASE_URL=https://${SUPABASE_REF}.supabase.co@GUTHUB_CORS_ORIGINS=${CORS_ORIGINS}"
           # The admin's review buttons start this job (E6 #159); without it requests wait for the job's next run.
           [ "$CONTENT_REQUESTS" = true ] && ENV="$ENV@GUTHUB_CONTENT_REQUESTS_JOB=projects/${PROJECT}/locations/${REGION}/jobs/content-requests"
-          # Only after Supabase email confirmations are on (H11 #172): until then an unconfirmed email change would pass.
-          [ "$SURGEON_AUTO_APPROVE" = true ] && ENV="$ENV@GUTHUB_SURGEON_AUTO_APPROVE=true"
+          # Automatic surgeon approval is off. Turning it on is a reviewed change to this line (not a GitHub variable),
+          # after #411's daily cap and the identity pepper are live.
+          ENV="$ENV@GUTHUB_SURGEON_AUTO_APPROVE=false"
           # Natural-language search (H3 #125): needs voyage-api-key readable by api-runtime; SEARCH_ENABLED says so.
           SECRETS=GUTHUB_DATABASE_URL=guthub-api-database-url:latest
           [ "$SEARCH" = true ] && SECRETS="$SECRETS,GUTHUB_VOYAGE_API_KEY=voyage-api-key:latest"

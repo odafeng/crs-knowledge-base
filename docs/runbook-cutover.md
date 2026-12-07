@@ -57,6 +57,8 @@ gcloud run services update guthub-api --project=$P --region=asia-northeast1 --re
 
 API 的選用設定同樣放在 GitHub environment，預設全部關閉。打開前，對應的 Secret Manager secret 要先存在，而且 `api-runtime` 讀得到，否則新的 revision 起不來：`IDENTITY_PEPPER_ENABLED=true` 要有 `identity-pepper` 版本 1，`IDENTITY_PEPPER_V2_ENABLED=true` 要有 `identity-pepper-v2` 版本 1（兩者都固定在版本 1，pepper 不在原地輪替，見 ADR-0047），`SURGEON_REVIEWER_TOKEN_ENABLED=true` 要有 `surgeon-reviewer-token`，`REVALIDATE_ENABLED=true` 要有 `revalidate-secret`（這個開關也控制 worker job，所以 `worker-runtime` 和 `api-runtime` 都要能讀）。`SURGEON_AUTO_APPROVE_DAILY_CAP` 填正整數，不填就沿用 API 預設值，填了別的值部署會直接失敗。
 
+醫師自動核准（`GUTHUB_SURGEON_AUTO_APPROVE`）不走 GitHub 變數，直接寫在 `.github/workflows/deploy.yml` 的 Deploy the API 步驟，目前固定為 `false`。要打開只能改那一行、經 PR review 合併，而且要等 #411 的每日上限和 identity pepper 都已上線。舊的 environment 變數 `SURGEON_AUTO_APPROVE` 已不再讀取，可以刪掉。
+
 第一次部署前，維護者要先做一次（agent 沒有權限改正式環境的 IAM）：
 
 ```sh
