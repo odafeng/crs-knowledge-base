@@ -86,18 +86,24 @@ BASELINE_REASON = "baseline: listed before the source was first polled"
 
 
 def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry) -> dict[str, Any]:
-    """Ingest every inbox issue; a malformed one is counted and skipped, never fatal."""
+    """Ingest every inbox issue; a malformed one is counted and skipped, never fatal.
+
+    Inbox issues are never closed, so every run sees the old ones again as duplicate no-ops. Only a batch new to
+    this run counts toward issues_new, issues_with_items, items and items_known (ADR-0048)."""
     outcomes: dict[str, int] = {}
     invalid: list[str] = []
     inserted = 0
+    untrusted = rejected = new_issues = with_items = items = known = 0
     for issue in issues:
         if issue.get("author_association") not in TRUSTED_AUTHORS:
             invalid.append(f"#{issue.get('number')}: untrusted author ({issue.get('author_association')})")
+            untrusted += 1
             continue
         try:
             batch = parse_intake_body(str(issue.get("body") or ""), registry)
         except IntakeValidationError as exc:
             invalid.append(f"#{issue.get('number')}: {exc}")
+            rejected += 1
             continue
         result = ingest_batch(
             conn,
@@ -108,7 +114,23 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
         )
         outcomes[result["outcome"]] = outcomes.get(result["outcome"], 0) + 1
         inserted += result["candidates_inserted"]
-    return {"issues": len(issues), "outcomes": outcomes, "candidates_inserted": inserted, "invalid": invalid}
+        if result["outcome"] != "duplicate_noop":
+            new_issues += 1
+            with_items += 1 if batch.items else 0
+            items += result["items"]
+            known += result["items_known"]
+    return {
+        "issues": len(issues),
+        "outcomes": outcomes,
+        "candidates_inserted": inserted,
+        "invalid": invalid,
+        "issues_untrusted": untrusted,
+        "issues_invalid": rejected,
+        "issues_new": new_issues,
+        "issues_with_items": with_items,
+        "items": items,
+        "items_known": known,
+    }
 
 
 def _fresh_on_first_poll(ev: CandidateEvent, today: date) -> bool:
@@ -391,10 +413,13 @@ def store_event(
     return event_id
 
 
-def mark_candidate(conn: Any, dedup_key: str, status: str, reason: str | None) -> None:
+def mark_candidate(conn: Any, dedup_key: str, status: str, reason: str | None, route: str | None = None) -> None:
+    """Close a candidate. `route` says which check stopped it; only those rows are listed on /admin/newsroom/
+    (ADR-0048). A candidate closed for being baseline or not selected has none."""
     conn.execute(
-        "update app.news_candidates set status = %s, rejection_reason = %s, updated_at = now() where dedup_key = %s",
-        (status, reason, dedup_key),
+        "update app.news_candidates set status = %s, rejection_reason = %s, gate_route = %s, updated_at = now()"
+        " where dedup_key = %s",
+        (status, reason, route, dedup_key),
     )
 
 
@@ -466,12 +491,12 @@ def draft_and_gate(
             counts["budget_stopped"] = counts.get("budget_stopped", 0) + 1
             continue
         if result.status == "rejected" or result.draft is None:
-            mark_candidate(conn, cand["dedup_key"], "rejected", result.reason)
+            mark_candidate(conn, cand["dedup_key"], "rejected", result.reason, "editorial_reject")
             counts["rejected"] = counts.get("rejected", 0) + 1
             stop(cand, "rejected", result.reason)
             continue
         if result.status == "held_classification":
-            mark_candidate(conn, cand["dedup_key"], "held", result.reason)
+            mark_candidate(conn, cand["dedup_key"], "held", result.reason, "classification_hold")
             counts["held_classification"] = counts.get("held_classification", 0) + 1
             stop(cand, "held", result.reason)
             continue
@@ -479,7 +504,7 @@ def draft_and_gate(
         ctx = event_context(cand, verified_text, today, needs_manual=False)
         gate = evaluate_event_gate(result.draft, ctx, auto_publish_enabled=flags.auto_publish_enabled)
         if not gate.passed:
-            mark_candidate(conn, cand["dedup_key"], "rejected", "; ".join(gate.violations)[:2000])
+            mark_candidate(conn, cand["dedup_key"], "rejected", "; ".join(gate.violations)[:2000], f"gate_{gate.route}")
             counts[f"gate_{gate.route}"] = counts.get(f"gate_{gate.route}", 0) + 1
             stop(cand, f"gate_{gate.route}", "; ".join(gate.violations))
             continue
@@ -513,6 +538,10 @@ def draft_and_gate(
     return {
         "status": report.status,
         "stopped_reason": report.stopped_reason,
+        # Which cap stopped the run and how many drafts the Taipei day has now, earlier runs included: the alert tells
+        # the designed daily cap from a budget that ran out (ADR-0048).
+        "budget_cap": budget.stopped_cap if report.status == "budget_stopped" else None,
+        "drafts_today": budget.daily_drafts_created,
         "candidates": len(candidates),
         "drafted": sum(1 for d in report.drafts if d.draft is not None),
         "counts": counts,
@@ -557,6 +586,104 @@ def default_fetcher(url: str) -> bytes:
     return body
 
 
+INTAKE_COUNTS = (
+    "issues_untrusted",
+    "issues_invalid",
+    "issues_new",
+    "issues_with_items",
+    "items",
+    "items_known",
+    "candidates_inserted",
+)
+
+
+BUDGET_CAPS = frozenset({"monthly", "daily_candidates", "daily_drafts"})
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
+    """The run's one log line and its app.news_runs 'summary' row (ADR-0048).
+
+    Counts, statuses and source ids only: no title, URL, issue body, author, address or error text, so the line can
+    go to the log and the row can be read by the API for the staleness alerts."""
+    intake_out = _dict(out.get("intake"))
+    direct = _dict(out.get("direct"))
+    draft = _dict(out.get("draft"))
+    sources = {
+        str(sid): {
+            "fetched": 1 if s.get("ok") else 0,
+            "parsed": _count(s.get("items")),
+            "new": _count(s.get("new")),
+            "baseline": _count(s.get("baseline")),
+            "known": _count(s.get("known")),
+        }
+        for sid, s in sorted(_dict(direct.get("sources")).items())
+    }
+    counts = _dict(draft.get("counts"))
+    cap = draft.get("budget_cap")
+    if out.get("draft") == "disabled":
+        draft_status = "disabled"
+    elif draft:
+        draft_status = "budget_stopped" if draft.get("status") == "budget_stopped" else "ok"
+    else:
+        draft_status = "failed" if status == "failed" else "not_run"
+    return {
+        "job": "newsroom-pipeline",
+        "event": "run_summary",
+        "today": out.get("today"),
+        "status": status,
+        "auto_publish": 1 if out.get("auto_publish") is True else 0,
+        "intake": {
+            "issues_seen": _count(intake_out.get("issues")),
+            **{key: _count(intake_out.get(key)) for key in INTAKE_COUNTS},
+        },
+        "sources": sources,
+        "sources_fetched": sum(s["fetched"] for s in sources.values()),
+        "sources_with_items": sum(1 for s in sources.values() if s["fetched"] and s["parsed"] > 0),
+        "direct_candidates_inserted": _count(direct.get("candidates_inserted")),
+        "direct_setup_failed": 1 if direct.get("error") else 0,
+        "draft": {
+            "status": draft_status,
+            "candidates": _count(draft.get("candidates")),
+            "drafted": _count(draft.get("drafted")),
+            "published": _count(counts.get("published")),
+            "stored_draft": _count(counts.get("stored_draft")),
+            "held": _count(counts.get("held_classification")) + _count(counts.get("gate_hold")),
+            "rejected": _count(counts.get("rejected")) + _count(counts.get("gate_reject")),
+            "budget_stopped": _count(counts.get("budget_stopped")),
+            "not_selected": _count(counts.get("not_selected")),
+            "budget_cap": cap if cap in BUDGET_CAPS else "none",
+            "drafts_today": _count(draft.get("drafts_today")),
+        },
+    }
+
+
+def _summary_status(out: dict[str, Any]) -> str:
+    if out.get("intake") == "disabled":
+        return "disabled"
+    if _dict(out.get("draft")).get("status") == "budget_stopped":
+        return "budget_stopped"
+    direct = _dict(out.get("direct"))
+    return "partial" if _dict(out.get("intake")).get("invalid") or direct.get("error") or direct.get("failed") else "ok"
+
+
+def _emit_summary(conn: Any, summary: dict[str, Any]) -> None:
+    """Store the summary row and print the log line. Neither may stop the run: a failed insert is noted by the
+    exception's type only."""
+    try:
+        record_run(conn, "summary", summary["status"], summary)
+    except Exception as exc:
+        summary = {**summary, "summary_row": f"not stored: {type(exc).__name__}"}
+    print(json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
+
+
 def run(
     conn: Any,
     *,
@@ -570,8 +697,49 @@ def run(
     registry: TaxonomyRegistry | None = None,
     collect: Collector | None = None,
 ) -> dict[str, Any]:
+    """Run every enabled stage, then store and print one numbers-only summary, also when a stage raised."""
+    out: dict[str, Any] = {
+        "job": "newsroom-pipeline",
+        "today": today.isoformat(),
+        "auto_publish": flags.auto_publish_enabled,
+    }
+    try:
+        _run(
+            conn,
+            out,
+            flags=flags,
+            today=today,
+            poll=poll,
+            repo=repo,
+            fetcher=fetcher,
+            model_caller=model_caller,
+            revalidate_fn=revalidate_fn,
+            registry=registry,
+            collect=collect,
+        )
+    except BaseException:
+        _emit_summary(conn, run_summary(out, "failed"))
+        raise
+    out["summary"] = run_summary(out, _summary_status(out))
+    _emit_summary(conn, out["summary"])
+    return out
+
+
+def _run(
+    conn: Any,
+    out: dict[str, Any],
+    *,
+    flags: NewsroomFlags,
+    today: date,
+    poll: Callable[[], list[dict[str, Any]]],
+    repo: str,
+    fetcher: Fetcher,
+    model_caller: Callable[[], tuple[ModelCaller, str]],
+    revalidate_fn: Callable[[], Any] | None,
+    registry: TaxonomyRegistry | None,
+    collect: Collector | None,
+) -> dict[str, Any]:
     reg = registry or load_registry()
-    out: dict[str, Any] = {"job": "newsroom-pipeline", "today": today.isoformat()}
     if not flags.collect_enabled:
         record_run(conn, "intake", "disabled", {"reason": "NEWSROOM_COLLECT_ENABLED is off"})
         out["intake"] = "disabled"
@@ -671,7 +839,7 @@ def main() -> int:
     import psycopg
 
     with psycopg.connect(url, autocommit=True) as conn:
-        summary = run(
+        run(
             conn,
             flags=NewsroomFlags.from_env(),
             today=datetime.now(TAIPEI).date(),
@@ -682,7 +850,8 @@ def main() -> int:
             revalidate_fn=revalidate,
             collect=collect_sources,
         )
-    print(json.dumps(summary, ensure_ascii=False, default=str))
+    # run() printed the one numbers-only summary line. Titles, URLs and gate reasons stay in app.news_runs and on
+    # /admin/newsroom/, never in the log (ADR-0048).
     return 0
 
 

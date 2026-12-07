@@ -166,6 +166,7 @@ Feed GUID 固定使用 `tag:odafeng.github.io,2026:` 前綴，不會隨網域更
 | [0033](docs/adr/0033-ai-only-review-and-site-wide-disclosure.md) | 取消人工審核與「AI 未審」標示，改為全站 AI 聲明 |
 | [0034](docs/adr/0034-newsroom-ai-only-approval.md) | Newsroom 事件改由 event gate 自動核准，拿掉人工核准佇列 |
 | [0045](docs/adr/0045-in-page-error-reports-and-corrections.md) | 文獻／新聞／事件頁沿用意見表單回報錯誤，並公開更正紀錄 |
+| [0048](docs/adr/0048-newsroom-run-counts-and-staleness-alerts.md) | 每日檢視改用首次發布日；Newsroom 每次執行只記數字，停擺時由網站寄信警示 |
 
 早期靜態站階段之歷史 ADR（`0001`–`0012`、`0014`）保留於 [`docs/adr/`](docs/adr/) 供查考。
 

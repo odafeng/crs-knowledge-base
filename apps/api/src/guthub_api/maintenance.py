@@ -20,7 +20,8 @@ account); they never push with the reader account token. comment-digest emails e
 how many comments others published the day before on the papers they follow (guthub_api.digest, G8 #119) with
 GUTHUB_RESEND_API_KEY; --dry-run counts and previews without sending, --sample-to mails one made-up digest to the
 given address instead (to check the key) and touches no reader's data. The same run mails new home-page feedback to
-the admin accounts (guthub_api.feedback, G15 #350).
+the admin accounts (guthub_api.feedback, G15 #350) and any Newsroom alert not mailed yet that day
+(guthub_api.newsroom_admin, ADR-0048).
 """
 
 import argparse
@@ -37,6 +38,7 @@ from guthub_api.daily import TAIPEI
 from guthub_api.digest import send_digests, send_sample
 from guthub_api.feedback import send_feedback_digest
 from guthub_api.line import Maintainer, broadcast_daily, deliver_weekly, line_day
+from guthub_api.newsroom_admin import send_newsroom_alerts
 from guthub_api.settings import Settings
 
 logger = logging.getLogger("guthub_api.maintenance")
@@ -132,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
             result = send_digests(url, day, settings.site_origin, api_key)
             # The same morning mail run tells the maintainers about new home-page feedback (G15 #350).
             result["feedback"] = send_feedback_digest(url, settings.site_origin, api_key)
-            if result["feedback"]["status"] == "failed":
+            # And about a stalled Newsroom or what its checks stopped (ADR-0048); never raises, counts only.
+            result["newsroom"] = send_newsroom_alerts(url, settings.site_origin, api_key)
+            if "failed" in (result["feedback"]["status"], result["newsroom"]["status"]):
                 result["status"] = "failed"
     elif args.job == "announce-news":
         if settings.vapid_private_key is None or not settings.vapid_subject:

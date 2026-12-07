@@ -281,6 +281,8 @@ def ingest_batch(
                     "batch_uuid": str(existing_id),
                     "status": existing_status,
                     "candidates_inserted": 0,
+                    "items": len(batch.items),
+                    "items_known": 0,
                 }
             cur.execute(
                 "update app.news_ingest_batches"
@@ -296,6 +298,8 @@ def ingest_batch(
                 "batch_uuid": str(existing_id),
                 "status": "conflict",
                 "candidates_inserted": 0,
+                "items": len(batch.items),
+                "items_known": 0,
             }
 
         status = "isolated_test" if batch.is_isolated_test else "ingested"
@@ -324,17 +328,24 @@ def ingest_batch(
         batch_uuid = row[0]
 
         inserted = 0
+        # Counted for the run summary only: how many items the batch had after merging, and how many of those were
+        # already known (same story or same dedup key), so "nothing inserted" can be told apart from "nothing new".
+        items = len(batch.items)
+        known = 0
         if status == "ingested":
             from datetime import datetime
             from zoneinfo import ZoneInfo
 
             today = datetime.now(ZoneInfo("Asia/Taipei")).date()
             existing = load_existing_stories(conn, today)
-            for item in _merge_intake_items(list(batch.items)):
+            merged = _merge_intake_items(list(batch.items))
+            items = len(merged)
+            for item in merged:
                 ev = _item_event(item)
                 hit = match_existing(ev, existing)
                 if hit:
                     _attach_urls(conn, hit, ev)
+                    known += 1
                     continue
                 story = event_story_key(ev)
                 meta = {**item["raw_metadata"], "story_key": story}
@@ -362,6 +373,8 @@ def ingest_batch(
                     ),
                 )
                 inserted += cur.rowcount
+                if not cur.rowcount:
+                    known += 1
                 if cur.rowcount:
                     existing.append(
                         ExistingStory(
@@ -382,6 +395,8 @@ def ingest_batch(
             "batch_uuid": str(batch_uuid),
             "status": status,
             "candidates_inserted": inserted,
+            "items": items,
+            "items_known": known,
         }
 
 
