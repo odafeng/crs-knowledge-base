@@ -96,6 +96,18 @@ describe("CorrectionList", () => {
     expect(html).not.toContain("<a ");
   });
 
+  it("shows a corrected item's unlinkable path as plain text without calling it withdrawn", () => {
+    for (const path of ["/%2F%2Fevil.example/", "data:text/html,alert(1)"]) {
+      const html = renderToStaticMarkup(
+        createElement(CorrectionList, { items: [correction({ path })] }),
+      );
+      expect(html, path).toContain("<span>更正</span>");
+      expect(visibleText(html), path).toContain(`無法連結的網址 ${path}`);
+      expect(visibleText(html), path).not.toContain("已撤下");
+      expect(html, path).not.toContain("<a ");
+    }
+  });
+
   it("says so when there are no corrections", () => {
     const html = renderToStaticMarkup(
       createElement(CorrectionList, { items: [] }),

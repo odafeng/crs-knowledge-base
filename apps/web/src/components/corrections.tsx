@@ -31,8 +31,10 @@ export function CorrectionList({ items }: { items: readonly Correction[] }) {
               <p className="entry__line">
                 {href ? (
                   <Link href={href}>{item.path}</Link>
-                ) : (
+                ) : item.kind === "withdrawn" ? (
                   <>已撤下，原網址 {item.path}</>
+                ) : (
+                  <>無法連結的網址 {item.path}</>
                 )}
               </p>
             )}
