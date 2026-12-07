@@ -4,6 +4,7 @@ import Link from "next/link";
 import { DataFigure } from "@/components/news-figure";
 import { GlanceFinding, PaperGlance } from "@/components/paper-summary";
 import { ReviewActions } from "@/components/review-actions";
+import { CorrectionNotice } from "@/components/corrections";
 import { extractPaperFigures } from "@/lib/paper-figures";
 import { ReaderComments } from "@/components/comments";
 import { notFound } from "next/navigation";
@@ -107,6 +108,7 @@ export default async function PaperPage({ params }: Props) {
             <h1>{summary?.title ?? paper.regimen}</h1>
           </header>
           {summary && <GlanceFinding summary={summary} />}
+          <CorrectionNotice corrections={paper.corrections} />
           {(isAutoPublished(paper) || summary) && (
             <div className="callout callout--ai" role="note">
               <Icon name="info" />

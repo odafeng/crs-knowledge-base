@@ -188,6 +188,7 @@ describe("indexing", () => {
     expect(pages).toContain("/news/events/auto-draft-event/");
     expect(pages).toContain("/specialties/colorectal-oncology/");
     expect(pages).toContain("/specialties/endoscopy/");
+    expect(pages).toContain("/corrections/");
     expect(pages.slice(0, 3)).toEqual(["/", "/news/", "/updates/"]);
 
     const [allFeed, newsFeed] = feeds([paper("KEYNOTE_177")], [story], topics, [

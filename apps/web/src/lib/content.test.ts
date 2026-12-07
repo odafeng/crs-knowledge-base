@@ -7,6 +7,7 @@ import {
   getNews,
   getPaperBySlug,
   listAll,
+  listCorrections,
   listDomains,
   listPapers,
   publicList,
@@ -30,6 +31,21 @@ describe("server content reads", () => {
       "http://api.test/api/v1/news?limit=100",
       "http://api.test/api/v1/news?limit=100&cursor=next",
     ]);
+    expect(fetcher.mock.calls[0][1]).toMatchObject({
+      next: { revalidate: REVALIDATE_SECONDS, tags: [CONTENT_TAG] },
+    });
+  });
+
+  it("reads the public corrections log under the content tag", async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(page([{ id: "c1" }], null));
+    await expect(listCorrections({ fetcher, baseUrl })).resolves.toEqual([
+      { id: "c1" },
+    ]);
+    expect(fetcher.mock.calls[0][0]).toBe(
+      "http://api.test/api/v1/corrections?limit=100",
+    );
     expect(fetcher.mock.calls[0][1]).toMatchObject({
       next: { revalidate: REVALIDATE_SECONDS, tags: [CONTENT_TAG] },
     });

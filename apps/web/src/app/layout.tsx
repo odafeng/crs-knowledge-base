@@ -68,6 +68,7 @@ export default function RootLayout({
                 <Link href="/conferences/">國際研討會</Link>
                 <Link href="/subscribe/">推播與 RSS 訂閱</Link>
                 <Link href="/updates/">全部文獻</Link>
+                <Link href="/corrections/">更正紀錄</Link>
                 <Link href="/privacy/">隱私權政策</Link>
               </nav>
             </div>

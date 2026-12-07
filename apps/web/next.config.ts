@@ -24,6 +24,7 @@ const PUBLIC_ISR_PAGES = [
   "/mcrc/",
   "/robotic/",
   "/conferences/",
+  "/corrections/",
 ];
 
 const nextConfig: NextConfig = {

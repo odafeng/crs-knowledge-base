@@ -2,6 +2,7 @@
 import { unstable_cache } from "next/cache";
 import { connection } from "next/server";
 import { apiError } from "./api";
+import type { Correction } from "./corrections";
 import type { DailyPick } from "./daily";
 import type {
   Domain,
@@ -153,6 +154,10 @@ export const listTopics = (options?: Options) =>
     ...options,
     tags: [CONTENT_TAGS.topics, ...(options?.tags ?? [])],
   });
+
+/** The public corrections log (Q2 #397). The API revalidates /corrections/ by path after each write. */
+export const listCorrections = (options?: Options) =>
+  listAll<Correction>("/corrections", options);
 
 export const getNews = (id: string, options?: Options) =>
   get<News>(`/news/${encodeURIComponent(id)}`, {
