@@ -61,7 +61,16 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-prac
   const context = await browser.newContext({ viewport: { width: 375, height: 812 } });
   const page = await context.newPage();
   await page.goto(`${ORIGIN}/`);
+  // The lead is the daily pick: a press release, a Newsroom item or a paper. It must open its own page.
+  const leadHref = await page.locator('.lead__headline a').getAttribute('href');
+  if (!/^\/(news|papers)\/.+\/$/.test(leadHref ?? '')) problems.push(`home: lead links to ${leadHref}`);
   await page.locator('.lead__headline a').click();
+  await page.waitForURL(`${ORIGIN}${leadHref}`);
+  // The story flow starts from a press release: the lead when it is one, otherwise the first of 更多消息.
+  if (!/^\/news\/(?!events\/)[^/]+\/$/.test(leadHref ?? '')) {
+    await page.goto(`${ORIGIN}/`);
+    await page.locator('.news-card__title a').first().click();
+  }
   await page.waitForURL(/\/news\/[^/]+\/$/);
   await page.getByRole('link', { name: '看文獻整理' }).click();
   await page.waitForURL(/\/papers\/[^/]+\/$/);

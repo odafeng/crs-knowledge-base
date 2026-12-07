@@ -14,19 +14,10 @@ import {
   ClinicalInsightCard,
   UpcomingConferences,
 } from "@/components/home-today";
-import { NewsFigure } from "@/components/news-figure";
+import { HomeLead } from "@/components/home-lead";
 import { RecentNewsTicker } from "@/components/recent-news-ticker";
 import { TopicMap } from "@/components/topic-map";
-import {
-  AiChip,
-  Alerts,
-  Entry,
-  Icon,
-  NewsCard,
-  Phrases,
-  Status,
-  JsonLd,
-} from "@/components/reading";
+import { Alerts, Entry, NewsCard, Status, JsonLd } from "@/components/reading";
 import { pickDailyClinicalInsight } from "@/lib/clinical-insight";
 import {
   getDailyPick,
@@ -38,6 +29,7 @@ import {
 } from "@/lib/content";
 import { dateRange, loadConferences, upcoming } from "@/lib/conferences";
 import { buildRecentTicker } from "@/lib/daily";
+import { chooseLead, loadPick, moreNews } from "@/lib/lead";
 import { dayAfter, taipeiToday } from "@/lib/today";
 import { drugCounts, drugPath } from "@/lib/drugs";
 import {
@@ -46,9 +38,7 @@ import {
   domainsOfPaper,
   formatWeekSummary,
   latestCoverage,
-  newsPath,
   paperPath,
-  plateKicker,
   ROBOTIC_PAGES,
   specialtyPath,
   topicPath,
@@ -77,15 +67,14 @@ export default async function Home() {
     publicList(() => listPapers()),
     publicList(() => listNews()),
     publicList(() => listTopics()),
-    getDailyPick(),
+    loadPick(() => getDailyPick()),
     publicList(async () => (await listNewsEvents()).items),
   ]);
   const pick = daily?.pick;
   const topicOf = (paperId: string) =>
     topics.find((t) => t.key === papers.find((p) => p.id === paperId)?.topic);
-  const [lead, ...rest] = news;
-  const leadPaper = lead && papers.find((p) => p.id === lead.paperId);
-  const leadTopic = lead && topicOf(lead.paperId);
+  const lead = chooseLead(news, pick);
+  const rest = moreNews(news, lead);
   const stats = weekStats(papers, news, events);
   const mcrc = topics.filter((t) => t.roboticSections.length === 0);
   const sections = topics.flatMap((t) => t.roboticSections);
@@ -121,84 +110,13 @@ export default async function Home() {
       <h1 className="visually-hidden">GutHub：大腸直腸外科實證更新</h1>
       <RecentNewsTicker items={tickerItems} />
       {lead && (
-        <section className="lead on-field" aria-labelledby="lead-title">
-          <svg
-            className="lead__motif"
-            viewBox="0 0 800 60"
-            preserveAspectRatio="none"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            aria-hidden="true"
-          >
-            <path d="M0 8h120v8h90v7h140v9h110v6h150v8h190" />
-            <path d="M0 8h70v14h80v12h110v10h140v8h400" />
-          </svg>
-          <div className="container">
-            <p className="lead__dateline">
-              <time dateTime={stats.lastUpdated}>
-                {longDate(stats.lastUpdated)}
-              </time>
-              <span>{formatWeekSummary(stats)}</span>
-            </p>
-            <div
-              className={
-                lead.figures.length > 0
-                  ? "lead__grid"
-                  : "lead__grid lead__grid--plate"
-              }
-            >
-              <div>
-                <p className="eyebrow">
-                  <span className="eyebrow__flag">頭條</span>
-                  {leadTopic && (
-                    <Link
-                      className="eyebrow__topic"
-                      href={topicPath(leadTopic)}
-                    >
-                      {leadTopic.label}
-                    </Link>
-                  )}
-                  <time dateTime={lead.publishedAt}>{lead.publishedAt}</time>
-                  {leadPaper && (
-                    <span>
-                      {leadPaper.journal} {leadPaper.year}
-                    </span>
-                  )}
-                </p>
-                <h2 className="lead__headline" id="lead-title">
-                  <Link href={newsPath(lead)}>
-                    <Phrases item={lead} />
-                  </Link>
-                </h2>
-                <p className="lead__dek">{lead.dek}</p>
-                <div className="lead__actions">
-                  <Link className="btn btn--primary" href={newsPath(lead)}>
-                    讀這則消息
-                    <Icon name="arrow" />
-                  </Link>
-                  <AiChip label="AI 新聞稿" />
-                </div>
-              </div>
-              {lead.figures.length > 0 ? (
-                <NewsFigure item={lead} />
-              ) : (
-                <div className="lead__plate">
-                  <span className="lead__plate-kicker">
-                    {plateKicker(lead.key.value)}
-                  </span>
-                  <p className="lead__plate-value num">
-                    {lead.key.value}
-                    {lead.key.unit && (
-                      <span className="stat__unit">{lead.key.unit}</span>
-                    )}
-                  </p>
-                  <p className="lead__plate-label">{lead.key.label}</p>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
+        <HomeLead
+          lead={lead}
+          papers={papers}
+          topics={topics}
+          lastUpdated={stats.lastUpdated}
+          weekSummary={formatWeekSummary(stats)}
+        />
       )}
       <AskSite />
       <div className="container">
