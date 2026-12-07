@@ -661,3 +661,126 @@ def test_a_failed_mail_leaves_the_application_waiting(
     assert client.put(ME, headers=bearer(applicant), json=FORM).status_code == 202
     queue = client.get(APPLICATIONS, headers=bearer(admin)).json()["applications"]
     assert [a["accountId"] for a in queue] == [str(applicant)]
+
+
+# --- the reviewer token (ADR-0022) ------------------------------------------------------------------------------------
+
+REVIEWER = f"{API_PREFIX}/admin/surgeon-reviewer/queue"
+REVIEWER_KEYS = {
+    "accountId", "appliedAt", "kind", "onRoster", "sameHospital", "hospitalMail", "newIdentity", "reason"
+}  # fmt: skip
+
+
+@pytest.fixture
+def reviewer(client: TestClient) -> dict[str, str]:
+    token = uuid.uuid4().hex
+    app = cast("FastAPI", client.app)
+    app.state.settings = app.state.settings.model_copy(update={"reviewer_token": SecretStr(token)})
+    return {"Authorization": f"Bearer {token}"}
+
+
+def kept(applicant: uuid.UUID, other: uuid.UUID) -> list[tuple[Any, ...]]:
+    """What a write would change: both applications, both memberships and the audit trail."""
+    return [
+        *sql("select account_id, provisional from app.surgeon_applications where account_id = any(%s)"
+             " order by account_id", [applicant, other]),
+        *sql("select id, surgeon_since from app.accounts where id = any(%s) order by id", [applicant, other]),
+        *sql("select count(*) from app.surgeon_verification_events where account_id = any(%s)", [applicant, other]),
+    ]  # fmt: skip
+
+
+def test_the_reviewer_reads_the_queue_without_any_detail(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID, reviewer: dict[str, str]
+) -> None:
+    _, applicant = people
+    client.put(ME, headers=bearer(applicant), json=FORM)  # pending: not on the map, no hospital mailbox
+    assert client.put(ME, headers=mailed(other, "chen@cgmh.org.tw"), json=LISTED).json()["status"] == "provisional"
+    before = kept(applicant, other)
+
+    response = client.get(REVIEWER, headers=reviewer)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    schema("SurgeonReviewerQueue").validate(response.json())
+    rows = {r["accountId"]: r for r in response.json()["rows"]}
+    assert all(set(r) == REVIEWER_KEYS for r in rows.values())
+    assert rows[str(applicant)] | {"appliedAt": None} == {
+        "accountId": str(applicant),
+        "appliedAt": None,
+        "kind": "pending",
+        "onRoster": False,
+        "sameHospital": False,
+        "hospitalMail": False,
+        "newIdentity": True,
+        "reason": "no_hospital_mail",
+    }
+    assert rows[str(other)] | {"appliedAt": None} == {
+        "accountId": str(other),
+        "appliedAt": None,
+        "kind": "provisional",
+        "onRoster": True,
+        "sameHospital": True,
+        "hospitalMail": True,
+        "newIdentity": True,
+        "reason": "approved",
+    }
+    # Names, hospitals, display names, mail addresses and the token itself are recognisable, so any leak shows. (The
+    # certificate digits are three digits that an id or a time may contain by chance; the exact keys above cover them.)
+    for value in ("王小明", "某醫學中心", "陳小華", "雲林長庚紀念醫院", "R2", "R3", "chen@cgmh.org.tw",
+                  reviewer["Authorization"].split()[1]):  # fmt: skip
+        assert value not in response.text
+    assert kept(applicant, other) == before
+
+
+def test_the_reviewer_token_decides_nothing_against_the_database(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], other: uuid.UUID, reviewer: dict[str, str]
+) -> None:
+    _, applicant = people
+    client.put(ME, headers=bearer(applicant), json=FORM)
+    client.put(ME, headers=mailed(other, "chen@cgmh.org.tw"), json=LISTED)
+    before = kept(applicant, other)
+    for method, path, body in (
+        ("POST", f"{APPLICATIONS}/{applicant}", {"decision": "approve"}),
+        ("POST", f"{APPLICATIONS}/{applicant}", {"decision": "reject"}),
+        ("POST", f"{PROVISIONAL}/{other}", {"decision": "confirm"}),
+        ("POST", f"{PROVISIONAL}/{other}", {"decision": "revoke"}),
+        ("DELETE", f"{MEMBERS}/{other}", None),
+        ("GET", APPLICATIONS, None),
+        ("GET", PROVISIONAL, None),
+        ("GET", MEMBERS, None),
+    ):
+        assert client.request(method, path, headers=reviewer, json=body).status_code == 401, (method, path)
+    assert kept(applicant, other) == before
+
+
+def test_the_reviewer_sees_a_revoked_member_who_applies_again_fail_the_identity_rule(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID], reviewer: dict[str, str]
+) -> None:
+    admin, applicant = people
+    client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert client.delete(f"{MEMBERS}/{applicant}", headers=bearer(admin)).status_code == 204
+    assert client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED).json()["status"] == "pending"
+    [row] = [r for r in client.get(REVIEWER, headers=reviewer).json()["rows"] if r["accountId"] == str(applicant)]
+    assert row | {"appliedAt": None} == {
+        "accountId": str(applicant),
+        "appliedAt": None,
+        "kind": "pending",
+        "onRoster": True,
+        "sameHospital": True,
+        "hospitalMail": True,
+        "newIdentity": False,
+        "reason": "repeat_identity",
+    }
+
+
+def test_a_wrong_reviewer_token_is_refused_as_a_bearer_challenge(client: TestClient, reviewer: dict[str, str]) -> None:
+    response = client.get(REVIEWER, headers={"Authorization": f"{reviewer['Authorization']}x"})
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_without_a_reviewer_token_the_route_does_not_exist(
+    client: TestClient, people: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    admin, _ = people
+    assert client.get(REVIEWER, headers=bearer(admin)).status_code == 404
+    assert client.get(REVIEWER, headers={"Authorization": "Bearer anything"}).status_code == 404

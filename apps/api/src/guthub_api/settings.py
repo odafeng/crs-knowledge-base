@@ -1,7 +1,14 @@
+import logging
 from typing import Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("guthub_api.settings")
+
+# The shortest reviewer token accepted, after surrounding whitespace is dropped (32 random URL-safe characters carry
+# about 190 bits); a shorter one is treated as unset.
+REVIEWER_TOKEN_MIN_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -76,6 +83,13 @@ class Settings(BaseSettings):
     # granted automatically and no fingerprint is stored (ADR-0047).
     identity_pepper: SecretStr | None = None
     identity_pepper_v2: SecretStr | None = None
+    # The outside reviewer's bearer token (surgeon_reviewer.py, ADR-0022): opens GET /admin/surgeon-reviewer/queue, a
+    # read-only, de-identified view of the surgeon queue, and no other route; it can never write. Only from the
+    # environment (Secret Manager), never in the repo or a log; surrounding whitespace is ignored. Unset, blank or
+    # shorter than REVIEWER_TOKEN_MIN_LENGTH (logged once, without the value): the route answers 404. Rotate every 90
+    # days: add a new random Secret Manager version, redeploy, and the old token stops working at once, since only the
+    # value deployed is accepted.
+    reviewer_token: SecretStr | None = None
     # Natural-language search (H3 #125): the Voyage AI key (Secret Manager voyage-api-key). Unset: the endpoint
     # answers 503 and the site offers keyword search only.
     voyage_api_key: SecretStr | None = None
@@ -105,6 +119,21 @@ class Settings(BaseSettings):
         """The configured identity peppers by version; empty when none is set."""
         keys = {1: self.identity_pepper, 2: self.identity_pepper_v2}
         return {version: key.get_secret_value() for version, key in keys.items() if key is not None}
+
+    @field_validator("reviewer_token")
+    @classmethod
+    def short_reviewer_token_is_unset(cls, token: SecretStr | None) -> SecretStr | None:
+        value = token.get_secret_value().strip() if token is not None else ""
+        if not value:
+            return None
+        if len(value) < REVIEWER_TOKEN_MIN_LENGTH:
+            logger.warning(
+                "GUTHUB_REVIEWER_TOKEN is shorter than %d characters; treated as unset, so the reviewer route answers"
+                " 404",
+                REVIEWER_TOKEN_MIN_LENGTH,
+            )
+            return None
+        return token
 
     @model_validator(mode="after")
     def deployed_environments_need_a_database(self) -> Self:

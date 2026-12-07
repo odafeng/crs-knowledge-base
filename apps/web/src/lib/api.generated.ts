@@ -670,6 +670,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/surgeon-reviewer/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The pending applications and provisional members, de-identified for an outside reviewer, oldest first. Per row only the account id, when it applied, its kind, the four automatic-approval rules as they decide now and the reason from their fixed list; never a name, hospital, certificate digits, mail address or display name. Read-only.
+         * @description The bearer is the separate reviewer token (GUTHUB_REVIEWER_TOKEN), not a session, and opens this route only; sessions and the admin role do not open it. 404 while no reviewer token is configured (a configured token shorter than 32 characters counts as none). Set Cache-Control: private, no-store.
+         */
+        get: operations["listSurgeonQueueForReviewer"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/daily-pick": {
         parameters: {
             query?: never;
@@ -1982,6 +2002,32 @@ export interface components {
                 displayName: string;
                 /** Format: date-time */
                 since: string;
+            }[];
+        };
+        SurgeonReviewerQueue: {
+            rows: {
+                /** Format: uuid */
+                accountId: string;
+                /**
+                 * Format: date-time
+                 * @description When the application was submitted; for a provisional member, when it was granted.
+                 */
+                appliedAt: string;
+                /** @enum {string} */
+                kind: "pending" | "provisional";
+                /** @description (a) The society's doctor map lists exactly this name; false when the map could not be read. */
+                onRoster: boolean;
+                /** @description (b) One of that doctor's postings is the very hospital applied for, the strict match that grants; a branch (分院) or a hospital outside the known list never is. */
+                sameHospital: boolean;
+                /** @description (c) The application was made from a mailed sign-in at that hospital's domain, as recorded when it was submitted. */
+                hospitalMail: boolean;
+                /** @description (d) No other application, member, rejected or revoked applicant, or provisional account deleted before its check shares the identity, and this account was never rejected or revoked. */
+                newIdentity: boolean;
+                /**
+                 * @description The automatic-approval reason (ADR-0047), from the four rules re-evaluated now; approved when all four hold. The daily cap and the on/off switch are not re-applied, so disabled, identity_key_missing and daily_cap_reached do not occur here.
+                 * @enum {string}
+                 */
+                reason: "approved" | "disabled" | "identity_key_missing" | "no_hospital_mail" | "roster_unavailable" | "not_on_roster" | "hospital_mismatch" | "repeat_identity" | "daily_cap_reached";
             }[];
         };
         PaperFollows: {
@@ -3529,6 +3575,40 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listSurgeonQueueForReviewer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SurgeonReviewerQueue"];
+                };
+            };
+            /** @description The reviewer token is missing or wrong. */
+            401: {
+                headers: {
+                    /** @description Always Bearer. */
+                    "WWW-Authenticate"?: "Bearer";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["NotFound"];
             422: components["responses"]["InvalidRequest"];
             503: components["responses"]["Unavailable"];

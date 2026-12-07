@@ -7,8 +7,8 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from guthub_api.settings import Settings
-from guthub_api.surgeon_autoapprove import Outcome, Reason, admit, evaluate
-from guthub_api.surgeon_roster import Roster, check
+from guthub_api.surgeon_autoapprove import Outcome, Reason, admit, evaluate, evaluate_rules
+from guthub_api.surgeon_roster import Roster, check, hospital_of, mail_at
 
 # Normalised names, as parse_roster leaves them; fictional people.
 ROSTER: Roster = [
@@ -109,6 +109,37 @@ def test_listed_is_never_enough(name: str, hospital: str, mail: str) -> None:
     verdict = check(ROSTER, name, hospital, mail)
     assert verdict.listed is True and verdict.approve is False
     assert not run(name=name, hospital=hospital, mail=mail).approve
+
+
+CASES = [
+    (name, hospital, mail)
+    for name in ("陳小華", "王大明", "林志明", "張美玲", "陳大華")
+    for hospital in ("雲林長庚紀念醫院", "長庚紀念醫院", "臺北榮民總醫院", "長庚紀念醫院嘉義分院", "某醫學中心")
+    for mail in ("x@cgmh.org.tw", "x@vghtpe.gov.tw", "x@gmail.com", None)
+]
+
+
+@pytest.mark.parametrize(("name", "hospital", "mail"), CASES)
+@pytest.mark.parametrize("roster", [ROSTER, None])
+def test_the_grant_is_the_strict_match_and_a_new_identity(
+    roster: Roster | None, name: str, hospital: str, mail: str | None
+) -> None:
+    for repeat in (False, True):
+        outcome = run(roster, name, hospital, mail, repeat=repeat)
+        assert outcome.approve == (check(roster, name, hospital, mail).approve and not repeat)
+
+
+@pytest.mark.parametrize(("name", "hospital", "mail"), CASES)
+def test_the_rules_with_the_mail_already_decided_match_the_mailed_address(
+    name: str, hospital: str, mail: str | None
+) -> None:
+    # The reviewer's view has only the stored boolean (surgeon_applications.hospital_email), never the address.
+    for repeat, decided_against in ((False, False), (True, False), (False, True)):
+        known = mail_at(mail, hospital_of(hospital))
+        flags = {"repeat": repeat, "decided_against": decided_against}
+        assert evaluate_rules(ROSTER, name, hospital, hospital_mail=known, **flags) == run(
+            ROSTER, name, hospital, mail, **flags
+        )
 
 
 def test_the_detail_holds_the_four_rules_and_the_reason_only() -> None:

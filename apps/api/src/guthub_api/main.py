@@ -27,6 +27,7 @@ from guthub_api.semantic import PerMinute, voyage
 from guthub_api.semantic import router as semantic_router
 from guthub_api.settings import Settings
 from guthub_api.stats import router as stats_router
+from guthub_api.surgeon_reviewer import router as surgeon_reviewer_router
 from guthub_api.surgeon_roster import RosterSource, fetch_roster
 from guthub_api.surgeons import router as surgeons_router
 
@@ -115,6 +116,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(stats_router, prefix=API_PREFIX)
     app.include_router(content_requests_router, prefix=API_PREFIX)
     app.include_router(surgeons_router, prefix=API_PREFIX)
+    app.include_router(surgeon_reviewer_router, prefix=API_PREFIX)
     app.include_router(semantic_router, prefix=API_PREFIX)
     app.include_router(forum_router, prefix=API_PREFIX)
     app.include_router(feedback_router, prefix=API_PREFIX)

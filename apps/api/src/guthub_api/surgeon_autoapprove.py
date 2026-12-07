@@ -11,8 +11,10 @@ evaluate() decides the four rules as a pure function (no database, network or cl
     sets User.mailed_email only for amr otp or magiclink, so a password session never counts;
 (d) new_identity: no other application, member, or rejected or revoked applicant shares an identity fingerprint
     (surgeon_identity.py), and this account was never rejected or revoked.
-The grant itself is surgeon_roster.check(...).approve, the strict match; the looser `listed` shown on the admin page
-never grants anyone. The four booleans explain a refusal; they never grant on their own.
+The grant needs (b) and (c) together, which is exactly surgeon_roster.check(...).approve, the strict match, plus (d);
+the looser `listed` shown on the admin page never grants anyone. The four booleans explain a refusal. evaluate_rules()
+is the same decision when (c) is already known: the reviewer's view (surgeon_reviewer.py) re-reads it from the
+application row, since the address itself is never stored.
 
 Then the daily cap: at most settings.surgeon_auto_approve_daily_cap grants per Asia/Taipei calendar day, counted from
 the 'auto_provisional' audit rows only (the maintainer's approvals never count), under DAILY_CAP_LOCK, so every Cloud
@@ -29,7 +31,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from guthub_api.db import Conn
-from guthub_api.surgeon_roster import Roster, check, hospital_of, normalize
+from guthub_api.surgeon_roster import Roster, hospital_of, mail_at, normalize
 
 logger = logging.getLogger("guthub_api.surgeons")
 
@@ -86,24 +88,41 @@ def evaluate(
 ) -> Outcome:
     """The four rules for one application. `mailed_email` is User.mailed_email: None unless the session was opened
     from a mailed link or code. `roster` is None when the map was not read."""
-    verdict = check(roster, real_name, hospital, mailed_email)
+    hospital_mail = mail_at(mailed_email, hospital_of(hospital))
+    return evaluate_rules(
+        roster, real_name, hospital, hospital_mail=hospital_mail, repeat=repeat, decided_against=decided_against
+    )
+
+
+def evaluate_rules(
+    roster: Roster | None,
+    real_name: str,
+    hospital: str,
+    *,
+    hospital_mail: bool,
+    repeat: bool,
+    decided_against: bool,
+) -> Outcome:
+    """The four rules with (c) already decided: `hospital_mail` is mail_at() of the mailed address at this hospital,
+    as surgeon_applications.hospital_email records it."""
     entry, name = hospital_of(hospital), normalize(real_name)
     postings = [post for doctor, posts in roster or () if doctor == name for post in posts]
     on_roster = roster is not None and any(doctor == name for doctor, _ in roster)
+    # The strict match of surgeon_roster.check(): a posting at the very HOSPITALS entry applied for.
     same_hospital = entry is not None and any(hospital_of(post) is entry for post in postings)
     new_identity = not repeat and not decided_against
-    if verdict.approve and new_identity:
+    if same_hospital and hospital_mail and new_identity:
         reason = Reason.APPROVED
     else:
         failed = (
-            (verdict.hospital_email, Reason.NO_HOSPITAL_MAIL),
+            (hospital_mail, Reason.NO_HOSPITAL_MAIL),
             (roster is not None, Reason.ROSTER_UNAVAILABLE),
             (on_roster, Reason.NOT_ON_ROSTER),
             (same_hospital, Reason.HOSPITAL_MISMATCH),
             (new_identity, Reason.REPEAT_IDENTITY),
         )
-        reason = next((r for ok, r in failed if not ok), Reason.HOSPITAL_MISMATCH)
-    return Outcome(on_roster, same_hospital, verdict.hospital_email, new_identity, reason)
+        reason = next(r for ok, r in failed if not ok)
+    return Outcome(on_roster, same_hospital, hospital_mail, new_identity, reason)
 
 
 def grants_on_taipei_day(db: Conn, at: datetime | None = None) -> int:
