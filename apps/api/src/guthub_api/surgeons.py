@@ -15,6 +15,14 @@ it waits: the spot-check queue flags those older than SPOT_CHECK_HOURS instead. 
 neither edit nor withdraw the application. Deleting the account deletes the details too, but keeps the identity
 fingerprints, so the check cannot be dodged by starting over.
 
+The automatic check is four rules, all required (surgeon_autoapprove.py, ADR-0047): the name is on the map, at the same
+HOSPITALS entry as the hospital applied for, the session was opened from a link or code mailed to that hospital's
+domain (never a password), and the identity is new. The grant itself comes only from the roster's strict match, never
+from the looser "listed" shown to the maintainer. At most GUTHUB_SURGEON_AUTO_APPROVE_DAILY_CAP grants are made per
+Asia/Taipei day, counted in the database; past the cap, or whenever a rule fails, the application simply waits for the
+maintainer. Nothing is ever rejected automatically. Turning GUTHUB_SURGEON_AUTO_APPROVE off stops new grants and leaves
+existing provisional members as they are. The grant's audit row records only which rules held and the reason.
+
 Repeat identities are never granted automatically: when the name with the hospital, or the name with the certificate
 digits, matches another account's application, member, anyone rejected or revoked, or a provisional account deleted
 before its check (surgeon_identity.py), the application waits for the maintainer, flagged. Without
@@ -32,13 +40,15 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from psycopg.types.json import Jsonb
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from guthub_api.accounts import PRIVATE, require_admin
 from guthub_api.auth import User, current_user
 from guthub_api.db import Conn, get_conn
 from guthub_api.digest import SENDER, _send
-from guthub_api.surgeon_identity import fingerprints
+from guthub_api.surgeon_autoapprove import Reason, admit, evaluate, repeat_identity, unreadable_fingerprints
+from guthub_api.surgeon_identity import versioned_fingerprints
 from guthub_api.surgeon_roster import RosterSource, check, hospital_of, mail_at
 
 router = APIRouter()
@@ -128,20 +138,22 @@ def apply(
     """Submit, or replace a pending application. The account must exist (a display name was chosen)."""
     response.headers.update(PRIVATE)
     settings = request.app.state.settings
-    key = settings.identity_pepper.get_secret_value() if settings.identity_pepper else ""
+    peppers: dict[int, str] = settings.identity_peppers
     prints = (
-        fingerprints(key, application.real_name, application.hospital, application.certificate_digits) if key else None
+        versioned_fingerprints(peppers, application.real_name, application.hospital, application.certificate_digits)
+        if peppers
+        else None
     )
     hospital_email = mail_at(user.mailed_email, hospital_of(application.hospital))
     source: RosterSource | None = request.app.state.roster
-    enabled = settings.surgeon_auto_approve
-    if enabled and prints is None:
+    cap = settings.surgeon_auto_approve_daily_cap
+    blocked = None if settings.surgeon_auto_approve and cap > 0 else Reason.DISABLED
+    if blocked is None and prints is None:
         # Fail safe: without the key a repeat identity cannot be recognised, so nobody is granted automatically.
         logger.warning("identity key not configured; the application waits for the maintainer")
-        enabled = False
+        blocked = Reason.IDENTITY_KEY_MISSING
     # Read before the transaction, and only when approval is possible at all: the map is someone else's server.
-    roster = source.get() if enabled and source and hospital_email else None
-    verdict = check(roster, application.real_name, application.hospital, user.mailed_email)
+    roster = source.get() if blocked is None and source and hospital_email else None
     with db.transaction():
         account = db.execute(
             "select surgeon_since, display_name from app.accounts where id = %s and deleted_at is null for update",
@@ -159,15 +171,20 @@ def apply(
         repeat = False
         if prints is not None:
             db.execute("select pg_advisory_xact_lock(%s)", (IDENTITY_LOCK,))
-            repeat = (
-                db.execute(
-                    "select 1 from app.surgeon_identity_fingerprints"
-                    " where fingerprint = any(%s) and account_id is distinct from %s limit 1",
-                    (prints, user.id),
-                ).fetchone()
-                is not None
-            )
-        provisional = verdict.approve and decided_against is None and not repeat
+            repeat = repeat_identity(db, prints, user.id)
+            if blocked is None and unreadable_fingerprints(db, list(prints)):
+                logger.warning("fingerprints under an unset identity key; the application waits for the maintainer")
+                blocked = Reason.IDENTITY_KEY_MISSING
+        outcome = evaluate(
+            roster,
+            application.real_name,
+            application.hospital,
+            user.mailed_email,
+            repeat=repeat,
+            decided_against=decided_against is not None,
+        )
+        outcome = admit(db, outcome, blocked, cap)
+        provisional = outcome.approve
         # Kept either way: a provisional membership keeps its details until the maintainer's spot-check.
         db.execute(
             "insert into app.surgeon_applications (account_id, real_name, hospital, certificate_digits,"
@@ -184,17 +201,20 @@ def apply(
                 "delete from app.surgeon_identity_fingerprints where account_id = %s and not retained",
                 (user.id,),
             )
-            for fingerprint in prints:
+            # Stored under the newest pepper only; older versions are compared, never written.
+            version = max(prints)
+            for fingerprint in prints[version]:
                 db.execute(
-                    "insert into app.surgeon_identity_fingerprints (account_id, fingerprint) values (%s, %s)"
-                    " on conflict (account_id, fingerprint) do nothing",
-                    (user.id, fingerprint),
+                    "insert into app.surgeon_identity_fingerprints (account_id, fingerprint, pepper_version)"
+                    " values (%s, %s, %s) on conflict (account_id, fingerprint) do nothing",
+                    (user.id, fingerprint, version),
                 )
         if provisional:
             db.execute("update app.accounts set surgeon_since = now() where id = %s", (user.id,))
             db.execute(
-                "insert into app.surgeon_verification_events (account_id, action) values (%s, 'auto_provisional')",
-                (user.id,),
+                "insert into app.surgeon_verification_events (account_id, action, detail)"
+                " values (%s, 'auto_provisional', %s)",
+                (user.id, Jsonb(outcome.detail())),
             )
             if settings.resend_api_key is not None:
                 background.add_task(notify_provisional, request.app, user.id, account["display_name"])
