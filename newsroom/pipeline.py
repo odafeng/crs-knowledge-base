@@ -538,6 +538,10 @@ def draft_and_gate(
     return {
         "status": report.status,
         "stopped_reason": report.stopped_reason,
+        # Which cap stopped the run and how many drafts the Taipei day has now, earlier runs included: the alert tells
+        # the designed daily cap from a budget that ran out (ADR-0048).
+        "budget_cap": budget.stopped_cap if report.status == "budget_stopped" else None,
+        "drafts_today": budget.daily_drafts_created,
         "candidates": len(candidates),
         "drafted": sum(1 for d in report.drafts if d.draft is not None),
         "counts": counts,
@@ -593,6 +597,9 @@ INTAKE_COUNTS = (
 )
 
 
+BUDGET_CAPS = frozenset({"monthly", "daily_candidates", "daily_drafts"})
+
+
 def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
@@ -620,6 +627,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
         for sid, s in sorted(_dict(direct.get("sources")).items())
     }
     counts = _dict(draft.get("counts"))
+    cap = draft.get("budget_cap")
     if out.get("draft") == "disabled":
         draft_status = "disabled"
     elif draft:
@@ -631,6 +639,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
         "event": "run_summary",
         "today": out.get("today"),
         "status": status,
+        "auto_publish": 1 if out.get("auto_publish") is True else 0,
         "intake": {
             "issues_seen": _count(intake_out.get("issues")),
             **{key: _count(intake_out.get(key)) for key in INTAKE_COUNTS},
@@ -650,6 +659,8 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "rejected": _count(counts.get("rejected")) + _count(counts.get("gate_reject")),
             "budget_stopped": _count(counts.get("budget_stopped")),
             "not_selected": _count(counts.get("not_selected")),
+            "budget_cap": cap if cap in BUDGET_CAPS else "none",
+            "drafts_today": _count(draft.get("drafts_today")),
         },
     }
 
@@ -687,7 +698,11 @@ def run(
     collect: Collector | None = None,
 ) -> dict[str, Any]:
     """Run every enabled stage, then store and print one numbers-only summary, also when a stage raised."""
-    out: dict[str, Any] = {"job": "newsroom-pipeline", "today": today.isoformat()}
+    out: dict[str, Any] = {
+        "job": "newsroom-pipeline",
+        "today": today.isoformat(),
+        "auto_publish": flags.auto_publish_enabled,
+    }
     try:
         _run(
             conn,

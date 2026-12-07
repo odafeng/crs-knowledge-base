@@ -147,11 +147,13 @@ def test_a_run_ends_with_one_numbers_only_summary_row_and_log_line(capsys: pytes
     logged = json.loads(line)
     assert logged == conn.runs[-1][2] == out["summary"]
     assert logged["event"] == "run_summary" and logged["draft"]["status"] == "not_run"
+    assert logged["auto_publish"] == 0
 
 
 def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() -> None:
     out = {
         "today": "2026-12-08",
+        "auto_publish": True,
         "intake": {
             "issues": 4,
             "outcomes": {"ingested": 1, "duplicate_noop": 2},
@@ -176,6 +178,8 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
             "status": "budget_stopped",
             "candidates": 5,
             "drafted": 2,
+            "budget_cap": "daily_drafts",
+            "drafts_today": 3,
             "counts": {"published": 1, "gate_hold": 1, "rejected": 1, "budget_stopped": 2},
             "events": [{"id": "2026-12-08-abc", "risk_tier": "low", "published": True}],
             "rejections": [{"url": "https://leak.example/b", "status": "gate_hold", "reason": "PERIQxA 41%"}],
@@ -193,8 +197,9 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
     assert summary["sources_fetched"] == 1 and summary["sources_with_items"] == 1
     assert summary["draft"] == {
         "status": "budget_stopped", "candidates": 5, "drafted": 2, "published": 1, "stored_draft": 0, "held": 1,
-        "rejected": 1, "budget_stopped": 2, "not_selected": 0,
+        "rejected": 1, "budget_stopped": 2, "not_selected": 0, "budget_cap": "daily_drafts", "drafts_today": 3,
     }  # fmt: skip
+    assert summary["auto_publish"] == 1
 
     def numbers_or_names(value: Any) -> bool:
         if isinstance(value, dict):
@@ -202,6 +207,18 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         return isinstance(value, int) or (isinstance(value, str) and len(value) <= 20 and " " not in value)
 
     assert numbers_or_names(summary)
+
+
+def test_the_summary_names_the_budget_cap_from_a_fixed_set_and_the_auto_publish_flag() -> None:
+    def summary(cap: Any, auto_publish: Any) -> dict[str, Any]:
+        out = {"auto_publish": auto_publish, "draft": {"status": "budget_stopped", "budget_cap": cap}}
+        return pipeline.run_summary(out, "budget_stopped")
+
+    assert summary("monthly", True)["draft"]["budget_cap"] == "monthly"
+    assert summary("monthly", True)["auto_publish"] == 1
+    assert summary("spent https://leak.example", "yes")["draft"]["budget_cap"] == "none"
+    assert summary(None, False)["auto_publish"] == 0 and summary(None, "yes")["auto_publish"] == 0
+    assert pipeline.run_summary({}, "failed")["draft"]["budget_cap"] == "none"
 
 
 def test_a_summary_row_that_cannot_be_stored_does_not_stop_the_run(capsys: pytest.CaptureFixture[str]) -> None:
@@ -737,10 +754,10 @@ def test_a_news_radar_delivery_is_counted_in_the_summary_and_the_alert_view() ->
                     model_caller=factory)  # fmt: skip
         assert again["summary"]["intake"]["issues_new"] == 0 and again["summary"]["intake"]["items"] == 0
         row = conn.execute(
-            "select issues_with_items, items, candidates_inserted, draft_status from app.admin_news_run_summaries"
-            " order by started_at desc, id limit 2"
+            "select issues_with_items, items, candidates_inserted, draft_status, auto_publish, budget_cap"
+            " from app.admin_news_run_summaries order by started_at desc, id limit 2"
         ).fetchall()
-        assert sorted(row) == [(0, 0, 0, "disabled"), (1, 3, 3, "disabled")]
+        assert sorted(row) == [(0, 0, 0, "disabled", False, "none"), (1, 3, 3, "disabled", False, "none")]
         assert calls == []
 
 

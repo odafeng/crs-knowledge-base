@@ -154,11 +154,12 @@ def test_daily_draft_cap_and_monthly_budget_cap_stop_llm_calls_deterministically
         today=date(2026, 11, 28),
         fetcher=lambda _u: SOURCE_HTML,
         model_caller=counting_caller,
-        budget=BudgetGuard(monthly_spent_usd=0.0, monthly_cap_usd=20.0, max_daily_drafts=3),
+        budget=(daily := BudgetGuard(monthly_spent_usd=0.0, monthly_cap_usd=20.0, max_daily_drafts=3)),
     )
     assert calls == 3
     assert report.status == "budget_stopped"
     assert "daily draft cap" in (report.stopped_reason or "")
+    assert daily.stopped_cap == "daily_drafts" and daily.daily_drafts_created == 3
 
     # Monthly budget cap stops immediately with 0 LLM calls when already at USD 20.0.
     calls = 0
@@ -167,11 +168,12 @@ def test_daily_draft_cap_and_monthly_budget_cap_stop_llm_calls_deterministically
         today=date(2026, 11, 28),
         fetcher=lambda _u: SOURCE_HTML,
         model_caller=counting_caller,
-        budget=BudgetGuard(monthly_spent_usd=20.0, monthly_cap_usd=20.0),
+        budget=(monthly := BudgetGuard(monthly_spent_usd=20.0, monthly_cap_usd=20.0)),
     )
     assert calls == 0
     assert capped.status == "budget_stopped"
     assert "monthly budget cap" in (capped.stopped_reason or "")
+    assert monthly.stopped_cap == "monthly" and monthly.daily_drafts_created == 0
 
 
 class _Fake:

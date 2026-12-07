@@ -45,6 +45,8 @@ select
   r.id,
   r.started_at,
   r.status,
+  -- NEWSROOM_AUTO_PUBLISH_ENABLED at the time of the run. A row without it counts as on, so the alert still fires.
+  coalesce((r.summary ->> 'auto_publish')::integer, 1) = 1 as auto_publish,
   coalesce((r.summary -> 'intake' ->> 'issues_seen')::integer, 0) as issues_seen,
   coalesce((r.summary -> 'intake' ->> 'issues_invalid')::integer, 0) as issues_invalid,
   coalesce((r.summary -> 'intake' ->> 'issues_new')::integer, 0) as issues_new,
@@ -63,7 +65,14 @@ select
   coalesce((r.summary -> 'draft' ->> 'published')::integer, 0) as published,
   coalesce((r.summary -> 'draft' ->> 'held')::integer, 0) as held,
   coalesce((r.summary -> 'draft' ->> 'rejected')::integer, 0) as rejected,
-  coalesce((r.summary -> 'draft' ->> 'budget_stopped')::integer, 0) as budget_stopped
+  coalesce((r.summary -> 'draft' ->> 'budget_stopped')::integer, 0) as budget_stopped,
+  -- Which cap stopped the run, from a fixed set, and the Taipei day's drafts so far, earlier runs included.
+  case
+    when r.summary -> 'draft' ->> 'budget_cap' in ('monthly', 'daily_candidates', 'daily_drafts')
+      then r.summary -> 'draft' ->> 'budget_cap'
+    else 'none'
+  end as budget_cap,
+  coalesce((r.summary -> 'draft' ->> 'drafts_today')::integer, 0) as drafts_today
 from app.news_runs r
 where r.stage = 'summary';
 

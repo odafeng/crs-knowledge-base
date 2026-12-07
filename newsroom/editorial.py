@@ -131,14 +131,18 @@ class BudgetGuard:
     daily_drafts_created: int = 0
     max_daily_drafts: int = MAX_DAILY_DRAFTS
     stopped_reason: str | None = None
+    # Which cap stopped the batch, from a fixed set, for the run summary the alerts read (ADR-0048).
+    stopped_cap: str | None = None  # monthly | daily_candidates | daily_drafts
 
     def can_process_candidate(self) -> bool:
         if self.monthly_spent_usd >= self.monthly_cap_usd:
+            self.stopped_cap = "monthly"
             self.stopped_reason = (
                 f"monthly budget cap reached (${self.monthly_spent_usd:.2f} >= ${self.monthly_cap_usd:.2f})"
             )
             return False
         if self.daily_candidates_processed >= self.max_daily_candidates:
+            self.stopped_cap = "daily_candidates"
             self.stopped_reason = (
                 f"daily candidate cap reached ({self.daily_candidates_processed}/{self.max_daily_candidates})"
             )
@@ -149,6 +153,7 @@ class BudgetGuard:
         if not self.can_process_candidate():
             return False
         if self.daily_drafts_created >= self.max_daily_drafts:
+            self.stopped_cap = "daily_drafts"
             self.stopped_reason = f"daily draft cap reached ({self.daily_drafts_created}/{self.max_daily_drafts})"
             return False
         return True
