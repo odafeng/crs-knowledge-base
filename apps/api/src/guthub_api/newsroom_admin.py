@@ -16,9 +16,10 @@ to the admin accounts, reads those rows through app.admin_news_run_summaries and
   listed on /admin/newsroom/; nobody has to approve anything (ADR-0034), the list only shows what did not go out.
 
 Nothing is evaluated where the Newsroom has never run or its latest run says collection is off. Each alert is mailed
-at most once per Taiwan day (app.newsroom_alert_mail), with a per-day Resend Idempotency-Key so a retried job cannot
-send it twice. A mail carries the alert id and numbers only. A failed send is logged by HTTP status or exception type
-only, and never raises into the caller.
+at most once per Taiwan day (app.newsroom_alert_mail). The mail is stored before it is sent, and a retry sends the
+stored payload with the same per-day Resend Idempotency-Key, so a send that Resend took but never answered is not sent
+twice and never meets a 409. A mail carries the alert id and numbers only. A failed send is logged by HTTP status or
+exception type only, and never raises into the caller.
 """
 
 import html
@@ -30,6 +31,7 @@ from typing import Annotated, Any
 import psycopg
 from fastapi import APIRouter, Depends, Response
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from guthub_api.accounts import require_admin
 from guthub_api.auth import User
@@ -238,15 +240,20 @@ def send_newsroom_alerts(
                 return {"status": "not-running"}
             if latest["status"] == "disabled":
                 return {"status": "disabled"}
+            # The gate window ends at a cutoff taken before the query. Its mail stores the cutoff, and once that mail
+            # is sent the next window starts there, so a candidate stopped while this job runs is counted next time.
+            cutoff = cur.execute("select now() as at").fetchone()
+            assert cutoff is not None
             last_gate = cur.execute(
-                "select max(sent_at) as at from app.newsroom_alert_mail where alert_id = 'gate_failures'"
+                "select max(cutoff) as at from app.newsroom_alert_mail"
+                " where alert_id = 'gate_failures' and sent_at is not null"
             ).fetchone()
             gate_since = (last_gate or {}).get("at") or now - WINDOW
             gate = cur.execute(
                 "select count(*) filter (where gate_route = any(%s)) as held,"
                 " count(*) filter (where not gate_route = any(%s)) as rejected"
-                " from app.admin_news_gate_queue where updated_at > %s",
-                (list(HELD_ROUTES), list(HELD_ROUTES), gate_since),
+                " from app.admin_news_gate_queue where updated_at > %s and updated_at <= %s",
+                (list(HELD_ROUTES), list(HELD_ROUTES), gate_since, cutoff["at"]),
             ).fetchone()
             alerts = evaluate(
                 _runs(cur, now),
@@ -260,38 +267,62 @@ def send_newsroom_alerts(
                 now=now,
             )
             ids = [a.id for a in alerts]
-            mailed = {
-                r["alert_id"]
-                for r in cur.execute("select alert_id from app.newsroom_alert_mail where day = %s", (day,)).fetchall()
+            today = {
+                r["alert_id"]: r["sent_at"]
+                for r in cur.execute(
+                    "select alert_id, sent_at from app.newsroom_alert_mail where day = %s", (day,)
+                ).fetchall()
             }
-            pending = [a for a in alerts if a.id not in mailed]
-            if not pending:
+            # A mail stored today but not yet accepted is retried as stored, even if its alert no longer holds: Resend
+            # may already have sent it.
+            retry = [alert_id for alert_id, sent_at in today.items() if sent_at is None]
+            new = [a for a in alerts if a.id not in today]
+            if not retry and not new:
                 return {"status": "nothing", "alerts": ids}
-            recipients = [r["email"] for r in cur.execute("select email from app.feedback_recipients()").fetchall()]
-            if not recipients:
-                return {"status": "no-recipients", "alerts": ids}
             if api_key is None:
-                return {"status": "dry-run", "alerts": ids, "pending": [a.id for a in pending]}
+                return {"status": "dry-run", "alerts": ids, "pending": [*retry, *(a.id for a in new)]}
+            if new:
+                recipients = [r["email"] for r in cur.execute("select email from app.feedback_recipients()").fetchall()]
+                if not recipients:
+                    if not retry:
+                        return {"status": "no-recipients", "alerts": ids}
+                    new = []
+                for alert in new:
+                    cur.execute(
+                        "insert into app.newsroom_alert_mail (alert_id, day, payload, cutoff) values (%s, %s, %s, %s)"
+                        " on conflict do nothing",
+                        (
+                            alert.id,
+                            day,
+                            Jsonb(render_alert(alert, recipients, origin)),
+                            cutoff["at"] if alert.id == "gate_failures" else None,
+                        ),
+                    )
             sent: list[str] = []
             failed: list[str] = []
-            for alert in pending:
+            for alert_id in [*retry, *(a.id for a in new)]:
+                # Always send what the table holds, the first time too, so every attempt carries the same body.
+                stored = cur.execute(
+                    "select payload, sent_at from app.newsroom_alert_mail where alert_id = %s and day = %s",
+                    (alert_id, day),
+                ).fetchone()
+                if stored is None or stored["sent_at"] is not None:
+                    continue
                 try:
-                    status = _send(
-                        base, api_key, f"newsroom-alert/{alert.id}/{day}", render_alert(alert, recipients, origin)
-                    )
+                    status = _send(base, api_key, f"newsroom-alert/{alert_id}/{day}", stored["payload"])
                 except Exception as error:
                     logger.warning("newsroom alert mail failed", extra={"error": type(error).__name__})
-                    failed.append(alert.id)
+                    failed.append(alert_id)
                     continue
                 if status != 200:
                     logger.warning("newsroom alert mail not sent", extra={"status": status})
-                    failed.append(alert.id)
+                    failed.append(alert_id)
                     continue
                 cur.execute(
-                    "insert into app.newsroom_alert_mail (alert_id, day) values (%s, %s) on conflict do nothing",
-                    (alert.id, day),
+                    "update app.newsroom_alert_mail set sent_at = now() where alert_id = %s and day = %s",
+                    (alert_id, day),
                 )
-                sent.append(alert.id)
+                sent.append(alert_id)
             return {"status": "failed" if failed else "sent", "alerts": ids, "sent": sent, "failed": failed}
     except Exception as error:
         logger.warning("newsroom alerts not evaluated", extra={"error": type(error).__name__})

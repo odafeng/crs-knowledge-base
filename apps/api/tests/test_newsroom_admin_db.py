@@ -95,15 +95,21 @@ def client() -> Iterator[TestClient]:
 def resend() -> Iterator[tuple[str, list[dict[str, Any]], list[int]]]:
     requests: list[dict[str, Any]] = []
     statuses: list[int] = []
+    accepted: dict[str, bytes] = {}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
-            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-            requests.append({"key": self.headers.get("Idempotency-Key"), "body": body})
-            self.send_response(statuses.pop(0) if statuses else 200)
+            raw = self.rfile.read(int(self.headers["content-length"]))
+            key = self.headers.get("Idempotency-Key") or ""
+            requests.append({"key": key, "body": json.loads(raw)})
+            # Like Resend: a key it already accepted answers 409 when the body differs.
+            status = statuses.pop(0) if statuses else 409 if accepted.get(key, raw) != raw else 200
+            if status == 200:
+                accepted[key] = raw
+            self.send_response(status)
             self.send_header("content-length", "2")
             self.end_headers()
             self.wfile.write(b"{}")
@@ -283,6 +289,70 @@ def test_each_alert_is_mailed_once_a_day_with_numbers_only(accounts: tuple[uuid.
         for line in lines[1:]:
             assert line == "" or line == f"{ORIGIN}/admin/newsroom/" or line.split(": ")[1].isdigit()
         assert "example.test/" not in body["text"] and "<b>" not in body["text"]
+
+
+def stored(alert_id: str) -> tuple[Any, ...]:
+    with owner() as conn:
+        row = conn.execute(
+            "select payload, cutoff, sent_at from app.newsroom_alert_mail where alert_id = %s", (alert_id,)
+        ).fetchone()
+    assert row is not None
+    return row
+
+
+def test_a_mail_resend_took_but_never_recorded_is_retried_with_its_stored_payload(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=2))
+        publish_event(conn, now - timedelta(hours=3))
+        add_candidate(conn, "first", "gate_reject")
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
+    payload, cutoff, _ = stored("gate_failures")
+    assert payload["text"].splitlines()[1:3] == ["held: 0", "rejected: 1"]
+
+    # Resend took the mail, but the answer timed out and the row was never marked. Since then the gate stopped one
+    # more candidate, so a fresh mail would read "rejected: 2"; and the same key with another body is a 409.
+    with owner() as conn:
+        conn.execute("update app.newsroom_alert_mail set sent_at = null")
+        add_candidate(conn, "second", "gate_hold", status="held")
+    retried = send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)
+    assert retried["status"] == "sent" and retried["sent"] == ["gate_failures"]
+    assert [r["key"] for r in requests] == [f"newsroom-alert/gate_failures/{now.astimezone(TAIPEI).date()}"] * 2
+    assert requests[1]["body"] == requests[0]["body"] == payload
+    again, same_cutoff, sent_at = stored("gate_failures")
+    assert again == payload and same_cutoff == cutoff and sent_at is not None
+
+
+def test_a_candidate_stopped_after_the_cutoff_is_counted_in_the_next_mail(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=2))
+        publish_event(conn, now - timedelta(hours=3))
+        add_candidate(conn, "early", "gate_reject")
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
+    _, cutoff, sent_at = stored("gate_failures")
+    assert cutoff is not None and sent_at is not None and cutoff <= sent_at
+
+    # A candidate stopped after the count was taken but before the mail was marked sent: it was not in this mail.
+    with owner() as conn:
+        add_candidate(conn, "late", "classification_hold", status="held")
+        conn.execute(
+            "update app.news_candidates set updated_at = %s where dedup_key = 'alert-test:late'",
+            (cutoff + (sent_at - cutoff) / 2,),
+        )
+    tomorrow = now + timedelta(days=1)
+    with owner() as conn:
+        add_run(conn, tomorrow - timedelta(hours=2))
+        conn.execute("update app.news_events set first_published_at = %s where id = %s", (tomorrow, EVENT_ID))
+    assert "gate_failures" in send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=tomorrow)["sent"]
+    (mail,) = [r for r in requests if r["key"] == f"newsroom-alert/gate_failures/{tomorrow.astimezone(TAIPEI).date()}"]
+    assert mail["body"]["text"].splitlines()[1:3] == ["held: 1", "rejected: 0"]
 
 
 def test_quiet_days_with_auto_publish_off_or_the_daily_cap_used_up_mail_nothing(

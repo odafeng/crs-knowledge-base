@@ -5,7 +5,8 @@
 --    those rows are listed for the admins; baseline and not-selected candidates keep gate_route null.
 -- 3. guthub_api still has no privilege on app.news_runs or app.news_candidates (ADR-0021, ADR-0031). It reads two
 --    views owned like app.admin_news_review_queue, each exposing only the columns the admin page and the alerts need.
--- 4. app.newsroom_alert_mail records which alert was mailed on which Taiwan day, so an alert is mailed once a day.
+-- 4. app.newsroom_alert_mail holds each Taiwan day's mail per alert: the payload is stored before the send and a retry
+--    sends exactly that payload, so Resend's per-day Idempotency-Key never meets a different body.
 
 alter table app.news_runs drop constraint news_runs_stage_check;
 alter table app.news_runs add constraint news_runs_stage_check
@@ -85,11 +86,19 @@ create table app.newsroom_alert_mail (
     alert_id in ('inbox_unprocessed', 'no_source_items', 'no_events_published', 'budget_stopped_twice', 'gate_failures')
   ),
   day date not null,
-  sent_at timestamptz not null default now(),
+  -- The mail as rendered the first time (alert id, numbers, admin addresses). Every send of this row uses it.
+  payload jsonb not null,
+  -- gate_failures only: the upper bound of the candidates the mail counts. Once the mail is sent, the next window
+  -- starts here.
+  cutoff timestamptz,
+  created_at timestamptz not null default now(),
+  -- Null until Resend accepted the mail; a row still null is retried with its payload.
+  sent_at timestamptz,
   primary key (alert_id, day)
 );
 
 alter table app.newsroom_alert_mail enable row level security;
 revoke all on app.newsroom_alert_mail from public, anon, authenticated, service_role, guthub_api;
 grant select, insert on app.newsroom_alert_mail to guthub_api;
+grant update (sent_at) on app.newsroom_alert_mail to guthub_api;
 create policy guthub_api_access on app.newsroom_alert_mail to guthub_api using (true) with check (true);
