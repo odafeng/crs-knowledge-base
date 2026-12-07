@@ -74,6 +74,7 @@ TABLES = [
     "newsroom_alert_mail",
     "reviewer_auth_failures",
     "reviewer_auth_alerts",
+    "reviewer_auth_skips",
 ]
 VIEWS = [
     "public_papers",

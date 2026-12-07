@@ -1,5 +1,5 @@
 """Repeated 401s on the reviewer token route (ADR-0022) against the real database, connected as guthub_api: the rule,
-the once-a-day dedupe, what is stored, and the daily mail.
+the once-a-day dedupe, what is stored, the persisted skip counts, and the daily mail.
 
 Needs GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1. Mail goes to a local stand-in for Resend.
 """
@@ -27,7 +27,14 @@ from guthub_api import reviewer_alerts
 from guthub_api.db import Conn
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.newsroom_admin import send_newsroom_alerts
-from guthub_api.reviewer_alerts import ALERT_ID, KEEP_SOURCES, record_failure, record_success, send_reviewer_alerts
+from guthub_api.reviewer_alerts import (
+    ALERT_ID,
+    KEEP_SOURCES,
+    _flush,
+    record_failure,
+    record_success,
+    send_reviewer_alerts,
+)
 from guthub_api.settings import Settings
 from guthub_api.surgeon_reviewer import ROUTE
 
@@ -60,10 +67,12 @@ def clean(conn: psycopg.Connection[Any]) -> None:
     conn.execute("delete from app.reviewer_auth_failures")
     conn.execute("delete from app.reviewer_auth_alerts")
     conn.execute("delete from app.newsroom_alert_mail")
+    conn.execute("delete from app.reviewer_auth_skips")
 
 
 @pytest.fixture(autouse=True)
-def empty() -> Iterator[None]:
+def empty(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(reviewer_alerts, "_skips", reviewer_alerts._Skips())
     with owner() as conn:
         clean(conn)
         yield
@@ -130,6 +139,21 @@ def tracked() -> list[tuple[Any, ...]]:
         return conn.execute(
             "select source_hash, failures from app.reviewer_auth_failures order by source_hash"
         ).fetchall()
+
+
+def skips() -> list[tuple[Any, ...]]:
+    with owner() as conn:
+        return conn.execute("select busy_401, busy_200, at_cap from app.reviewer_auth_skips order by writer").fetchall()
+
+
+def skip(api: Conn, writer: Any = None, **counts: int) -> None:
+    """Skips counted in a process, then flushed on a connection, as the next recording would."""
+    if writer is not None:
+        reviewer_alerts.WRITER = writer
+    for reason, n in counts.items():
+        for _ in range(n):
+            reviewer_alerts._skips.add(reason)
+    _flush(api)
 
 
 def alerts() -> list[tuple[Any, ...]]:
@@ -262,6 +286,11 @@ def test_the_tables_hold_only_hashes_times_and_counts() -> None:
         ("reviewer_auth_failures", "source_hash"),
         ("reviewer_auth_failures", "updated_at"),
     ]
+    with owner() as conn:
+        assert [row[0] for row in conn.execute(
+            "select column_name from information_schema.columns where table_schema = 'app'"
+            " and table_name = 'reviewer_auth_skips' order by 1"
+        ).fetchall()] == ["at_cap", "busy_200", "busy_401", "writer"]  # fmt: skip
 
 
 def test_a_source_must_be_a_32_byte_hash(api: Conn) -> None:
@@ -286,16 +315,27 @@ def test_at_the_cap_a_new_source_is_not_tracked_and_tracked_sources_keep_countin
     assert [row[0] for row in alerts()] == [sources[0]]
 
 
-def test_stale_rows_are_pruned_on_write_in_a_bounded_batch(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reviewer_alerts, "PRUNE_BATCH", 2)
+def test_at_the_cap_stale_rows_are_evicted_oldest_first_in_a_bounded_batch(
+    api: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 4)
+    monkeypatch.setattr(reviewer_alerts, "EVICT_BATCH", 2)
     stale = [bytes([n]) * 32 for n in (1, 2, 3)]
     for n, source in enumerate(stale):  # untouched for a day and 3, 2 and 1 hours
         fail(api, source, 0, start=T0 - KEEP_SOURCES - timedelta(hours=3 - n))
     fail(api, A, 0, start=T0 - timedelta(hours=23))
-    fail(api, A, 0)  # a tracked source: nothing pruned
+    fail(api, A, 0)  # a tracked source: nothing evicted
     assert len(tracked()) == 4
-    fail(api, B, 0)  # a new source: the two oldest stale rows go, without the daily job
+    fail(api, B, 0)  # a new source at the cap: the two oldest stale rows go, without the daily job
     assert [row[0] for row in tracked()] == [stale[2], A, B]
+
+
+def test_below_the_cap_stale_rows_wait_for_the_daily_job(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 3)
+    old = b"\x01" * 32
+    fail(api, old, 0, start=T0 - timedelta(days=2))
+    fail(api, B, 0)
+    assert [row[0] for row in tracked()] == [old, B]
 
 
 def test_at_the_cap_stale_rows_make_room(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -306,15 +346,29 @@ def test_at_the_cap_stale_rows_make_room(api: Conn, monkeypatch: pytest.MonkeyPa
     assert [row[0] for row in tracked()] == [A, B]
 
 
-def test_the_prune_skips_rows_another_recording_holds(api: Conn) -> None:
+def test_at_the_cap_an_oldest_row_under_a_day_old_refuses_the_new_source(
+    api: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 2)
+    old = b"\x01" * 32
+    fail(api, old, 0, start=T0 - KEEP_SOURCES + timedelta(minutes=1))
+    fail(api, A, 0)
+    assert record_failure(api, B, T0) is None
+    assert [row[0] for row in tracked()] == [old, A]
+    assert fail(api, B, 2) == [False]  # two minutes later the oldest is a day stale: evicted, B recorded
+    assert [row[0] for row in tracked()] == [A, B]
+
+
+def test_the_eviction_skips_rows_another_recording_holds(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 1)
     old = b"\x01" * 32
     fail(api, old, 0, start=T0 - timedelta(days=2))
     with owner() as other, other.transaction():
         other.execute("select 1 from app.reviewer_auth_failures where source_hash = %s for update", (old,))
         started = time.monotonic()
-        fail(api, B, 0)  # does not wait for the locked row, and leaves it
+        assert record_failure(api, B, T0) is None  # does not wait for the locked row, and leaves it
         assert time.monotonic() - started < 1
-    assert [row[0] for row in tracked()] == [old, B]
+    assert [row[0] for row in tracked()] == [old]
 
 
 # --- never waiting on the shared pool ---------------------------------------------------------------------------------
@@ -349,10 +403,11 @@ def test_a_401_with_no_idle_connection_answers_at_once_and_skips(
         assert response.status_code == 401 and response.headers["WWW-Authenticate"] == "Bearer"
     finally:
         release(client, held)
-    assert tracked() == []
+    assert tracked() == [] and skips() == []
     assert "reviewer 401 recording skipped busy_401=1 busy_200=0 at_cap=0" in caplog.text
     assert client.get(QUEUE_URL, headers=headers).status_code == 401
     assert [row[1] for row in tracked()] == [1]  # an idle connection again: recorded
+    assert skips() == [(1, 0, 0)]  # and the skip saved with the same checkout
 
 
 def test_an_accepted_token_with_no_idle_connection_skips_the_reset(
@@ -371,6 +426,7 @@ def test_an_accepted_token_with_no_idle_connection_skips_the_reset(
     assert [row[1] for row in tracked()] == [3]
     assert client.get(QUEUE_URL, headers=accepted).status_code == 200
     assert tracked() == []
+    assert skips() == [(0, 1, 0)]
 
 
 # --- the daily mail ---------------------------------------------------------------------------------------------------
@@ -385,6 +441,7 @@ def test_one_mail_a_day_lists_every_source_not_mailed_yet(
     assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING) == {
         "status": "sent",
         "sources": 2,
+        "skipped": {"busy_401": 0, "busy_200": 0, "at_cap": 0},
         "sent": ["2026-12-09"],
         "failed": [],
     }
@@ -392,7 +449,8 @@ def test_one_mail_a_day_lists_every_source_not_mailed_yet(
     assert mail["key"] == "reviewer-alert/2026-12-09"
     lines = mail["body"]["text"].splitlines()
     assert lines[0] == "alert: reviewer_auth_failures" and lines[3] == "sources: 2"
-    assert lines[5:] == [
+    assert lines[4] == "skipped since the previous mail: busy_401=0 busy_200=0 at_cap=0"
+    assert lines[6:] == [
         "source aaaaaaaaaaaa: 401s=5 window=2026-12-08 10:00..2026-12-08 10:04 (Asia/Taipei)",
         "source bbbbbbbbbbbb: 401s=7 window=2026-12-08 10:00..2026-12-08 10:06 (Asia/Taipei)",
     ]
@@ -435,9 +493,15 @@ def test_without_admins_nothing_is_stored(api: Conn, resend: tuple[str, list[dic
         if conn.execute("select count(*) from app.feedback_recipients()").fetchone() != (0,):
             pytest.skip("other admin accounts exist in this database")
     fail(api, A, 0, 1, 2, 3, 4)
-    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING) == {"status": "no-recipients", "sources": 1}
+    skip(api, at_cap=2)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING) == {
+        "status": "no-recipients",
+        "sources": 1,
+        "skipped": {"busy_401": 0, "busy_200": 0, "at_cap": 2},
+    }
     assert requests == []
     assert [row[0] for row in alerts()] == [A]
+    assert skips() == [(0, 0, 2)]  # not reset: nothing carries them yet
 
 
 def test_a_dry_run_sends_stores_and_prunes_nothing(
@@ -446,11 +510,109 @@ def test_a_dry_run_sends_stores_and_prunes_nothing(
     base, requests, _ = resend
     fail(api, A, 0, 1, 2, 3, 4)
     fail(api, B, 0, start=T0 - timedelta(days=3))
-    assert send_reviewer_alerts(API_DB_URL, None, base, now=MORNING) == {"status": "dry-run", "sources": 1, "retry": 0}
+    skip(api, busy_401=4)
+    assert send_reviewer_alerts(API_DB_URL, None, base, now=MORNING) == {
+        "status": "dry-run",
+        "sources": 1,
+        "retry": 0,
+        "skipped": {"busy_401": 4, "busy_200": 0, "at_cap": 0},
+    }
     assert requests == []
     with owner() as conn:
         assert conn.execute("select count(*) from app.newsroom_alert_mail").fetchone() == (0,)
         assert conn.execute("select count(*) from app.reviewer_auth_failures").fetchone() == (2,)
+    assert skips() == [(4, 0, 0)]
+
+
+# --- the skip counts in the daily mail --------------------------------------------------------------------------------
+
+
+def skip_line(mail: dict[str, Any]) -> str:
+    [line] = [x for x in mail["body"]["text"].splitlines() if x.startswith("skipped ")]
+    return line
+
+
+def test_instances_counts_add_up_and_the_mail_reads_and_resets_them(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, requests, _ = resend
+    monkeypatch.setattr(reviewer_alerts, "WRITER", uuid.uuid4())
+    skip(api, busy_401=2, at_cap=1)
+    skip(api, busy_200=1)  # the same process again: its own row grows
+    skip(api, writer=uuid.uuid4(), busy_401=3, at_cap=4)  # another instance
+    assert sorted(skips()) == [(2, 1, 1), (3, 0, 4)]
+    fail(api, A, 0, 1, 2, 3, 4)
+    result = send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING)
+    assert result["status"] == "sent" and result["skipped"] == {"busy_401": 5, "busy_200": 1, "at_cap": 5}
+    [mail] = requests
+    assert skip_line(mail) == "skipped since the previous mail: busy_401=5 busy_200=1 at_cap=5"
+    assert skips() == []  # reset with the mail that carries them
+    skip(api, busy_401=1)  # counted after the mail: tomorrow's
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(hours=1))["status"] == "nothing"
+    assert skips() == [(1, 0, 0)]
+    send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(days=1))
+    assert skip_line(requests[-1]) == "skipped since the previous mail: busy_401=1 busy_200=0 at_cap=0"
+
+
+def test_skipped_401s_or_at_cap_alone_are_mailed(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    base, requests, _ = resend
+    skip(api, at_cap=7)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING)["status"] == "sent"
+    [mail] = requests
+    assert "sources: 0" in mail["body"]["text"].splitlines()
+    assert skip_line(mail) == "skipped since the previous mail: busy_401=0 busy_200=0 at_cap=7"
+    assert skips() == []
+
+
+def test_skipped_resets_alone_wait_for_the_next_mail(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    base, requests, _ = resend
+    skip(api, busy_200=2)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING) == {"status": "nothing"}
+    assert requests == [] and skips() == [(0, 2, 0)]
+    fail(api, A, 0, 1, 2, 3, 4, start=MORNING)
+    send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(days=1))
+    assert skip_line(requests[0]) == "skipped since the previous mail: busy_401=0 busy_200=2 at_cap=0"
+
+
+def test_a_failed_send_keeps_the_counts_in_the_stored_mail(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]
+) -> None:
+    base, requests, statuses = resend
+    skip(api, busy_401=9)
+    statuses.append(500)
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING)["status"] == "failed"
+    assert skips() == []  # moved into the stored payload, not lost
+    skip(api, busy_401=1)  # after the mail was stored: not added to it
+    assert send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING + timedelta(minutes=10))["status"] == "sent"
+    first, again = requests
+    assert first == again  # the identical payload, counts included
+    assert skip_line(again) == "skipped since the previous mail: busy_401=9 busy_200=0 at_cap=0"
+    assert skips() == [(1, 0, 0)]
+
+
+def test_a_mail_stored_by_another_run_first_leaves_the_counts(
+    api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, _, _ = resend
+    skip(api, at_cap=3)
+    render = reviewer_alerts.render
+
+    def racing(*args: Any) -> dict[str, Any]:
+        # Another run of the job stores today's mail between this run's read and its insert.
+        with owner() as conn:
+            conn.execute(
+                "insert into app.newsroom_alert_mail (alert_id, day, payload) values (%s, %s, '{}')",
+                (ALERT_ID, date(2026, 12, 9)),
+            )
+        return render(*args)
+
+    monkeypatch.setattr(reviewer_alerts, "render", racing)
+    send_reviewer_alerts(API_DB_URL, KEY, base, now=MORNING)
+    assert skips() == [(0, 0, 3)]  # the reset rolled back with the insert that lost
 
 
 def test_old_rows_are_pruned(api: Conn, admin: str, resend: tuple[str, list[dict[str, Any]], list[int]]) -> None:
