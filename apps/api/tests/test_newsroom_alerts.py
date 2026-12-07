@@ -15,9 +15,9 @@ from guthub_api.newsroom_admin import Alert, Run, evaluate, render_alert, send_n
 NOW = datetime(2026, 12, 8, 23, 30, tzinfo=UTC)  # 07:30 on 12-09 in Taipei, when the comment-digest job runs
 
 
-def run(hours_ago: float, **numbers: int | str) -> Run:
+def run(hours_ago: float, **numbers: int | str | bool) -> Run:
     """A healthy run unless told otherwise: one source listed items, nothing stuck in the inbox."""
-    base: dict[str, int | str] = {"sources_fetched": 5, "sources_with_items": 2}
+    base: dict[str, int | str | bool] = {"sources_fetched": 5, "sources_with_items": 2}
     return Run(started_at=NOW - timedelta(hours=hours_ago), **{**base, **numbers})  # pyright: ignore[reportArgumentType]
 
 
@@ -83,21 +83,74 @@ def test_no_event_first_published_in_24_hours_raises_no_events_published() -> No
     assert alert.id == "no_events_published"
 
 
-def test_two_consecutive_budget_stops_raise_budget_stopped_twice() -> None:
-    runs = [*healthy_day(), run(6, draft_status="budget_stopped"), run(1, draft_status="budget_stopped")]
+def test_no_events_published_stays_quiet_while_auto_publish_is_off() -> None:
+    # Off, every passing event is kept as a draft, so a day without a published event is expected.
+    off = [*healthy_day()[:-1], run(13, auto_publish=False)]
+    assert evaluate(off, events_published=0, held=0, rejected=0, now=NOW) == []
+    # The latest run decides: switched back on, the alert returns.
+    back_on = [run(19, auto_publish=False), run(13)]
+    assert ids(evaluate(back_on, events_published=0, held=0, rejected=0, now=NOW)) == ["no_events_published"]
+
+
+# The Taipei day before NOW (12-08) has its runs at 07:30, 12:30 and 18:30, 24, 19 and 13 hours before NOW; 37 hours
+# before NOW is the 18:30 run of 12-07.
+def day(first: dict[str, int | str], second: dict[str, int | str], third: dict[str, int | str]) -> list[Run]:
+    return [run(37), run(24 - 0.01, **first), run(19, **second), run(13, **third)]
+
+
+def budget(cap: str, drafts_today: int) -> dict[str, int | str]:
+    return {"draft_status": "budget_stopped", "budget_cap": cap, "drafts_today": drafts_today}
+
+
+def test_stops_after_the_daily_draft_cap_was_used_up_raise_nothing() -> None:
+    # 07:30 wrote the day's three drafts and stopped on the fourth; 12:30 and 18:30 stop at once. That is the cap.
+    runs = day(budget("daily_drafts", 3), budget("daily_drafts", 3), budget("daily_drafts", 3))
+    assert evaluate(runs, events_published=1, held=0, rejected=0, now=NOW) == []
+
+
+def test_two_consecutive_stops_on_the_monthly_budget_raise_budget_stopped_twice() -> None:
+    runs = day({}, budget("monthly", 2), budget("monthly", 2))
     (alert,) = evaluate(runs, events_published=1, held=0, rejected=0, now=NOW)
-    assert alert == Alert("budget_stopped_twice", {"consecutive_runs": 2, "runs": 5})
+    assert alert == Alert(
+        "budget_stopped_twice", {"monthly_consecutive_runs": 2, "first_runs_short": 0, "drafts_today": 0, "runs": 3}
+    )
 
 
-def test_a_budget_stop_pairs_with_the_run_just_before_the_window() -> None:
-    runs = [run(26, draft_status="budget_stopped"), run(20, draft_status="budget_stopped"), run(2)]
-    assert ids(evaluate(runs, events_published=1, held=0, rejected=0, now=NOW)) == ["budget_stopped_twice"]
+def test_a_single_monthly_stop_later_in_the_day_waits_for_the_next_run() -> None:
+    assert evaluate(day({}, {}, budget("monthly", 2)), events_published=1, held=0, rejected=0, now=NOW) == []
+    # A daily-cap stop in between breaks the streak.
+    runs = day({}, budget("monthly", 2), budget("daily_drafts", 3))
+    assert evaluate(runs, events_published=1, held=0, rejected=0, now=NOW) == []
+
+
+def test_a_first_run_of_the_day_stopped_before_the_days_drafts_raises_budget_stopped_twice() -> None:
+    runs = day(budget("daily_candidates", 1), {}, {})
+    (alert,) = evaluate(runs, events_published=1, held=0, rejected=0, now=NOW)
+    assert alert == Alert(
+        "budget_stopped_twice", {"monthly_consecutive_runs": 0, "first_runs_short": 1, "drafts_today": 1, "runs": 3}
+    )
+    # A month that ran out overnight stops the first run with no draft at all.
+    first = day(budget("monthly", 0), {}, {})
+    assert ids(evaluate(first, events_published=1, held=0, rejected=0, now=NOW)) == ["budget_stopped_twice"]
+
+
+def test_a_later_run_stopped_on_the_daily_candidate_cap_raises_nothing() -> None:
+    # Only the day's first run counts when it stops short; later runs inherit the day's candidate count by design.
+    runs = day({}, budget("daily_candidates", 1), budget("daily_candidates", 1))
+    assert evaluate(runs, events_published=1, held=0, rejected=0, now=NOW) == []
+
+
+def test_a_monthly_stop_pairs_with_the_run_just_before_the_window() -> None:
+    # 26 hours before NOW is 05:30 on 12-08, outside the window; 20 hours before is 11:30, inside it.
+    runs = [run(37), run(26, **budget("monthly", 0)), run(20, **budget("monthly", 0)), run(2)]
+    (alert,) = evaluate(runs, events_published=1, held=0, rejected=0, now=NOW)
+    assert alert.numbers["monthly_consecutive_runs"] == 2 and alert.numbers["first_runs_short"] == 0
 
 
 def test_budget_stops_that_are_not_consecutive_or_both_old_raise_nothing() -> None:
-    apart = [run(20, draft_status="budget_stopped"), run(10), run(2, draft_status="budget_stopped")]
+    apart = [run(37), run(24 - 0.01), run(20, **budget("monthly", 0)), run(10), run(9, **budget("monthly", 0))]
     assert evaluate(apart, events_published=1, held=0, rejected=0, now=NOW) == []
-    old = [run(40, draft_status="budget_stopped"), run(30, draft_status="budget_stopped"), run(2)]
+    old = [run(40, **budget("monthly", 0)), run(30, **budget("monthly", 0)), run(2)]
     assert evaluate(old, events_published=1, held=0, rejected=0, now=NOW) == []
 
 

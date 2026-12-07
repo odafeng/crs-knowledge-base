@@ -124,7 +124,13 @@ def add_run(conn: psycopg.Connection[Any], started: datetime, status: str = "ok"
         "intake": intake,
         "sources_fetched": numbers.pop("sources_fetched", 5),
         "sources_with_items": numbers.pop("sources_with_items", 1),
-        "draft": {"status": numbers.pop("draft_status", "ok"), "published": numbers.pop("published", 0)},
+        "auto_publish": numbers.pop("auto_publish", 1),
+        "draft": {
+            "status": numbers.pop("draft_status", "ok"),
+            "published": numbers.pop("published", 0),
+            "budget_cap": numbers.pop("budget_cap", "none"),
+            "drafts_today": numbers.pop("drafts_today", 0),
+        },
     }
     assert not numbers
     conn.execute(
@@ -237,11 +243,14 @@ def test_each_alert_is_mailed_once_a_day_with_numbers_only(accounts: tuple[uuid.
     admin, _ = accounts
     now = datetime.now(UTC)
     with owner() as conn:
-        add_run(conn, now - timedelta(hours=8), draft_status="budget_stopped", sources_with_items=0)
+        add_run(
+            conn, now - timedelta(hours=8), draft_status="budget_stopped", budget_cap="monthly", sources_with_items=0
+        )
         add_run(
             conn,
             now - timedelta(hours=2),
             draft_status="budget_stopped",
+            budget_cap="monthly",
             sources_with_items=0,
             issues_with_items=1,
             items=3,
@@ -274,6 +283,32 @@ def test_each_alert_is_mailed_once_a_day_with_numbers_only(accounts: tuple[uuid.
         for line in lines[1:]:
             assert line == "" or line == f"{ORIGIN}/admin/newsroom/" or line.split(": ")[1].isdigit()
         assert "example.test/" not in body["text"] and "<b>" not in body["text"]
+
+
+def test_quiet_days_with_auto_publish_off_or_the_daily_cap_used_up_mail_nothing(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        # No event published, auto-publish off, and every run stopped on the daily draft cap.
+        for hours in (11, 6, 1):
+            add_run(
+                conn,
+                now - timedelta(hours=hours),
+                auto_publish=0,
+                draft_status="budget_stopped",
+                budget_cap="daily_drafts",
+                drafts_today=3,
+            )
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now) == {"status": "nothing", "alerts": []}
+    assert requests == []
+    with owner() as conn:
+        row = conn.execute(
+            "select auto_publish, budget_cap, drafts_today from app.admin_news_run_summaries"
+            " order by started_at desc limit 1"
+        ).fetchone()
+    assert row == (False, "daily_drafts", 3)
 
 
 def test_a_dry_run_sends_and_records_nothing(accounts: tuple[uuid.UUID, uuid.UUID], resend: Any) -> None:

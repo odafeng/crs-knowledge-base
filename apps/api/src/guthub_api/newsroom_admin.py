@@ -7,8 +7,11 @@ to the admin accounts, reads those rows through app.admin_news_run_summaries and
 - inbox_unprocessed: a run saw inbox batches new to it (or issues it could not parse) and inserted no candidate, though
   not every item was already known.
 - no_source_items: no run in the last 24 hours fetched a direct source that listed at least one item.
-- no_events_published: no Newsroom event was first published in the last 24 hours.
-- budget_stopped_twice: two runs in a row stopped on the draft budget, the later one in the last 24 hours.
+- no_events_published: no Newsroom event was first published in the last 24 hours, while the latest run had
+  NEWSROOM_AUTO_PUBLISH_ENABLED on (off, nothing is meant to be published).
+- budget_stopped_twice: the draft budget stopped a run for a reason other than the day's MAX_DAILY_DRAFTS being used
+  up, in the last 24 hours: two runs in a row stopped on the monthly budget, or the day's first run stopped before
+  the day had its drafts. A stop on the daily draft cap is the designed limit and never counts.
 - gate_failures: candidates the editorial check or the event gate held or rejected since the last such mail. They are
   listed on /admin/newsroom/; nobody has to approve anything (ADR-0034), the list only shows what did not go out.
 
@@ -91,6 +94,9 @@ class Run:
     sources_with_items: int = 0
     draft_status: str = "ok"
     published: int = 0
+    budget_cap: str = "none"  # monthly | daily_candidates | daily_drafts | none
+    drafts_today: int = 0
+    auto_publish: bool = True
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,13 @@ def _inbox_unprocessed(run: Run) -> bool:
     if run.candidates_inserted > 0:
         return False
     return run.issues_invalid > 0 or (run.issues_with_items > 0 and run.items_known < run.items)
+
+
+def _first_of_day(runs: list[Run]) -> list[bool]:
+    """Whether each run is the first of its Taipei day. `runs` reach 48 hours back, so for a run inside the 24-hour
+    window every earlier run of its day is in the list."""
+    days = [r.started_at.astimezone(TAIPEI).date() for r in runs]
+    return [i == 0 or days[i - 1] != day for i, day in enumerate(days)]
 
 
 def evaluate(runs: list[Run], *, events_published: int, held: int, rejected: int, now: datetime) -> list[Alert]:
@@ -137,7 +150,9 @@ def evaluate(runs: list[Run], *, events_published: int, held: int, rejected: int
             )
         )
 
-    if events_published == 0:
+    # With auto-publish off every passing event stays a draft, so a day without one is expected (ADR-0034).
+    auto_publish = runs[-1].auto_publish if runs else True
+    if events_published == 0 and auto_publish:
         alerts.append(
             Alert(
                 "no_events_published",
@@ -145,13 +160,31 @@ def evaluate(runs: list[Run], *, events_published: int, held: int, rejected: int
             )
         )
 
-    streak = longest = 0
-    for run in runs:
-        streak = streak + 1 if run.draft_status == "budget_stopped" else 0
+    # A stop on the daily draft cap is the designed limit: budget_for_today counts the drafts of earlier runs, so once
+    # one run wrote MAX_DAILY_DRAFTS every later run that day stops at once. Only a budget that ran out counts: two
+    # monthly-cap stops in a row, or a first run of the day that stopped before the day had its drafts. A first run
+    # can happen only once a day, so it needs no partner.
+    streak = monthly = 0
+    first_short: list[Run] = []
+    for run, first in zip(runs, _first_of_day(runs), strict=True):
+        stopped = run.draft_status == "budget_stopped"
+        streak = streak + 1 if stopped and run.budget_cap == "monthly" else 0
         if run.started_at > since:
-            longest = max(longest, streak)
-    if longest >= 2:
-        alerts.append(Alert("budget_stopped_twice", {"consecutive_runs": longest, "runs": len(recent)}))
+            monthly = max(monthly, streak)
+            if stopped and first and run.budget_cap != "daily_drafts":
+                first_short.append(run)
+    if monthly >= 2 or first_short:
+        alerts.append(
+            Alert(
+                "budget_stopped_twice",
+                {
+                    "monthly_consecutive_runs": monthly,
+                    "first_runs_short": len(first_short),
+                    "drafts_today": first_short[-1].drafts_today if first_short else 0,
+                    "runs": len(recent),
+                },
+            )
+        )
 
     if held or rejected:
         alerts.append(Alert("gate_failures", {"held": held, "rejected": rejected}))
@@ -176,7 +209,7 @@ def render_alert(alert: Alert, to: list[str], origin: str) -> dict[str, Any]:
 def _runs(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> list[Run]:
     rows = cur.execute(
         "select started_at, issues_invalid, issues_with_items, items, items_known, candidates_inserted,"
-        " sources_fetched, sources_with_items, draft_status, published"
+        " sources_fetched, sources_with_items, draft_status, published, budget_cap, drafts_today, auto_publish"
         " from app.admin_news_run_summaries where started_at > %s order by started_at, id",
         (now - 2 * WINDOW,),
     ).fetchall()
