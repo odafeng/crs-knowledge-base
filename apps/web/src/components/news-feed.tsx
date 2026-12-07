@@ -3,54 +3,31 @@
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { AiChip, Icon, KeyStat, Phrases } from "@/components/reading";
+import type { NewsRow } from "@/lib/news-rows";
 import {
   domainBySlug,
-  domainsOfPaper,
   EVENT_CATEGORY_LABELS,
   EVENT_EVIDENCE_LABELS,
   EVENT_GEOGRAPHY_LABELS,
   EVENT_REVIEW_LABELS,
-  newsEventPath,
-  newsPath,
   specialtyPath,
-  topicPath,
-  type News,
   type NewsEvent,
-  type NewsSourceHealth,
-  type Paper,
-  type Topic,
 } from "@/lib/site";
 import { TAXONOMY_DOMAINS } from "@/lib/taxonomy.generated";
+import { useTaipeiToday } from "@/lib/use-taipei-today";
 import styles from "./news-feed.module.css";
 
 type TimeWindow = "all" | "7d" | "30d";
 type TypeFilter = "all" | "paper_story" | NewsEvent["category"];
-
-type UnifiedItem =
-  | {
-      kind: "event";
-      key: string;
-      publishedAt: string;
-      domains: string[];
-      category: NewsEvent["category"];
-      event: NewsEvent;
-    }
-  | {
-      kind: "story";
-      key: string;
-      publishedAt: string;
-      domains: string[];
-      category: "paper_story";
-      story: News;
-      paper: Paper | undefined;
-      topic: Topic | undefined;
-    };
 
 function cutoffIso(referenceIso: string, days: number): string {
   const base = new Date(`${referenceIso}T00:00:00Z`);
   base.setUTCDate(base.getUTCDate() - days);
   return base.toISOString().slice(0, 10);
 }
+
+/** Rows shown at first and added by each 顯示更多, so a long feed does not lay out hundreds of rows on load. */
+const PAGE_SIZE = 30;
 
 const EVENT_CATEGORIES: ReadonlyArray<NewsEvent["category"]> = [
   "regulatory",
@@ -68,61 +45,31 @@ const EVENT_CATEGORIES: ReadonlyArray<NewsEvent["category"]> = [
  * event type, and time window.
  */
 export function NewsFeed({
-  events,
-  news,
-  papers,
-  topics,
+  rows: unified,
+  hasEvents,
   degradedSources,
-  todayIso,
+  todayIso: renderedToday,
 }: {
-  events: NewsEvent[];
-  news: News[];
-  papers: Paper[];
-  topics: Topic[];
-  degradedSources: NewsSourceHealth[];
+  rows: NewsRow[];
+  hasEvents: boolean;
+  degradedSources: string[];
   todayIso: string;
 }) {
-  const [domainFilter, setDomainFilter] = useState<string>("all");
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
-  const [windowFilter, setWindowFilter] = useState<TimeWindow>("all");
-
-  const unified = useMemo<UnifiedItem[]>(() => {
-    const paperMap = new Map(papers.map((p) => [p.id, p]));
-    const topicMap = new Map<string, Topic>(topics.map((t) => [t.key, t]));
-
-    const eventItems: UnifiedItem[] = events.map((event) => ({
-      kind: "event",
-      key: `event:${event.id}`,
-      publishedAt: event.publishedAt,
-      domains: [
-        ...(event.primaryDomain ? [event.primaryDomain] : []),
-        ...event.secondaryDomains,
-      ],
-      category: event.category,
-      event,
-    }));
-
-    const storyItems: UnifiedItem[] = news.map((story) => {
-      const paper = paperMap.get(story.paperId);
-      const topic = paper ? topicMap.get(paper.topic) : undefined;
-      return {
-        kind: "story",
-        key: `story:${story.id}`,
-        publishedAt: story.publishedAt,
-        domains: paper ? domainsOfPaper(paper) : [],
-        category: "paper_story",
-        story,
-        paper,
-        topic,
-      };
-    });
-
-    return [...eventItems, ...storyItems].sort(
-      (a, b) =>
-        b.publishedAt.localeCompare(a.publishedAt) ||
-        a.key.localeCompare(b.key),
-    );
-  }, [events, news, papers, topics]);
+  const [domainFilter, setDomain] = useState<string>("all");
+  const [typeFilter, setType] = useState<TypeFilter>("all");
+  const [windowFilter, setWindow] = useState<TimeWindow>("all");
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  // The page is cached (ISR); "近 7 天" counts back from the reader's date, not the date it was rendered on.
+  const todayIso = useTaipeiToday(renderedToday);
+  const filterBy =
+    <T,>(set: (value: T) => void) =>
+    (value: T) => {
+      set(value);
+      setLimit(PAGE_SIZE);
+    };
+  const setDomainFilter = filterBy(setDomain);
+  const setTypeFilter = filterBy(setType);
+  const setWindowFilter = filterBy(setWindow);
 
   const domainCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -170,12 +117,12 @@ export function NewsFeed({
           <Icon name="info" />
           <p>
             部分來源更新延遲（
-            {degradedSources.map((s) => s.name).join("、")}
+            {degradedSources.join("、")}
             ），待來源恢復後將自動補齊。
           </p>
         </div>
       ) : (
-        events.length === 0 && (
+        !hasEvents && (
           <div className={`callout ${styles.notice}`} role="status">
             <Icon name="info" />
             <p>本日尚無符合發布標準的新事件快訊；下方為近期文獻整理新聞稿。</p>
@@ -283,9 +230,9 @@ export function NewsFeed({
         </div>
       ) : (
         <ol className="news-list page__section">
-          {visible.map((entry) => {
+          {visible.slice(0, limit).map((entry) => {
             if (entry.kind === "event") {
-              const { event } = entry;
+              const event = entry;
               const primary = event.primaryDomain
                 ? domainBySlug(event.primaryDomain)
                 : undefined;
@@ -305,7 +252,7 @@ export function NewsFeed({
                     )}
                     <span>{EVENT_CATEGORY_LABELS[event.category]}</span>
                     <span>{EVENT_GEOGRAPHY_LABELS[event.geography]}</span>
-                    {event.reviewStatus === "revised" && (
+                    {event.revised && (
                       <span
                         className={`${styles.badge} ${styles.badgeRevised}`}
                       >
@@ -314,9 +261,9 @@ export function NewsFeed({
                     )}
                   </p>
                   <h2>
-                    <Link href={newsEventPath(event)}>{event.headline}</Link>
+                    <Link href={event.href}>{event.headline}</Link>
                   </h2>
-                  <p className="news-row__dek">{event.whatHappened}</p>
+                  <p className="news-row__dek">{event.dek}</p>
                   <p className={styles.eventRowMeta}>
                     <span className={styles.badge}>
                       {EVENT_EVIDENCE_LABELS[event.evidenceStatus]}
@@ -325,40 +272,51 @@ export function NewsFeed({
                     {event.effectiveDate && (
                       <span>生效日 {event.effectiveDate}</span>
                     )}
-                    <span>來源 {event.sources.length} 筆</span>
+                    <span>來源 {event.sourceCount} 筆</span>
                   </p>
                 </li>
               );
             }
 
-            const { story, paper, topic } = entry;
+            const story = entry;
+            const { topic } = story;
             return (
               <li className="news-row" key={entry.key}>
                 <p className="eyebrow">
                   <time dateTime={story.publishedAt}>{story.publishedAt}</time>
                   {topic && (
-                    <Link className="eyebrow__topic" href={topicPath(topic)}>
+                    <Link className="eyebrow__topic" href={topic.href}>
                       {topic.label}
                     </Link>
                   )}
-                  {paper && (
-                    <span>
-                      {paper.journal} {paper.year}
-                    </span>
-                  )}
+                  {story.source && <span>{story.source}</span>}
                   <AiChip label="AI 新聞稿" />
                 </p>
                 <h2 className="phrased">
-                  <Link href={newsPath(story)}>
+                  <Link href={story.href}>
                     <Phrases item={story} />
                   </Link>
                 </h2>
                 <p className="news-row__dek">{story.dek}</p>
-                <KeyStat item={story} className="news-row__stat" />
+                <KeyStat
+                  item={{ key: story.stat }}
+                  className="news-row__stat"
+                />
               </li>
             );
           })}
         </ol>
+      )}
+      {visible.length > limit && (
+        <p className="page__more">
+          <button
+            type="button"
+            className="btn btn--secondary"
+            onClick={() => setLimit((shown) => shown + PAGE_SIZE)}
+          >
+            顯示更多
+          </button>
+        </p>
       )}
     </div>
   );

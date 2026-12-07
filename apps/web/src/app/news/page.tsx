@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { connection } from "next/server";
 import { NewsFeed } from "@/components/news-feed";
 import { Alerts, Breadcrumb, JsonLd } from "@/components/reading";
 import {
@@ -7,9 +6,13 @@ import {
   listNewsEvents,
   listPapers,
   listTopics,
+  publicList,
+  revalidateSoon,
 } from "@/lib/content";
+import { buildNewsRows } from "@/lib/news-rows";
 import { pageJsonLd, pageMetadata } from "@/lib/seo";
 import { NEWS } from "@/lib/site";
+import { taipeiToday } from "@/lib/today";
 
 export const metadata: Metadata = pageMetadata(
   "最新消息",
@@ -17,23 +20,18 @@ export const metadata: Metadata = pageMetadata(
   "/news/",
 );
 
-function taipeiTodayIso(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Taipei",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
+// Cached for five minutes (ISR, #402); content writes purge it sooner through /api/revalidate.
+export const revalidate = 300;
 
 export default async function NewsIndex() {
-  await connection();
   const [eventPage, news, papers, topics] = await Promise.all([
     listNewsEvents(),
-    listNews(),
-    listPapers(),
-    listTopics(),
+    publicList(() => listNews()),
+    publicList(() => listPapers()),
+    publicList(() => listTopics()),
   ]);
+  // listNewsEvents answers an outage with an empty list; do not keep that for five minutes.
+  if (eventPage.items.length === 0) await revalidateSoon();
   return (
     <div className="container page">
       <JsonLd
@@ -55,12 +53,10 @@ export default async function NewsIndex() {
         <Alerts />
       </div>
       <NewsFeed
-        events={eventPage.items}
-        news={news}
-        papers={papers}
-        topics={topics}
-        degradedSources={eventPage.degradedSources}
-        todayIso={taipeiTodayIso()}
+        rows={buildNewsRows(eventPage.items, news, papers, topics)}
+        hasEvents={eventPage.items.length > 0}
+        degradedSources={eventPage.degradedSources.map((s) => s.name)}
+        todayIso={taipeiToday()}
       />
     </div>
   );
