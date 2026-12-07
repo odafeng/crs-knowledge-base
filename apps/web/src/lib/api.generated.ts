@@ -1158,6 +1158,66 @@ export interface paths {
         patch: operations["markFeedback"];
         trace?: never;
     };
+    "/corrections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The public corrections log (Q2), newest correctedOn first. Deleted corrections are left out.
+         * @description Read from app.corrections_public only: no feedback link, author or deletion fields. Set Cache-Control: public, max-age=300.
+         */
+        get: operations["listCorrections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/corrections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record that a paper, news story or event was corrected or withdrawn (ADR-0045).
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. 422 when the summary looks like it carries patient identifiers (one generic message, nothing echoed), when the target does not exist (withdrawn and unpublished items count as existing), or when feedbackId names no message. The path is looked up from the target, never taken from the request. The site is then asked to revalidate the target page and /corrections/; a failed revalidation does not fail the write.
+         */
+        post: operations["createCorrection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/corrections/{correctionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a correction from the public log. The row is kept with who removed it and when.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. 404 for an unknown or already removed correction. The site is then asked to revalidate the target page and /corrections/; a failed revalidation does not fail the removal.
+         */
+        delete: operations["deleteCorrection"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/line/webhook": {
         parameters: {
             query?: never;
@@ -1359,6 +1419,62 @@ export interface components {
         FeedbackList: {
             items: components["schemas"]["FeedbackItem"][];
         };
+        /** @description One entry of the public corrections log (Q2, ADR-0045). Carries no feedback link, reporter or admin. */
+        Correction: {
+            /** Format: uuid */
+            id: string;
+            targetKind: components["schemas"]["CorrectionTargetKind"];
+            /** @description The content row's own id: Paper.id, News.id or NewsEvent.id. */
+            targetId: string;
+            /** @description The page's path when the correction was written; for display only, the target is the key. */
+            path: string | null;
+            /**
+             * @description corrected (the text was fixed) or withdrawn (the item was taken down).
+             * @enum {string}
+             */
+            kind: "corrected" | "withdrawn";
+            summary: string;
+            /**
+             * Format: date
+             * @description Taiwan date of the correction.
+             */
+            correctedOn: string;
+        };
+        /** @enum {string} */
+        CorrectionTargetKind: "paper" | "news" | "event";
+        CorrectionPage: {
+            items: components["schemas"]["Correction"][];
+            nextCursor: string | null;
+        };
+        CorrectionRequest: {
+            targetKind: components["schemas"]["CorrectionTargetKind"];
+            targetId: string;
+            /** @enum {string} */
+            kind: "corrected" | "withdrawn";
+            /** @description Trimmed; one line, no control characters. Public: it must not carry patient identifiers. */
+            summary: string;
+            /**
+             * Format: uuid
+             * @description The reader's report this answers, if any.
+             */
+            feedbackId?: string | null;
+        };
+        CorrectionCreated: {
+            /** Format: uuid */
+            id: string;
+            targetKind: components["schemas"]["CorrectionTargetKind"];
+            targetId: string;
+            path: string | null;
+            /** @enum {string} */
+            kind: "corrected" | "withdrawn";
+            summary: string;
+            /** Format: date */
+            correctedOn: string;
+            /** Format: uuid */
+            feedbackId: string | null;
+            /** Format: date-time */
+            createdAt: string;
+        };
         /** @enum {string} */
         TopicKey: "mCRC-BRAF-V600E" | "mCRC-KRAS-G12C" | "mCRC-MSI-H" | "mCRC-HER2" | "mCRC-RAS-wt" | "generic-CRS" | "robotic-surgery";
         /**
@@ -1463,6 +1579,8 @@ export interface components {
             primaryDomain?: components["schemas"]["DomainSlug"];
             secondaryDomains?: components["schemas"]["DomainSlug"][];
             subtopics?: string[];
+            /** @description This item's corrections, newest first (Q2). Present on the single-item endpoints only. */
+            corrections?: components["schemas"]["Correction"][];
         };
         /** @description At-a-glance Traditional Chinese summary (I1 #190, ADR-0025). AI-written from the abstract with every number traced to the sources; reviewedAt is null until the maintainer reviews it. Plain text, never HTML. */
         PaperSummary: {
@@ -1552,6 +1670,8 @@ export interface components {
             figureNote?: string;
             body: components["schemas"]["NewsSection"][];
             review: components["schemas"]["NewsReview"];
+            /** @description This item's corrections, newest first (Q2). Present on the single-item endpoints only. */
+            corrections?: components["schemas"]["Correction"][];
         };
         /** @enum {string} */
         NewsEventCategory: "regulatory" | "guideline" | "trial" | "society" | "device" | "safety" | "clinical";
@@ -1606,6 +1726,8 @@ export interface components {
             primaryDomain: components["schemas"]["DomainSlug"] | null;
             secondaryDomains: components["schemas"]["DomainSlug"][];
             sources: components["schemas"]["NewsEventSource"][];
+            /** @description This item's corrections, newest first (Q2). Present on the single-item endpoints only. */
+            corrections?: components["schemas"]["Correction"][];
         };
         RegulatoryRow: {
             regimen: string;
@@ -2276,6 +2398,7 @@ export interface components {
     };
     parameters: {
         FeedbackId: string;
+        CorrectionId: string;
         Limit: number;
         Cursor: string;
         PaperId: string;
@@ -4242,6 +4365,85 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FeedbackItem"];
                 };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listCorrections: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionPage"];
+                };
+            };
+            422: components["responses"]["InvalidRequest"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    createCorrection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CorrectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CorrectionCreated"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            422: components["responses"]["InvalidRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    deleteCorrection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                correctionId: components["parameters"]["CorrectionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];

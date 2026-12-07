@@ -11,6 +11,7 @@ from guthub_api.avatars import router as avatars_router
 from guthub_api.comments import router as comments_router
 from guthub_api.content import router as content_router
 from guthub_api.content_requests import router as content_requests_router
+from guthub_api.corrections import router as corrections_router
 from guthub_api.daily import router as daily_router
 from guthub_api.db import open_pool
 from guthub_api.digest import RESEND_API
@@ -117,6 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(semantic_router, prefix=API_PREFIX)
     app.include_router(forum_router, prefix=API_PREFIX)
     app.include_router(feedback_router, prefix=API_PREFIX)
+    app.include_router(corrections_router, prefix=API_PREFIX)
     app.include_router(line_webhook_router, prefix=API_PREFIX)
     app.include_router(avatars_router, prefix=API_PREFIX)
     return app

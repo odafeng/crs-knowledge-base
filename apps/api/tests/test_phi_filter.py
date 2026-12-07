@@ -15,6 +15,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from guthub_api.accounts import require_admin
 from guthub_api.auth import User, current_user
 from guthub_api.db import get_conn
 from guthub_api.forum import forum_member
@@ -370,6 +371,7 @@ def api() -> Iterator[TestClient]:
     app.dependency_overrides[get_conn] = _no_database
     app.dependency_overrides[forum_member] = lambda: User(id=UUID(int=1))
     app.dependency_overrides[current_user] = lambda: User(id=UUID(int=2))
+    app.dependency_overrides[require_admin] = lambda: User(id=UUID(int=3))
     with TestClient(app) as client:
         yield client
 
@@ -387,6 +389,8 @@ def public_text_requests(text: str) -> list[tuple[str, str, dict[str, Any]]]:
         ("patch", f"/forum/posts/{POST_ID}", {"body": "術後追蹤", "title": text}),
         ("post", "/papers/some-paper/comments", {"body": text, "anonymous": False}),
         ("patch", f"/comments/{POST_ID}", {"body": text}),
+        # A correction summary is public too (Q2 #397), though only admins write it.
+        ("post", "/admin/corrections", {"targetKind": "paper", "targetId": "x", "kind": "corrected", "summary": text}),
     ]
 
 
@@ -428,6 +432,7 @@ def test_every_public_text_endpoint_refuses_before_touching_the_database(
         "forum.update_post",
         "comments.create",
         "comments.update",
+        "corrections.create",
     }
 
 

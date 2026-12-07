@@ -1510,6 +1510,72 @@ paths:
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
         permission.'
       x-required-permission: comments:moderate
+  /corrections:
+    get:
+      operationId: listCorrections
+      summary: The public corrections log (Q2), newest correctedOn first. Deleted corrections are left out.
+      security: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorrectionPage'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      description: 'Read from app.corrections_public only: no feedback link, author or deletion fields. Set
+        Cache-Control: public, max-age=300.'
+  /admin/corrections:
+    post:
+      operationId: createCorrection
+      summary: Record that a paper, news story or event was corrected or withdrawn (ADR-0045).
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CorrectionRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorrectionCreated'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission. 422 when the summary looks like it carries patient identifiers (one generic message, nothing
+        echoed), when the target does not exist (withdrawn and unpublished items count as existing), or when
+        feedbackId names no message. The path is looked up from the target, never taken from the request. The site
+        is then asked to revalidate the target page and /corrections/; a failed revalidation does not fail the
+        write.'
+      x-required-permission: comments:moderate
+  /admin/corrections/{correctionId}:
+    delete:
+      operationId: deleteCorrection
+      summary: Remove a correction from the public log. The row is kept with who removed it and when.
+      security:
+      - BearerAuth: []
+      parameters:
+      - {$ref: '#/components/parameters/CorrectionId'}
+      responses:
+        '204': {description: Removed}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
+        permission. 404 for an unknown or already removed correction. The site is then asked to revalidate the target
+        page and /corrections/; a failed revalidation does not fail the removal.'
+      x-required-permission: comments:moderate
   /line/webhook:
     post:
       operationId: lineWebhook
@@ -1644,6 +1710,11 @@ components:
   parameters:
     FeedbackId:
       name: feedbackId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    CorrectionId:
+      name: correctionId
       in: path
       required: true
       schema: {type: string, format: uuid}
@@ -1853,6 +1924,73 @@ components:
           type: array
           maxItems: 200
           items: {$ref: '#/components/schemas/FeedbackItem'}
+    Correction:
+      type: object
+      additionalProperties: false
+      description: One entry of the public corrections log (Q2, ADR-0045). Carries no feedback link, reporter or
+        admin.
+      required: [id, targetKind, targetId, path, kind, summary, correctedOn]
+      properties:
+        id: {type: string, format: uuid}
+        targetKind: {$ref: '#/components/schemas/CorrectionTargetKind'}
+        targetId: {type: string, minLength: 1, description: 'The content row''s own id: Paper.id, News.id or
+            NewsEvent.id.'}
+        path:
+          type: [string, 'null']
+          description: The page's path when the correction was written; for display only, the target is the key.
+        kind:
+          type: string
+          enum: [corrected, withdrawn]
+          description: corrected (the text was fixed) or withdrawn (the item was taken down).
+        summary: {type: string, minLength: 1, maxLength: 280}
+        correctedOn: {type: string, format: date, description: Taiwan date of the correction.}
+    CorrectionTargetKind:
+      type: string
+      enum: [paper, news, event]
+    CorrectionPage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Correction'}
+        nextCursor:
+          type: [string, 'null']
+    CorrectionRequest:
+      type: object
+      additionalProperties: false
+      required: [targetKind, targetId, kind, summary]
+      properties:
+        targetKind: {$ref: '#/components/schemas/CorrectionTargetKind'}
+        targetId: {type: string, minLength: 1, maxLength: 200}
+        kind:
+          type: string
+          enum: [corrected, withdrawn]
+        summary: {type: string, minLength: 1, maxLength: 280, description: 'Trimmed; one line, no control
+            characters. Public: it must not carry patient identifiers.'}
+        feedbackId:
+          type: [string, 'null']
+          format: uuid
+          description: The reader's report this answers, if any.
+    CorrectionCreated:
+      type: object
+      additionalProperties: false
+      required: [id, targetKind, targetId, path, kind, summary, correctedOn, feedbackId, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        targetKind: {$ref: '#/components/schemas/CorrectionTargetKind'}
+        targetId: {type: string, minLength: 1}
+        path: {type: [string, 'null']}
+        kind:
+          type: string
+          enum: [corrected, withdrawn]
+        summary: {type: string, minLength: 1, maxLength: 280}
+        correctedOn: {type: string, format: date}
+        feedbackId:
+          type: [string, 'null']
+          format: uuid
+        createdAt: {type: string, format: date-time}
     TopicKey:
       type: string
       enum: [mCRC-BRAF-V600E, mCRC-KRAS-G12C, mCRC-MSI-H, mCRC-HER2, mCRC-RAS-wt, generic-CRS, robotic-surgery]
@@ -2006,6 +2144,10 @@ components:
           type: array
           uniqueItems: true
           items: {type: string, pattern: '^[a-z0-9][a-z0-9-]*$'}
+        corrections:
+          type: array
+          description: This item's corrections, newest first (Q2). Present on the single-item endpoints only.
+          items: {$ref: '#/components/schemas/Correction'}
     PaperSummary:
       type: object
       additionalProperties: false
@@ -2152,6 +2294,10 @@ components:
           type: array
           items: {$ref: '#/components/schemas/NewsSection'}
         review: {$ref: '#/components/schemas/NewsReview'}
+        corrections:
+          type: array
+          description: This item's corrections, newest first (Q2). Present on the single-item endpoints only.
+          items: {$ref: '#/components/schemas/Correction'}
     NewsEventCategory:
       type: string
       enum: [regulatory, guideline, trial, society, device, safety, clinical]
@@ -2233,6 +2379,10 @@ components:
         sources:
           type: array
           items: {$ref: '#/components/schemas/NewsEventSource'}
+        corrections:
+          type: array
+          description: This item's corrections, newest first (Q2). Present on the single-item endpoints only.
+          items: {$ref: '#/components/schemas/Correction'}
     RegulatoryRow:
       type: object
       additionalProperties: false

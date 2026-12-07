@@ -77,6 +77,11 @@ class Settings(BaseSettings):
     # Messages per Taiwan day mailed to the maintainers the moment they arrive; the rest wait for the 07:30 email. Resend
     # sends at most 100 emails a day on our plan, sign-in links included, so a flood must not use them up.
     feedback_instant_limit: int = Field(default=10, ge=0)
+    # The site's on-demand revalidation route (K3 #253), called after a correction is written or removed (Q2 #397), as
+    # https://guthub.tw/api/revalidate/, and its shared Bearer secret (Secret Manager revalidate-secret, the web's
+    # GUTHUB_REVALIDATE_SECRET). Either unset: no call is made, and pages pick the change up within their cache TTL.
+    revalidate_url: str | None = None
+    revalidate_secret: SecretStr | None = None
 
     @model_validator(mode="after")
     def deployed_environments_need_a_database(self) -> Self:
