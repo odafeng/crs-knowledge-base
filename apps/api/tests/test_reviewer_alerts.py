@@ -9,20 +9,37 @@ import logging
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
+from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import SecretStr
 
 from guthub_api import maintenance, reviewer_alerts
 from guthub_api.db import get_conn
 from guthub_api.main import API_PREFIX, create_app
-from guthub_api.reviewer_alerts import ALERT, FAIL, THRESHOLD, WINDOW, due, render, source_key
+from guthub_api.reviewer_alerts import (
+    ALERT,
+    BUMP,
+    FAIL,
+    KEEP_SOURCES,
+    PRUNE,
+    THRESHOLD,
+    TRACKED,
+    WINDOW,
+    due,
+    record_failure,
+    render,
+    source_key,
+)
 from guthub_api.settings import Settings
 from guthub_api.surgeon_reviewer import QUEUE, ROUTE
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 QUEUE_URL = f"{API_PREFIX}{ROUTE}"
 CONFIGURED = "cfg-Lq8Zr3Wt6Yb1Nm4Vx7Kc0Hs5Df2Gj9Pa"
@@ -53,20 +70,35 @@ class FakeConn:
 
     def execute(self, statement: str, params: Any = None) -> "FakeCursor":
         self.store.params.append(params)
+        sources = self.store.sources
+        if statement == BUMP:
+            if params["source"] not in sources:
+                return FakeCursor(None)
+            return self.fail(params)
+        if statement == PRUNE:
+            stale = sorted((recent[-1], s) for s, (recent, _) in sources.items() if recent[-1] < params["cutoff"])
+            for _, source in stale[: params["limit"]]:
+                del sources[source]
+            return FakeCursor(None)
+        if statement == TRACKED:
+            return FakeCursor({"n": min(len(sources), params["cap"])})
         if statement == FAIL:
-            recent, failures = self.store.sources.get(params["source"], ([], 0))
-            recent, failures = [*recent, params["now"]][-5:], failures + 1
-            self.store.sources[params["source"]] = (recent, failures)
-            return FakeCursor({"recent": recent, "failures": failures})
+            return self.fail(params)
         if statement == ALERT:
             key = (params["source"], params["day"])
             inserted = key not in self.store.alerts
             self.store.alerts[key] = max(self.store.alerts.get(key, 0), params["failures"])
             return FakeCursor({"inserted": inserted})
         if statement.startswith("delete from app.reviewer_auth_failures"):
-            self.store.sources.pop(params[0], None)
+            sources.pop(params[0], None)
             return FakeCursor(None)
         raise AssertionError(statement)
+
+    def fail(self, params: dict[str, Any]) -> "FakeCursor":
+        recent, failures = self.store.sources.get(params["source"], ([], 0))
+        recent, failures = [*recent, params["now"]][-5:], failures + 1
+        self.store.sources[params["source"]] = (recent, failures)
+        return FakeCursor({"recent": recent, "failures": failures})
 
 
 class FakeCursor:
@@ -78,14 +110,24 @@ class FakeCursor:
 
 
 class FakePool:
-    def __init__(self, error: Exception | None = None) -> None:
+    """The shared pool as recording sees it: how many connections are idle, how many requests wait for one, and what
+    a checkout gets. `timeouts` records the timeout of every checkout."""
+
+    def __init__(self, error: Exception | None = None, available: int = 1, waiting: int = 0) -> None:
         self.store = Store()
         self.error = error
+        self.available = available
+        self.waiting = waiting
         self.used = 0
+        self.timeouts: list[float | None] = []
+
+    def get_stats(self) -> dict[str, int]:
+        return {"pool_available": self.available, "requests_waiting": self.waiting}
 
     @contextmanager
     def connection(self, timeout: float | None = None) -> Iterator[FakeConn]:
         self.used += 1
+        self.timeouts.append(timeout)
         if self.error is not None:
             raise self.error
         yield FakeConn(self.store)
@@ -108,7 +150,7 @@ class Rows:
         return []
 
 
-def make_client(pool: FakePool | None, token: str | None = CONFIGURED) -> TestClient:
+def make_client(pool: FakePool | ConnectionPool[Any] | None, token: str | None = CONFIGURED) -> TestClient:
     app = create_app(
         Settings(environment="test", surgeon_roster_url=None, reviewer_token=SecretStr(token) if token else None)
     )
@@ -129,6 +171,16 @@ def read(client: TestClient, address: str = ADDRESS) -> int:
 
 def logged(caplog: pytest.LogCaptureFixture) -> str:
     return caplog.text + "".join(repr(vars(r)) for r in caplog.records)
+
+
+def lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "guthub_api.reviewer_alerts"]
+
+
+@pytest.fixture(autouse=True)
+def fresh_skips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts with no skips counted and the skip log not yet written."""
+    monkeypatch.setattr(reviewer_alerts, "_skips", reviewer_alerts._Skips())
 
 
 # --- the rule ---------------------------------------------------------------------------------------------------------
@@ -262,7 +314,9 @@ def test_neither_token_nor_any_header_or_address_reaches_the_store_or_the_logs(
     for value in (PRESENTED, CONFIGURED, AGENT, ADDRESS, "10.9.9.9", "Scanner"):
         assert value not in stored
         assert value not in text
-        assert value.encode() not in b"".join(p["source"] for p in pool.store.params if isinstance(p, dict))
+        assert value.encode() not in b"".join(
+            p["source"] for p in pool.store.params if isinstance(p, dict) and "source" in p
+        )
     # Only these parameters ever reach the database.
     assert {key for p in pool.store.params if isinstance(p, dict) for key in p} <= {
         "source",
@@ -271,6 +325,9 @@ def test_neither_token_nor_any_header_or_address_reaches_the_store_or_the_logs(
         "failures",
         "first",
         "last",
+        "cutoff",
+        "limit",
+        "cap",
     }
 
 
@@ -295,6 +352,176 @@ def test_a_reset_failure_does_not_change_the_200(caplog: pytest.LogCaptureFixtur
     assert read(make_client(FakePool(psycopg.OperationalError("down")))) == 200
     [line] = [r.getMessage() for r in caplog.records if r.name == "guthub_api.reviewer_alerts"]
     assert line == "reviewer 401 count not recorded status=200 error=OperationalError"
+
+
+# --- never waiting on the shared pool ---------------------------------------------------------------------------------
+
+
+SKIPPED = "reviewer 401 recording skipped busy_401={} busy_200={} at_cap={}"
+
+
+@pytest.mark.parametrize(("available", "waiting"), [(0, 0), (1, 1), (3, 2)])
+def test_a_401_is_not_recorded_while_no_connection_is_idle_or_a_request_waits(
+    caplog: pytest.LogCaptureFixture, available: int, waiting: int
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    plain = make_client(None).get(QUEUE_URL, headers={"Authorization": f"Bearer {PRESENTED}"})
+    pool = FakePool(available=available, waiting=waiting)
+    busy = make_client(pool).get(QUEUE_URL, headers={"Authorization": f"Bearer {PRESENTED}"})
+    assert busy.status_code == plain.status_code == 401
+    assert busy.headers["WWW-Authenticate"] == "Bearer"
+    assert busy.json()["error"] | {"requestId": None} == plain.json()["error"] | {"requestId": None}
+    assert pool.used == 0  # never asked the pool, so never waited on it
+    assert lines(caplog) == [SKIPPED.format(1, 0, 0)]
+
+
+def test_an_accepted_token_does_not_wait_either(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    pool = FakePool(available=0)
+    assert read(make_client(pool)) == 200
+    assert pool.used == 0
+    assert lines(caplog) == [SKIPPED.format(0, 1, 0)]
+
+
+def test_a_checkout_waits_at_most_the_race_timeout() -> None:
+    pool = FakePool()
+    client = make_client(pool)
+    guess(client)
+    read(client)
+    assert pool.timeouts == [reviewer_alerts.RACE_TIMEOUT] * 2
+    assert reviewer_alerts.RACE_TIMEOUT <= 0.01
+
+
+def test_only_one_recording_runs_at_a_time_and_the_rest_skip(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    pool = FakePool()
+    client = make_client(pool)
+    assert reviewer_alerts.RECORDERS == 1
+    assert reviewer_alerts._recorders.acquire(blocking=False)  # another request's recording is running
+    try:
+        assert guess(client) == 401
+        assert read(client) == 200
+    finally:
+        reviewer_alerts._recorders.release()
+    assert pool.used == 0
+    assert lines(caplog) == [SKIPPED.format(1, 0, 0)]  # the second skip waits for the next line
+    assert guess(client) == 401
+    assert pool.used == 1  # released: the next one records
+
+
+def test_losing_the_idle_connection_to_another_thread_is_a_skip_not_an_error(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    assert guess(make_client(FakePool(PoolTimeout("couldn't get a connection after 0.01 sec")))) == 401
+    assert lines(caplog) == [SKIPPED.format(1, 0, 0)]
+
+
+def test_skips_are_logged_as_counts_at_most_once_a_minute(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    clock = [1000.0]
+    monkeypatch.setattr(reviewer_alerts, "monotonic", lambda: clock[0])
+    client = make_client(FakePool(available=0))
+    for _ in range(50):
+        guess(client, address="2001:db8:77::1")
+    read(client)
+    assert lines(caplog) == [SKIPPED.format(1, 0, 0)]
+    clock[0] += 59
+    guess(client)
+    assert len(lines(caplog)) == 1
+    clock[0] += 1
+    guess(client)
+    assert lines(caplog) == [SKIPPED.format(1, 0, 0), SKIPPED.format(51, 1, 0)]
+    text = logged(caplog)
+    for value in (PRESENTED, CONFIGURED, AGENT, ADDRESS, "2001:db8", "10.9.9.9"):
+        assert value not in text
+
+
+def test_a_real_pool_without_an_idle_connection_answers_at_once(caplog: pytest.LogCaptureFixture) -> None:
+    """The installed psycopg_pool: its stats carry the two numbers read, and a pool with nothing idle is never asked
+    (asked, this closed pool would raise PoolClosed, logged as a recording error)."""
+    caplog.set_level(logging.DEBUG)
+    pool: ConnectionPool[Any] = ConnectionPool("postgresql://127.0.0.1:1/none", open=False)
+    assert {"pool_available", "requests_waiting"} <= set(pool.get_stats())
+    assert guess(make_client(pool)) == 401
+    assert lines(caplog) == [SKIPPED.format(1, 0, 0)]
+
+
+def test_the_reset_runs_before_the_queue_read_takes_its_connection() -> None:
+    """So a pool with one idle connection lends it to the reset first, instead of looking busy."""
+    order: list[str] = []
+    pool = FakePool()
+    client = make_client(pool)
+
+    def queue_conn() -> Iterator[QueueConn]:
+        order.append("queue read")
+        yield QueueConn()
+
+    original = pool.connection
+
+    @contextmanager
+    def connection(timeout: float | None = None) -> Iterator[FakeConn]:
+        order.append("reset")
+        with original(timeout) as conn:
+            yield conn
+
+    pool.connection = connection  # pyright: ignore[reportAttributeAccessIssue]
+    cast("FastAPI", client.app).dependency_overrides[get_conn] = queue_conn
+    assert read(client) == 200
+    assert order == ["reset", "queue read"]
+
+
+# --- the bounded counter table ----------------------------------------------------------------------------------------
+
+
+def test_at_the_cap_a_new_source_is_not_tracked_and_tracked_sources_keep_counting(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 3)
+    pool = FakePool()
+    client = make_client(pool)
+    for n in range(3):
+        assert guess(client, address=f"198.51.100.{n}") == 401
+    assert guess(client, address="2001:db8:ffff::1") == 401  # a fourth source: not tracked
+    assert len(pool.store.sources) == 3
+    assert lines(caplog) == [SKIPPED.format(0, 0, 1)]
+    for _ in range(4):
+        assert guess(client, address="198.51.100.0") == 401
+    assert len(pool.store.alerts) == 1  # a tracked source still reaches its alert at the cap
+
+
+def test_record_failure_returns_none_for_an_untracked_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 1)
+    conn: Any = FakeConn(Store())
+    assert record_failure(conn, b"a" * 32, T0) == (1, False)
+    assert record_failure(conn, b"b" * 32, T0) is None
+    assert record_failure(conn, b"a" * 32, T0) == (2, False)
+
+
+def test_stale_rows_are_pruned_on_write_without_the_daily_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "PRUNE_BATCH", 2)
+    store = Store()
+    conn: Any = FakeConn(store)
+    stale = [bytes([n]) * 32 for n in range(3)]
+    for n, source in enumerate(stale):  # untouched for a day and 3, 2 and 1 hours
+        store.sources[source] = ([T0 - KEEP_SOURCES - timedelta(hours=3 - n)], 1)
+    fresh = b"f" * 32
+    store.sources[fresh] = ([T0 - timedelta(hours=1)], 1)
+    record_failure(conn, fresh, T0)  # a tracked source: nothing pruned
+    assert len(store.sources) == 4
+    record_failure(conn, b"n" * 32, T0)  # a new source: the two oldest stale rows go, a bounded batch
+    assert set(store.sources) == {stale[2], fresh, b"n" * 32}
+
+
+def test_at_the_cap_stale_rows_make_room_for_a_new_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 2)
+    store = Store()
+    conn: Any = FakeConn(store)
+    record_failure(conn, b"o" * 32, T0 - timedelta(days=2))
+    record_failure(conn, b"f" * 32, T0)
+    assert record_failure(conn, b"n" * 32, T0) == (1, False)
+    assert set(store.sources) == {b"f" * 32, b"n" * 32}
 
 
 # --- the mail ---------------------------------------------------------------------------------------------------------

@@ -12,7 +12,15 @@ The rule: an alert is due when a source's last five 401s, with no accepted token
 so its count starts again. Each source is alerted at most once per Taiwan day (app.reviewer_auth_alerts).
 
 Recording happens in the request, after the 401 is decided and without changing it: a database error is logged by
-its exception type only, and the 401 goes out as before. The API does not send the mail. The daily comment-digest job
+its exception type only, and the 401 goes out as before. It never waits for the shared connection pool (db.py, at
+most 10): it records only while no other recording runs in the process (RECORDERS) and the pool has an idle connection
+with no request waiting for one, and otherwise skips. The one wait left is RACE_TIMEOUT, when another thread takes that
+idle connection between the check and the checkout. An accepted token's reset is skipped the same way. Skips are
+counted and logged as numbers only, at most once a minute (SKIP_LOG_EVERY).
+
+The counter table is bounded on write: a new source is tracked only while fewer than MAX_SOURCES are, so a flood of
+sources (many IPv6 /64s) cannot grow it without end, and sources already tracked keep counting. Before a new source
+is added, up to PRUNE_BATCH rows untouched for a day are deleted, so stale rows go without the daily job. The API does not send the mail. The daily comment-digest job
 (maintenance.py) mails every alert not mailed yet to the admin accounts, at most one mail per Taiwan day, with the
 stored-payload pattern of the Newsroom alerts (app.newsroom_alert_mail, alert id reviewer_auth_failures): the mail is
 stored before it is sent and every retry sends that payload. So the alert is not immediate; it comes with the 07:30
@@ -25,13 +33,17 @@ import hashlib
 import hmac
 import html
 import logging
+import threading
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import psycopg
 from fastapi import Request
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import PoolTimeout
 
 from guthub_api.daily import TAIPEI
 from guthub_api.db import Conn
@@ -52,7 +64,11 @@ KEEP_SOURCES = timedelta(days=1)  # a source untouched this long has no streak l
 KEEP_ALERTS = timedelta(days=30)
 RETRY_DAYS = 7  # an unsent mail is retried as stored for this many days
 LISTED = 20  # sources listed in one mail; the rest are counted
-POOL_TIMEOUT = 2.0  # seconds a 401 waits for a connection to record itself
+RECORDERS = 1  # recordings at once per process, so they never hold more than this many of the pool's connections
+RACE_TIMEOUT = 0.01  # seconds, only if another thread takes the idle connection between the check and the checkout
+SKIP_LOG_EVERY = 60.0  # seconds between two log lines counting skipped recordings
+MAX_SOURCES = 1000  # sources tracked at once; a new source beyond this is not tracked
+PRUNE_BATCH = 100  # stale rows deleted at most, each time a new source is added
 CONTEXT = b"guthub/reviewer-401-source/v1"
 
 
@@ -77,8 +93,25 @@ def due(recent: list[datetime]) -> bool:
     return len(last) == THRESHOLD and max(last) - min(last) <= WINDOW
 
 
-# One statement, so 401s from the same source on different instances cannot lose each other: the row keeps the times
-# of the last five.
+# A source already tracked: one statement, so 401s from it on different instances cannot lose each other. The row
+# keeps the times of the last five.
+BUMP = (
+    "update app.reviewer_auth_failures as f set"
+    " recent = (array_append(f.recent, %(now)s::timestamptz))[greatest(1, cardinality(f.recent) - 3):],"
+    " failures = f.failures + 1, updated_at = %(now)s"
+    " where f.source_hash = %(source)s"
+    " returning recent, failures"
+)
+# Before a new source: a bounded batch of rows untouched for a day, oldest first, through the updated_at index. Rows
+# another recording has locked are skipped, never waited for.
+PRUNE = (
+    "delete from app.reviewer_auth_failures where source_hash in ("
+    " select source_hash from app.reviewer_auth_failures where updated_at < %(cutoff)s"
+    " order by updated_at limit %(limit)s for update skip locked)"
+)
+# Whether MAX_SOURCES are tracked: reads at most that many rows, never the whole table.
+TRACKED = "select count(*) as n from (select 1 from app.reviewer_auth_failures limit %(cap)s) as t"
+# A new source, or one another instance added since BUMP: the upsert keeps both 401s.
 FAIL = (
     "insert into app.reviewer_auth_failures as f (source_hash, recent, failures, updated_at)"
     " values (%(source)s, array[%(now)s::timestamptz], 1, %(now)s)"
@@ -96,11 +129,18 @@ ALERT = (
 )
 
 
-def record_failure(conn: Conn, source: bytes, now: datetime) -> tuple[int, bool]:
-    """Count one 401 from `source` at `now`. Returns its consecutive 401s and whether this one made the day's alert."""
+def record_failure(conn: Conn, source: bytes, now: datetime) -> tuple[int, bool] | None:
+    """Count one 401 from `source` at `now`. Returns its consecutive 401s and whether this one made the day's alert, or
+    None when `source` is new and MAX_SOURCES are tracked already, so it is not tracked."""
     with conn.transaction():
-        row = conn.execute(FAIL, {"source": source, "now": now}).fetchone()
-        assert row is not None
+        row = conn.execute(BUMP, {"source": source, "now": now}).fetchone()
+        if row is None:
+            conn.execute(PRUNE, {"cutoff": now - KEEP_SOURCES, "limit": PRUNE_BATCH})
+            tracked = conn.execute(TRACKED, {"cap": MAX_SOURCES}).fetchone()
+            if tracked is not None and tracked["n"] >= MAX_SOURCES:
+                return None
+            row = conn.execute(FAIL, {"source": source, "now": now}).fetchone()
+            assert row is not None
         recent: list[datetime] = row["recent"]
         if not due(recent):
             return row["failures"], False
@@ -123,23 +163,74 @@ def record_success(conn: Conn, source: bytes) -> None:
     conn.execute("delete from app.reviewer_auth_failures where source_hash = %s", (source,))
 
 
+class _Skips:
+    """Recordings skipped since the last log line, logged at most once every SKIP_LOG_EVERY seconds: counts only, so a
+    flood cannot flood the log."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.counts: Counter[str] = Counter()
+        self.logged_at: float | None = None
+
+    def add(self, reason: str) -> None:
+        with self.lock:
+            self.counts[reason] += 1
+            now = monotonic()
+            if self.logged_at is not None and now - self.logged_at < SKIP_LOG_EVERY:
+                return
+            counts, self.counts, self.logged_at = self.counts, Counter(), now
+        logger.warning(
+            "reviewer 401 recording skipped busy_401=%d busy_200=%d at_cap=%d",
+            counts["busy_401"],
+            counts["busy_200"],
+            counts["at_cap"],
+        )
+
+
+_skips = _Skips()
+_recorders = threading.BoundedSemaphore(RECORDERS)
+
+
+def _idle(pool: "ConnectionPool[Conn]") -> bool:
+    """Whether the pool can lend a connection right now without anyone waiting for it."""
+    stats = pool.get_stats()
+    return stats.get("pool_available", 0) > 0 and stats.get("requests_waiting", 0) == 0
+
+
 def _record(request: Request, status: int) -> None:
     pool: ConnectionPool[Conn] | None = request.app.state.pool
     token = request.app.state.settings.reviewer_token
     if pool is None or token is None:
         return
+    busy = f"busy_{status}"
+    if not _recorders.acquire(blocking=False):
+        _skips.add(busy)
+        return
     try:
+        if not _idle(pool):
+            _skips.add(busy)
+            return
         source = source_hash(source_key(token.get_secret_value().strip()), request)
-        with pool.connection(timeout=POOL_TIMEOUT) as conn:
-            if status != 401:
-                record_success(conn, source)
-                return
-            failures, alerted = record_failure(conn, source, datetime.now(UTC))
+        try:
+            with pool.connection(timeout=RACE_TIMEOUT) as conn:
+                if status != 401:
+                    record_success(conn, source)
+                    return
+                counted = record_failure(conn, source, datetime.now(UTC))
+        except PoolTimeout:  # the idle connection went to another thread first
+            _skips.add(busy)
+            return
+        if counted is None:
+            _skips.add("at_cap")
+            return
+        failures, alerted = counted
         if alerted:
             logger.warning("reviewer 401 alert due source=%s failures=%d", prefix(source), failures)
     except Exception as error:
         # Never the request or the token: the exception's type only. The response is decided already.
         logger.warning("reviewer 401 count not recorded status=%d error=%s", status, type(error).__name__)
+    finally:
+        _recorders.release()
 
 
 def refused(request: Request) -> None:

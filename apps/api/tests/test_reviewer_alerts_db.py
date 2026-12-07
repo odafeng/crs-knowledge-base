@@ -5,13 +5,15 @@ Needs GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1. Mai
 """
 
 import json
+import logging
 import os
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
 import psycopg
@@ -21,12 +23,16 @@ from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 
+from guthub_api import reviewer_alerts
 from guthub_api.db import Conn
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.newsroom_admin import send_newsroom_alerts
-from guthub_api.reviewer_alerts import ALERT_ID, record_failure, record_success, send_reviewer_alerts
+from guthub_api.reviewer_alerts import ALERT_ID, KEEP_SOURCES, record_failure, record_success, send_reviewer_alerts
 from guthub_api.settings import Settings
 from guthub_api.surgeon_reviewer import ROUTE
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
 if not DB_URL:
@@ -111,7 +117,19 @@ def resend() -> Iterator[tuple[str, list[dict[str, Any]], list[int]]]:
 
 
 def fail(api: Conn, source: bytes, *offsets: float, start: datetime = T0) -> list[bool]:
-    return [record_failure(api, source, start + timedelta(minutes=m))[1] for m in offsets]
+    alerted: list[bool] = []
+    for m in offsets:
+        counted = record_failure(api, source, start + timedelta(minutes=m))
+        assert counted is not None
+        alerted.append(counted[1])
+    return alerted
+
+
+def tracked() -> list[tuple[Any, ...]]:
+    with owner() as conn:
+        return conn.execute(
+            "select source_hash, failures from app.reviewer_auth_failures order by source_hash"
+        ).fetchall()
 
 
 def alerts() -> list[tuple[Any, ...]]:
@@ -249,6 +267,110 @@ def test_the_tables_hold_only_hashes_times_and_counts() -> None:
 def test_a_source_must_be_a_32_byte_hash(api: Conn) -> None:
     with pytest.raises(psycopg.errors.CheckViolation):
         record_failure(api, ADDRESS.encode(), T0)
+
+
+# --- the bounded counter table ----------------------------------------------------------------------------------------
+
+
+def test_at_the_cap_a_new_source_is_not_tracked_and_tracked_sources_keep_counting(
+    api: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 3)
+    sources = [bytes([n]) * 32 for n in (1, 2, 3)]
+    for source in sources:
+        fail(api, source, 0)
+    assert record_failure(api, b"\x04" * 32, T0 + timedelta(minutes=1)) is None
+    assert [row[0] for row in tracked()] == sources
+    assert fail(api, sources[0], 1, 2, 3, 4) == [False, False, False, True]
+    assert tracked()[0] == (sources[0], 5)
+    assert [row[0] for row in alerts()] == [sources[0]]
+
+
+def test_stale_rows_are_pruned_on_write_in_a_bounded_batch(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "PRUNE_BATCH", 2)
+    stale = [bytes([n]) * 32 for n in (1, 2, 3)]
+    for n, source in enumerate(stale):  # untouched for a day and 3, 2 and 1 hours
+        fail(api, source, 0, start=T0 - KEEP_SOURCES - timedelta(hours=3 - n))
+    fail(api, A, 0, start=T0 - timedelta(hours=23))
+    fail(api, A, 0)  # a tracked source: nothing pruned
+    assert len(tracked()) == 4
+    fail(api, B, 0)  # a new source: the two oldest stale rows go, without the daily job
+    assert [row[0] for row in tracked()] == [stale[2], A, B]
+
+
+def test_at_the_cap_stale_rows_make_room(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 2)
+    fail(api, b"\x01" * 32, 0, start=T0 - timedelta(days=2))
+    fail(api, A, 0)
+    assert fail(api, B, 0) == [False]
+    assert [row[0] for row in tracked()] == [A, B]
+
+
+def test_the_prune_skips_rows_another_recording_holds(api: Conn) -> None:
+    old = b"\x01" * 32
+    fail(api, old, 0, start=T0 - timedelta(days=2))
+    with owner() as other, other.transaction():
+        other.execute("select 1 from app.reviewer_auth_failures where source_hash = %s for update", (old,))
+        started = time.monotonic()
+        fail(api, B, 0)  # does not wait for the locked row, and leaves it
+        assert time.monotonic() - started < 1
+    assert [row[0] for row in tracked()] == [old, B]
+
+
+# --- never waiting on the shared pool ---------------------------------------------------------------------------------
+
+
+def hold_idle(client: TestClient) -> list[Any]:
+    """Check out every idle connection of the app's pool, as a burst of other requests would."""
+    pool = cast("FastAPI", client.app).state.pool
+    pool.wait(timeout=10)
+    held: list[Any] = []
+    while pool.get_stats()["pool_available"] > 0:
+        held.append(pool.getconn())
+    return held
+
+
+def release(client: TestClient, held: list[Any]) -> None:
+    for conn in held:
+        cast("FastAPI", client.app).state.pool.putconn(conn)
+
+
+def test_a_401_with_no_idle_connection_answers_at_once_and_skips(
+    client: TestClient, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(reviewer_alerts, "_skips", reviewer_alerts._Skips())
+    headers = {"Authorization": f"Bearer {PRESENTED}", "X-Forwarded-For": ADDRESS}
+    held = hold_idle(client)
+    try:
+        started = time.monotonic()
+        response = client.get(QUEUE_URL, headers=headers)
+        assert time.monotonic() - started < 1  # #422 waited up to 2 s here
+        assert response.status_code == 401 and response.headers["WWW-Authenticate"] == "Bearer"
+    finally:
+        release(client, held)
+    assert tracked() == []
+    assert "reviewer 401 recording skipped busy_401=1 busy_200=0 at_cap=0" in caplog.text
+    assert client.get(QUEUE_URL, headers=headers).status_code == 401
+    assert [row[1] for row in tracked()] == [1]  # an idle connection again: recorded
+
+
+def test_an_accepted_token_with_no_idle_connection_skips_the_reset(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "_skips", reviewer_alerts._Skips())
+    for _ in range(3):
+        client.get(QUEUE_URL, headers={"Authorization": f"Bearer {PRESENTED}", "X-Forwarded-For": ADDRESS})
+    accepted = {"Authorization": f"Bearer {CONFIGURED}", "X-Forwarded-For": ADDRESS}
+    held = hold_idle(client)
+    try:
+        # The queue read itself still gets a connection (the pool grows); only the reset is skipped.
+        assert client.get(QUEUE_URL, headers=accepted).status_code == 200
+    finally:
+        release(client, held)
+    assert [row[1] for row in tracked()] == [3]
+    assert client.get(QUEUE_URL, headers=accepted).status_code == 200
+    assert tracked() == []
 
 
 # --- the daily mail ---------------------------------------------------------------------------------------------------
