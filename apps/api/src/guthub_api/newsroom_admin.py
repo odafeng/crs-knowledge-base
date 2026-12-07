@@ -50,7 +50,8 @@ type Admin = Annotated[User, Depends(require_admin)]
 WINDOW = timedelta(hours=24)
 HELD_ROUTES = frozenset({"classification_hold", "gate_hold"})
 ADMIN_PATH = "/admin/newsroom/"
-# The table also stores the reviewer 401 mail (reviewer_alerts.py), which this job neither evaluates nor retries.
+# The table also stores the reviewer 401 mail (reviewer_alerts.py) and the source health mail (source_health.py),
+# which this job neither evaluates nor retries.
 ALERT_IDS = ("inbox_unprocessed", "no_source_items", "no_events_published", "budget_stopped_twice", "gate_failures")
 
 

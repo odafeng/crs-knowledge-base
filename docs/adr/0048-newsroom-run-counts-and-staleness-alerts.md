@@ -3,6 +3,8 @@
 ## Status
 Proposed (2026-12-08). Amends ADR-0034, which removed the admin review page for Newsroom events, and builds on ADR-0031 (run telemetry in `app.news_runs`) and ADR-0038 (direct sources).
 
+- Update 2026-12-08 (ADR-0050): the same morning run also mails per-source freshness and liveness alerts (`source_health`), read from a new view over the summary rows' `sources`, and stored in `app.newsroom_alert_mail` like these alerts.
+
 ## Context
 Newsroom events published on 12/5 and 12/6 (Taipei) did not appear in `/daily-brief` or `/daily-pick` for either day. The daily views filtered on `app.news_events.published_at`, which the pipeline sets to the source's own date (12/3 and 12/4 here), not to the day GutHub published the event. The LINE morning digest (`collect_window`) already used `first_published_at`.
 

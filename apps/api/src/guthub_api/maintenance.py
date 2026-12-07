@@ -21,8 +21,9 @@ how many comments others published the day before on the papers they follow (gut
 GUTHUB_RESEND_API_KEY; --dry-run counts and previews without sending, --sample-to mails one made-up digest to the
 given address instead (to check the key) and touches no reader's data. The same run mails new home-page feedback to
 the admin accounts (guthub_api.feedback, G15 #350) and any Newsroom alert not mailed yet that day
-(guthub_api.newsroom_admin, ADR-0048), and any source that kept getting 401 on the reviewer token route
-(guthub_api.reviewer_alerts, ADR-0022).
+(guthub_api.newsroom_admin, ADR-0048), any source that kept getting 401 on the reviewer token route
+(guthub_api.reviewer_alerts, ADR-0022), and any Newsroom direct source with no new data for longer than expected or
+whose fetch kept failing (guthub_api.source_health, ADR-0050).
 """
 
 import argparse
@@ -42,6 +43,7 @@ from guthub_api.line import Maintainer, broadcast_daily, deliver_weekly, line_da
 from guthub_api.newsroom_admin import send_newsroom_alerts
 from guthub_api.reviewer_alerts import send_reviewer_alerts
 from guthub_api.settings import Settings
+from guthub_api.source_health import send_source_health_alerts
 
 logger = logging.getLogger("guthub_api.maintenance")
 
@@ -140,7 +142,14 @@ def main(argv: list[str] | None = None) -> int:
             result["newsroom"] = send_newsroom_alerts(url, settings.site_origin, api_key)
             # And about a source that kept getting 401 on the reviewer token route (ADR-0022); hash prefixes only.
             result["reviewer"] = send_reviewer_alerts(url, api_key)
-            parts = (result["feedback"]["status"], result["newsroom"]["status"], result["reviewer"]["status"])
+            # And about a direct source gone quiet or failing (ADR-0050); source ids, dates and numbers only.
+            result["source_health"] = send_source_health_alerts(url, api_key)
+            parts = (
+                result["feedback"]["status"],
+                result["newsroom"]["status"],
+                result["reviewer"]["status"],
+                result["source_health"]["status"],
+            )
             if "failed" in parts:
                 result["status"] = "failed"
     elif args.job == "announce-news":
