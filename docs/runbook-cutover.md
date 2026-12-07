@@ -150,10 +150,10 @@ gcloud iam workload-identity-pools providers update-oidc github-oidc --project=g
 
 2026-12-08 05:07（台北）起，Vercel `guthub-prod` 被每日部署上限擋住（"Deployment rate limited — retry in 24 hours"）；在那之前，只改後端、ADR 或 migration 的 `main` push 也會讓兩個 Vercel 專案各建置一次。
 
-- 規則：`vercel.json`（根目錄）與 `apps/web/vercel.json` 的 `ignoreCommand` 呼叫 `apps/web/scripts/vercel-ignore-build.sh`（兩個檔案內容相同，因為 repo 裡看不到 Vercel 專案的 Root Directory 設在哪一層；Vercel 只讀 Root Directory 裡的那一份）。腳本比較同一分支上一次成功部署的 commit（`$VERCEL_GIT_PREVIOUS_SHA`，沒有時用 `HEAD^`）和 `HEAD`，只有下列路徑有變動才建置（exit 1），否則略過（exit 0）：
+- 規則：`apps/web/vercel.json` 的 `ignoreCommand` 呼叫 `apps/web/scripts/vercel-ignore-build.sh`。Vercel bot 在 PR 留言裡的資料顯示，`guthub` 和 `guthub-prod` 的 Root Directory 都是 `apps/web`，所以設定檔放在 `apps/web/vercel.json`；`ignoreCommand` 用 `$(git rev-parse --show-toplevel)` 找腳本。腳本比較同一分支上一次成功部署的 commit（`$VERCEL_GIT_PREVIOUS_SHA`，沒有時用 `HEAD^`）和 `HEAD`，只有下列路徑有變動才建置（exit 1），否則略過（exit 0）：
   - `apps/web/`（含 `package.json`、`package-lock.json`、`.nvmrc`）
   - `contracts/openapi.yaml`、`contracts/taxonomy.json`、`contracts/search-terms.json`（前端產生檔的來源）
-  - `vercel.json`、`apps/web/vercel.json`
+  - `apps/web/vercel.json`
 - 失敗時照樣建置：找不到上一次部署的 SHA（例如淺層 clone 且抓不到），或 `git diff` 出錯，一律建置。
 - `guthub-prod` 原本在 dashboard 就會取消所有預覽部署（PR 分支上的狀態是 "Canceled by Ignored Build Step"）。`ignoreCommand` 會蓋掉 dashboard 的 Ignored Build Step，所以腳本保留這條規則：`VERCEL_PROJECT_NAME=guthub-prod` 且 `VERCEL_ENV=preview` 時略過。測試站 `guthub` 的 PR 預覽照舊，只是也套用上面的路徑規則。
 - 注意：Vercel 文件寫明 Ignored Build Step 取消的建置仍計入部署額度與同時建置數。這個腳本省的是建置時間和排隊，不保證能避開每日部署上限；要確認是否計入，需在額度恢復後看 Vercel 的用量。

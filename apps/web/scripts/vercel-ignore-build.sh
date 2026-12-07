@@ -31,8 +31,8 @@ say() {
 #   contracts/openapi.yaml        source of apps/web/src/lib/api.generated.ts
 #   contracts/taxonomy.json       source of apps/web/src/lib/taxonomy.generated.ts
 #   contracts/search-terms.json   copied into apps/web/src/lib/search-terms.ts
-#   vercel.json, apps/web/vercel.json  this configuration itself
-WATCH_PATHS="apps/web contracts/openapi.yaml contracts/taxonomy.json contracts/search-terms.json vercel.json apps/web/vercel.json"
+#   apps/web/vercel.json            this configuration itself (both projects' Root Directory is apps/web)
+WATCH_PATHS="apps/web contracts/openapi.yaml contracts/taxonomy.json contracts/search-terms.json apps/web/vercel.json"
 
 # 1. guthub-prod: keep skipping preview deployments.
 project="${VERCEL_PROJECT_NAME:-}"
