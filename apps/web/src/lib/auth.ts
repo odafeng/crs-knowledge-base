@@ -1,7 +1,7 @@
 // Sign-in for readers (D1 #67, ADR-0020). The Supabase session lives only in this browser (localStorage); pages are
 // rendered without it, so shared HTML, the CDN and the service worker never hold anyone's identity. The FastAPI
 // service receives the access token as a bearer header and never reads cookies.
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
@@ -14,19 +14,23 @@ export const authEnabled = Boolean(
 export const googleEnabled =
   authEnabled && process.env.NEXT_PUBLIC_AUTH_GOOGLE === "1";
 
-let client: SupabaseClient | null = null;
+let client: Promise<SupabaseClient> | null = null;
 
-export function supabase(): SupabaseClient {
-  if (!authEnabled) throw new Error("Sign-in is not configured");
-  client ??= createClient(SUPABASE_URL!, SUPABASE_KEY!, {
-    auth: {
-      flowType: "pkce",
-      persistSession: true,
-      autoRefreshToken: true,
-      // /auth/callback/ and /auth/confirm/ finish sign-in explicitly; other pages never read tokens from the URL.
-      detectSessionInUrl: false,
-    },
-  });
+/** The Supabase client, loaded on first use: the library is a quarter of a page's script, and most visits never sign in (#402). */
+export function supabase(): Promise<SupabaseClient> {
+  if (!authEnabled)
+    return Promise.reject(new Error("Sign-in is not configured"));
+  client ??= import("@supabase/supabase-js").then(({ createClient }) =>
+    createClient(SUPABASE_URL!, SUPABASE_KEY!, {
+      auth: {
+        flowType: "pkce",
+        persistSession: true,
+        autoRefreshToken: true,
+        // /auth/callback/ and /auth/confirm/ finish sign-in explicitly; other pages never read tokens from the URL.
+        detectSessionInUrl: false,
+      },
+    }),
+  );
   return client;
 }
 

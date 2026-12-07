@@ -61,7 +61,9 @@ export function LoginForm() {
     setStatus({ kind: "sending" });
     rememberNext();
     const address = email.trim();
-    const { error } = await supabase().auth.signInWithOtp({
+    const { error } = await (
+      await supabase()
+    ).auth.signInWithOtp({
       email: address,
       options: {
         emailRedirectTo: `${location.origin}/auth/callback/`,
@@ -80,7 +82,9 @@ export function LoginForm() {
 
   async function google() {
     rememberNext();
-    const { error } = await supabase().auth.signInWithOAuth({
+    const { error } = await (
+      await supabase()
+    ).auth.signInWithOAuth({
       provider: "google",
       options: { redirectTo: `${location.origin}/auth/callback/` },
     });
@@ -194,9 +198,11 @@ export function AuthCallback() {
       const code = params.get("code");
       const { data, error } =
         tokenHash && type && EMAIL_TYPES.has(type)
-          ? await supabase().auth.verifyOtp({ token_hash: tokenHash, type })
+          ? await (
+              await supabase()
+            ).auth.verifyOtp({ token_hash: tokenHash, type })
           : code
-            ? await supabase().auth.exchangeCodeForSession(code)
+            ? await (await supabase()).auth.exchangeCodeForSession(code)
             : { data: { session: null }, error: new Error("missing token") };
       redeeming = false;
       if (error || !data.session) return setFailed(true);
@@ -398,7 +404,7 @@ function GoogleLink() {
 
   useEffect(() => {
     supabase()
-      .auth.getUserIdentities()
+      .then((client) => client.auth.getUserIdentities())
       .then(({ data, error }) => {
         if (error || !data) return setLinked({ kind: "error" });
         const google = data.identities.find((i) => i.provider === "google");
@@ -418,7 +424,9 @@ function GoogleLink() {
     } catch {
       // Storage blocked: the reader lands on the home page afterwards.
     }
-    const { error } = await supabase().auth.linkIdentity({
+    const { error } = await (
+      await supabase()
+    ).auth.linkIdentity({
       provider: "google",
       options: { redirectTo: `${location.origin}/auth/callback/` },
     });
