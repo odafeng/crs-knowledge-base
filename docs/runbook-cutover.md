@@ -55,6 +55,8 @@ gcloud run services update guthub-api --project=$P --region=asia-northeast1 --re
 
 各 job 的開關（`LINE_ENABLED`、`PUSH_ENABLED`、`PAPER_WATCH_ENABLED`、`REGULATORY_WATCH_ENABLED`）與 `WEB_ORIGINS` 都設在 **GitHub environment**（Settings → Environments → `production` 或 `staging`），不要設成 repository 變數，否則兩個環境會一起開。
 
+API 的選用設定同樣放在 GitHub environment，預設全部關閉。打開前，對應的 Secret Manager secret 要先存在，而且 `api-runtime` 讀得到，否則新的 revision 起不來：`IDENTITY_PEPPER_ENABLED=true` 要有 `identity-pepper` 版本 1，`IDENTITY_PEPPER_V2_ENABLED=true` 要有 `identity-pepper-v2` 版本 1（兩者都固定在版本 1，pepper 不在原地輪替，見 ADR-0047），`SURGEON_REVIEWER_TOKEN_ENABLED=true` 要有 `surgeon-reviewer-token`，`REVALIDATE_ENABLED=true` 要有 `revalidate-secret`（這個開關也控制 worker job，所以 `worker-runtime` 和 `api-runtime` 都要能讀）。`SURGEON_AUTO_APPROVE_DAILY_CAP` 填正整數，不填就沿用 API 預設值，填了別的值部署會直接失敗。
+
 第一次部署前，維護者要先做一次（agent 沒有權限改正式環境的 IAM）：
 
 ```sh

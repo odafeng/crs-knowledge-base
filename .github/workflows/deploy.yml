@@ -117,6 +117,11 @@ jobs:
           LINE_WEBHOOK: ${{ vars.LINE_WEBHOOK_ENABLED }}
           AVATARS: ${{ vars.AVATAR_UPLOADS_ENABLED }}
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
+          IDENTITY_PEPPER: ${{ vars.IDENTITY_PEPPER_ENABLED }}
+          IDENTITY_PEPPER_V2: ${{ vars.IDENTITY_PEPPER_V2_ENABLED }}
+          REVIEWER_TOKEN: ${{ vars.SURGEON_REVIEWER_TOKEN_ENABLED }}
+          AUTO_APPROVE_CAP: ${{ vars.SURGEON_AUTO_APPROVE_DAILY_CAP }}
+          REVALIDATE: ${{ vars.REVALIDATE_ENABLED }}
         run: |
           ENV="GUTHUB_ENVIRONMENT=${GUTHUB_ENV_NAME}@GUTHUB_SUPABASE_URL=https://${SUPABASE_REF}.supabase.co@GUTHUB_CORS_ORIGINS=${CORS_ORIGINS}"
           # The admin's review buttons start this job (E6 #159); without it requests wait for the job's next run.
@@ -140,6 +145,25 @@ jobs:
           # Profile pictures (D6 #354): every new picture passes a vision check with the Anthropic key, which api-runtime
           # must be able to read (anthropic-api-key). Without it uploads answer 503 and nothing unchecked is stored.
           [ "$AVATARS" = true ] && SECRETS="$SECRETS,GUTHUB_ANTHROPIC_API_KEY=anthropic-api-key:latest"
+          # Surgeon identity fingerprints (ADR-0047): pinned to version 1, never :latest, because a pepper is never rotated in place.
+          [ "$IDENTITY_PEPPER" = true ] && SECRETS="$SECRETS,GUTHUB_IDENTITY_PEPPER=identity-pepper:1"
+          # The next pepper (ADR-0047) is a separate secret, also pinned, so old and new fingerprints can both be checked.
+          [ "$IDENTITY_PEPPER_V2" = true ] && SECRETS="$SECRETS,GUTHUB_IDENTITY_PEPPER_V2=identity-pepper-v2:1"
+          # Read-only de-identified review queue (ADR-0022): without surgeon-reviewer-token the endpoint answers 404.
+          [ "$REVIEWER_TOKEN" = true ] && SECRETS="$SECRETS,GUTHUB_REVIEWER_TOKEN=surgeon-reviewer-token:latest"
+          # Automatic surgeon approvals per Taiwan day (ADR-0047); unset keeps the API's default.
+          if [ -n "$AUTO_APPROVE_CAP" ]; then
+            if ! [[ "$AUTO_APPROVE_CAP" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::SURGEON_AUTO_APPROVE_DAILY_CAP must be a positive integer"
+              exit 1
+            fi
+            ENV="$ENV@GUTHUB_SURGEON_AUTO_APPROVE_DAILY_CAP=${AUTO_APPROVE_CAP}"
+          fi
+          # Corrections refresh the site at once (Q2 #397); api-runtime must be able to read revalidate-secret.
+          if [ "$REVALIDATE" = true ]; then
+            SECRETS="$SECRETS,GUTHUB_REVALIDATE_SECRET=revalidate-secret:latest"
+            ENV="$ENV@GUTHUB_REVALIDATE_URL=${SITE_ORIGIN%/}/api/revalidate/"
+          fi
           gcloud run deploy guthub-api --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --set-secrets="$SECRETS" \
