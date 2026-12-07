@@ -1,7 +1,8 @@
 """Public read endpoints for papers, news, topics and search (B5 #62, K6 #256).
 
-Reads only the app.public_* views, so withdrawn content never leaves the database. Rich HTML fields are sanitized
-at write time with the allowlist below (import_content.py) and plain-text columns are stored unescaped in PostgreSQL.
+Reads only the app.public_* views and app.corrections_public, so withdrawn content never leaves the database. Rich
+HTML fields are sanitized at write time with the allowlist below (import_content.py) and plain-text columns are stored
+unescaped in PostgreSQL.
 """
 
 import base64
@@ -187,6 +188,33 @@ def _news(row: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+# --- corrections (Q2 #397, ADR-0045) --------------------------------------------------------------------------------
+
+type CorrectionTarget = Literal["paper", "news", "event"]
+
+
+def correction(row: dict[str, Any]) -> dict[str, Any]:
+    """One row of app.corrections_public, the only place public corrections are read from."""
+    return {
+        "id": str(row["id"]),
+        "targetKind": row["target_kind"],
+        "targetId": row["target_id"],
+        "path": row["path"],
+        "kind": row["kind"],
+        "summary": row["summary"],
+        "correctedOn": _iso(row["corrected_on"]),
+    }
+
+
+def _corrections(db: Conn, kind: CorrectionTarget, target_id: str) -> dict[str, list[dict[str, Any]]]:
+    """The item's corrections, newest first, so its page needs no second request."""
+    rows = db.execute(
+        "select * from app.corrections_public where target_kind = %s and target_id = %s order by corrected_on desc, id",
+        (kind, target_id),
+    ).fetchall()
+    return {"corrections": [correction(row) for row in rows]}
+
+
 def _topic(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "key": row["key"],
@@ -245,7 +273,7 @@ def get_paper_by_slug(slug: PaperSlug, db: Db, response: Response) -> dict[str, 
     if row is None:
         raise HTTPException(status_code=404, detail="Paper not found")
     response.headers["Cache-Control"] = PUBLIC_CACHE
-    return _papers(db, [row])[0]
+    return {**_papers(db, [row])[0], **_corrections(db, "paper", row["id"])}
 
 
 @router.get("/papers/{paper_id}")
@@ -254,7 +282,7 @@ def get_paper(paper_id: str, db: Db, response: Response) -> dict[str, Any]:
     if row is None:
         raise HTTPException(status_code=404, detail="Paper not found")
     response.headers["Cache-Control"] = PUBLIC_CACHE
-    return _papers(db, [row])[0]
+    return {**_papers(db, [row])[0], **_corrections(db, "paper", row["id"])}
 
 
 # --- news ----------------------------------------------------------------------------------------------------------
@@ -275,7 +303,7 @@ def get_news(news_id: str, db: Db, response: Response) -> dict[str, Any]:
     if row is None:
         raise HTTPException(status_code=404, detail="News not found")
     response.headers["Cache-Control"] = PUBLIC_CACHE
-    return _news(row)
+    return {**_news(row), **_corrections(db, "news", row["id"])}
 
 
 # --- news events (N6 #291, ADR-0031) -------------------------------------------------------------------------------
@@ -365,7 +393,7 @@ def get_news_event(event_id: NewsEventId, db: Db, response: Response) -> dict[st
     if row is None:
         raise HTTPException(status_code=404, detail="News event not found")
     response.headers["Cache-Control"] = PUBLIC_CACHE
-    return _news_event(row)
+    return {**_news_event(row), **_corrections(db, "event", row["id"])}
 
 
 # --- topics --------------------------------------------------------------------------------------------------------
