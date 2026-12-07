@@ -10,7 +10,9 @@ import os
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, cast
@@ -24,13 +26,14 @@ from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 
 from guthub_api import reviewer_alerts
-from guthub_api.db import Conn
+from guthub_api.db import Conn, open_pool
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.newsroom_admin import send_newsroom_alerts
 from guthub_api.reviewer_alerts import (
     ALERT_ID,
     KEEP_SOURCES,
     _flush,
+    flush_at_shutdown,
     record_failure,
     record_success,
     send_reviewer_alerts,
@@ -235,7 +238,19 @@ def client() -> Iterator[TestClient]:
         reviewer_token=SecretStr(CONFIGURED),
     )
     with TestClient(create_app(settings)) as test_client:
+        # db.py opens the pool without waiting, so its first connection is still being made in the background. A 401
+        # never waits for one and would be skipped as busy: every test starts with the pool's connection idle.
+        cast("FastAPI", test_client.app).state.pool.wait(timeout=10)
         yield test_client
+
+
+def test_the_client_starts_with_the_pools_connection_idle_so_the_first_401_is_recorded(client: TestClient) -> None:
+    stats = cast("FastAPI", client.app).state.pool.get_stats()
+    assert stats["pool_available"] >= 1 and stats.get("requests_waiting", 0) == 0
+    headers = {"Authorization": f"Bearer {PRESENTED}", "X-Forwarded-For": ADDRESS}
+    assert client.get(QUEUE_URL, headers=headers).status_code == 401
+    assert [row[1] for row in tracked()] == [1]
+    assert not reviewer_alerts._skips.pending  # not skipped as busy_401
 
 
 def test_guesses_through_the_route_store_no_token_header_or_address(
@@ -377,7 +392,6 @@ def test_the_eviction_skips_rows_another_recording_holds(api: Conn, monkeypatch:
 def hold_idle(client: TestClient) -> list[Any]:
     """Check out every idle connection of the app's pool, as a burst of other requests would."""
     pool = cast("FastAPI", client.app).state.pool
-    pool.wait(timeout=10)
     held: list[Any] = []
     while pool.get_stats()["pool_available"] > 0:
         held.append(pool.getconn())
@@ -427,6 +441,93 @@ def test_an_accepted_token_with_no_idle_connection_skips_the_reset(
     assert client.get(QUEUE_URL, headers=accepted).status_code == 200
     assert tracked() == []
     assert skips() == [(0, 1, 0)]
+
+
+# --- the skip flush and a row lock ------------------------------------------------------------------------------------
+
+
+@contextmanager
+def skips_row_locked() -> Iterator[None]:
+    """Hold this process's row in app.reviewer_auth_skips, as the daily job's reset does until it commits. Should a
+    flush wait for it regardless, the server ends this session after 10 s: the test fails on its timing, never hangs."""
+    with owner() as other:
+        other.execute("set idle_in_transaction_session_timeout = '10s'")
+        with other.transaction():
+            other.execute(
+                "select 1 from app.reviewer_auth_skips where writer = %s for update", (reviewer_alerts.WRITER,)
+            )
+            yield
+
+
+def lock_timeouts(client: TestClient) -> list[Any]:
+    """The lock_timeout on every idle connection of the app's pool."""
+    held = hold_idle(client)
+    try:
+        return [conn.execute("show lock_timeout").fetchone() for conn in held]
+    finally:
+        release(client, held)
+
+
+def test_a_flush_meeting_a_row_lock_gives_up_in_the_request_and_keeps_the_counts_and_the_401(
+    client: TestClient, api: Conn, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(reviewer_alerts, "WRITER", uuid.uuid4())
+    default = api.execute("show lock_timeout").fetchone()
+    assert default != {"lock_timeout": "10ms"}
+    skip(api, busy_200=1)  # this process's row, saved by an earlier flush
+    reviewer_alerts._skips.add("busy_401")
+    headers = {"Authorization": f"Bearer {PRESENTED}", "X-Forwarded-For": ADDRESS}
+    with skips_row_locked():
+        started = time.monotonic()
+        response = client.get(QUEUE_URL, headers=headers)
+        assert time.monotonic() - started < 1  # 10 ms for the row, not until the job commits
+        assert response.status_code == 401 and response.headers["WWW-Authenticate"] == "Bearer"
+    assert [row[1] for row in tracked()] == [1]  # the 401 committed in its own transaction
+    assert skips() == [(0, 1, 0)]  # the flush rolled back
+    assert reviewer_alerts._skips.pending == Counter(busy_401=1)  # and its counts wait for the next connection
+    assert "reviewer 401 skip counts not saved error=LockNotAvailable" in caplog.text
+    timeouts = lock_timeouts(client)
+    assert timeouts and all(t == default for t in timeouts)  # back in the pool without the 10 ms
+    assert client.get(QUEUE_URL, headers=headers).status_code == 401  # the lock released: saved
+    assert [row[1] for row in tracked()] == [2]
+    assert skips() == [(1, 1, 0)] and not reviewer_alerts._skips.pending
+
+
+def test_the_shutdown_flush_waits_up_to_1s_for_a_locked_row_then_keeps_the_counts(
+    api: Conn, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(reviewer_alerts, "WRITER", uuid.uuid4())
+    default = api.execute("show lock_timeout").fetchone()
+    skip(api, busy_200=1)
+    reviewer_alerts._skips.add("at_cap")
+    pool = open_pool(API_DB_URL)
+    try:
+        pool.wait(timeout=10)
+        with skips_row_locked():
+            started = time.monotonic()
+            flush_at_shutdown(pool)  # never raises
+            waited = time.monotonic() - started
+        assert 0.9 <= waited < 5  # its 1 s, neither the request's 10 ms nor until the job commits
+        assert skips() == [(0, 1, 0)]
+        assert reviewer_alerts._skips.pending == Counter(at_cap=1)
+        assert "reviewer 401 skip counts not saved error=LockNotAvailable" in caplog.text
+        flush_at_shutdown(pool)
+        assert skips() == [(0, 1, 1)] and not reviewer_alerts._skips.pending
+        with pool.connection() as conn:
+            assert conn.execute("show lock_timeout").fetchone() == default
+    finally:
+        pool.close()
+
+
+def test_the_lock_timeout_ends_with_the_flush_transaction(api: Conn) -> None:
+    default = api.execute("show lock_timeout").fetchone()
+    assert default != {"lock_timeout": "10ms"}
+    skip(api, busy_401=1)
+    assert skips() == [(1, 0, 0)]
+    assert api.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    assert api.execute("show lock_timeout").fetchone() == default
 
 
 # --- the daily mail ---------------------------------------------------------------------------------------------------
