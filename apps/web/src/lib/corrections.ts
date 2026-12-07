@@ -19,8 +19,9 @@ export const CORRECTION_TARGET_LABELS: Record<
   event: "事件快訊",
 };
 
-// A site-relative path only: one leading slash, then URL-safe characters. Rules out "//host", "\\", "javascript:".
-const SITE_PATH = /^\/(?![/\\])[A-Za-z0-9._~%/-]*$/;
+// A site-relative path only: one leading slash, then unencoded URL-safe characters and no "//" anywhere. Rules out
+// "//host", "\\", "javascript:", "data:", and percent-encoded tricks like "/%2F%2Fhost" (site paths never need "%").
+const SITE_PATH = /^(?!.*\/\/)\/[A-Za-z0-9._~/-]*$/;
 
 /**
  * Where the log links for a correction, or null. A withdrawn item's page is gone, so it gets no link; nor does a

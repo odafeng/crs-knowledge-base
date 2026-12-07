@@ -50,6 +50,24 @@ describe("correctionHref", () => {
       expect(correctionHref(correction({ path })), path).toBeNull();
     }
   });
+
+  it("does not link a percent-encoded path, a data: URL, or a path with // anywhere", () => {
+    for (const path of [
+      "/%2F%2Fevil.example/",
+      "/%2f%2fevil.example/",
+      "/%5Cevil.example/",
+      "/%5cevil.example/",
+      "/%09//evil.example/",
+      "/papers/%2e%2e/",
+      "data:text/html,<script>alert(1)</script>",
+      "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+      "DATA:text/html,alert(1)",
+      " data:text/html,alert(1)",
+      "/papers//evil.example/",
+    ]) {
+      expect(correctionHref(correction({ path })), path).toBeNull();
+    }
+  });
 });
 
 describe("CorrectionList", () => {
