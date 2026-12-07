@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { safeSitePath, SITE_PATH } from "./safe-href";
+import { safeExternalUrl, safeSitePath, SITE_PATH } from "./safe-href";
 
 describe("safeSitePath", () => {
   it.each(["/news/x/", "/papers/concur/", "/news/events/2026-12-05-abc/"])(
@@ -40,5 +40,39 @@ describe("safeSitePath", () => {
 
   it.each([null, undefined, 42, {}])("rejects the non-string %j", (value) => {
     expect(safeSitePath(value)).toBeNull();
+  });
+});
+
+describe("safeExternalUrl", () => {
+  it.each([
+    "https://www.fda.gov/drugs",
+    "https://info.nhi.gov.tw/INAE5000/INAE5001S01?DurgFileName=9.69",
+    "https://example.org/a%20b?x=1#y",
+  ])("keeps the https URL %s", (url) => {
+    expect(safeExternalUrl(url)).toBe(url);
+  });
+
+  it.each([
+    "http://www.fda.gov/drugs",
+    "javascript:alert(1)",
+    "JavaScript:alert(1)",
+    "vbscript:msgbox(1)",
+    "data:text/html,x",
+    " https://example.org/",
+    "\thttps://example.org/",
+    "\nhttps://example.org/",
+    "https://example.org/\n",
+    "https://exa mple.org/",
+    "https://",
+    "//example.org/",
+    "/news/x/",
+    "HTTPS://example.org/",
+    "",
+  ])("rejects %j", (url) => {
+    expect(safeExternalUrl(url)).toBeNull();
+  });
+
+  it.each([null, undefined, 42, {}])("rejects the non-string %j", (value) => {
+    expect(safeExternalUrl(value)).toBeNull();
   });
 });

@@ -207,7 +207,28 @@ describe("presentation rules mirrored from sitegen", () => {
       ["Pembrolizumab", "2025-06-01", "msi"],
     ]);
     expect(list[0].rule).toBe(pdf);
-    expect(list[1].rule).toBeUndefined();
+    expect(list[1].rule).toBeNull();
+  });
+
+  it("does not link a coverage rule whose source is not a plain https URL", () => {
+    const topic = {
+      key: "x",
+      standardOfCare: [
+        {
+          title: "",
+          regulatory: [
+            {
+              regimen: "R",
+              nhi: "covered",
+              nhiClause: "9.1",
+              nhiEffective: "2026-01-01",
+              sources: ["javascript:alert(1)//DurgFileName=9.1"],
+            },
+          ],
+        },
+      ],
+    } as unknown as Topic;
+    expect(latestCoverage([topic])[0].rule).toBeNull();
   });
 
   it("turns a timeline finding into plain text", () => {
