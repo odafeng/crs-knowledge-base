@@ -1,6 +1,6 @@
 """Identity fingerprints for repeat surgeon applications: what counts as the same person, and what never does."""
 
-from guthub_api.surgeon_identity import fingerprints
+from guthub_api.surgeon_identity import fingerprints, versioned_fingerprints
 
 KEY = "test-key-not-a-secret"
 NAME_HOSPITAL, NAME_DIGITS = 0, 1
@@ -52,3 +52,14 @@ def test_another_key_gives_unrelated_digests() -> None:
     assert set(prints("陳小華", "雲林長庚紀念醫院", "042", key="other")).isdisjoint(
         prints("陳小華", "雲林長庚紀念醫院", "042")
     )
+
+
+def test_each_pepper_version_gives_its_own_digests() -> None:
+    by_version = versioned_fingerprints({1: KEY, 2: "rotated"}, "陳小華", "雲林長庚紀念醫院", "042")
+    assert by_version == {
+        1: prints("陳小華", "雲林長庚紀念醫院", "042"),
+        2: prints("陳小華", "雲林長庚紀念醫院", "042", "rotated"),
+    }
+    # So a digest is only ever meaningful next to the version it was made under.
+    assert set(by_version[1]).isdisjoint(by_version[2])
+    assert versioned_fingerprints({}, "陳小華", "雲林長庚紀念醫院", "042") == {}

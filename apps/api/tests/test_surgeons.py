@@ -51,6 +51,8 @@ def client() -> Iterator[TestClient]:
             database_url=API_DB_URL,  # pyright: ignore[reportArgumentType]
             surgeon_roster_url=None,
             surgeon_auto_approve=True,
+            # Far above what one run grants; the cap has its own tests (test_surgeon_autoapprove_db.py).
+            surgeon_auto_approve_daily_cap=1_000_000,
             identity_pepper=SecretStr(uuid.uuid4().hex),
         )
     )

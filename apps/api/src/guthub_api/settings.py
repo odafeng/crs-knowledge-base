@@ -5,7 +5,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Runtime configuration. Values come from GUTHUB_* environment variables; secrets are never committed."""
+    """Runtime configuration. Values come from GUTHUB_* environment variables; secrets are never committed.
+
+    The identity pepper is never rotated in place: a rotation adds a new version beside the old (identity_pepper_v2).
+    """
 
     model_config = SettingsConfigDict(env_prefix="GUTHUB_", frozen=True)
 
@@ -55,10 +58,24 @@ class Settings(BaseSettings):
     surgeon_roster_url: str | None = "https://www.crs.org.tw/zh-tw/map"
     # Approve at once when the map and a hospital mailbox match. Off until Supabase email confirmations are on: with
     # them off, an email change applies without confirming the new address, so the token's email proves nothing.
+    # Turning it off stops new grants only: provisional members stay members and stay in the spot-check queue.
     surgeon_auto_approve: bool = False
-    # The HMAC key for surgeon identity fingerprints (surgeon_identity.py; Secret Manager identity-pepper, a random
-    # 32-byte value). Never logged. Unset: nobody is granted automatically and no fingerprint is stored.
+    # At most this many automatic (provisional) grants per Asia/Taipei calendar day (surgeon_autoapprove.py), counted
+    # from the audit rows in the database so every instance shares one count; the maintainer's approvals never count.
+    # The rest wait for the maintainer. 0 turns automatic approval off. The variable is
+    # GUTHUB_SURGEON_AUTO_APPROVE_DAILY_CAP (the production variable would be SURGEON_AUTO_APPROVE_DAILY_CAP, but
+    # deploy.yml does not pass it yet, so production runs with this default).
+    surgeon_auto_approve_daily_cap: int = Field(default=5, ge=0)
+    # The HMAC keys for surgeon identity fingerprints (surgeon_identity.py), by version: identity_pepper is version 1
+    # (Secret Manager identity-pepper, a random 32-byte value), identity_pepper_v2 version 2 (identity-pepper-v2).
+    # Never logged. NEVER rotate a pepper in place, neither the env value nor a new version of the same Secret
+    # Manager secret: fingerprints made under the old value stop matching, so every rejected, revoked or earlier
+    # applicant could come back in automatically. To rotate, create the next secret (identity-pepper-v2) and keep the
+    # old one set beside it; new fingerprints use the newest version, and each is compared within its own version.
+    # Stored fingerprints of a version whose pepper is unset stop all automatic grants. Unset entirely: nobody is
+    # granted automatically and no fingerprint is stored (ADR-0047).
     identity_pepper: SecretStr | None = None
+    identity_pepper_v2: SecretStr | None = None
     # Natural-language search (H3 #125): the Voyage AI key (Secret Manager voyage-api-key). Unset: the endpoint
     # answers 503 and the site offers keyword search only.
     voyage_api_key: SecretStr | None = None
@@ -77,6 +94,12 @@ class Settings(BaseSettings):
     # Messages per Taiwan day mailed to the maintainers the moment they arrive; the rest wait for the 07:30 email. Resend
     # sends at most 100 emails a day on our plan, sign-in links included, so a flood must not use them up.
     feedback_instant_limit: int = Field(default=10, ge=0)
+
+    @property
+    def identity_peppers(self) -> dict[int, str]:
+        """The configured identity peppers by version; empty when none is set."""
+        keys = {1: self.identity_pepper, 2: self.identity_pepper_v2}
+        return {version: key.get_secret_value() for version, key in keys.items() if key is not None}
 
     @model_validator(mode="after")
     def deployed_environments_need_a_database(self) -> Self:
