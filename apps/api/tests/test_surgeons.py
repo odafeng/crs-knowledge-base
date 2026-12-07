@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+from guthub_api import surgeons
 from guthub_api.auth import TokenVerifier, User
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.settings import Settings
@@ -557,6 +558,7 @@ def test_a_waiting_application_is_mailed_to_contact_without_its_details(
     app.state.resend_base = resend
 
     assert client.put(ME, headers=bearer(applicant), json=FORM).json()["status"] == "pending"
+    # A waiting application sends the waiting-application mail only.
     [(key, mail)] = Resend.sent
     assert key == f"surgeon-application/{applicant}"
     assert mail["to"] == ["contact@guthub.tw"] and mail["subject"] == "GutHub｜有新的會員申請待審"
@@ -568,10 +570,80 @@ def test_a_waiting_application_is_mailed_to_contact_without_its_details(
     client.put(ME, headers=bearer(applicant), json={**FORM, "hospital": "另一家醫院"})
     assert [k for k, _ in Resend.sent] == [key, key]
 
-    # One granted at once is in the spot-check queue instead, so nothing is mailed.
+    # One granted at once gets the spot-check mail instead, never the waiting-application one.
     approved = client.put(ME, headers=mailed(admin, "chen@cgmh.org.tw"), json=LISTED)
     assert approved.json()["status"] == "provisional"
-    assert len(Resend.sent) == 2
+    assert [k for k, _ in Resend.sent] == [key, key, f"surgeon-provisional/{admin}"]
+
+
+def test_a_provisional_grant_is_mailed_to_contact_without_its_details(
+    client: TestClient,
+    people: tuple[uuid.UUID, uuid.UUID],
+    resend: str,  # noqa: F811
+) -> None:
+    _, applicant = people
+    app = cast("FastAPI", client.app)
+    app.state.settings = app.state.settings.model_copy(
+        update={"resend_api_key": SecretStr("key"), "site_origin": "https://staging.example"}
+    )
+    app.state.resend_base = resend
+
+    applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.json()["status"] == "provisional"
+    [(key, mail)] = Resend.sent
+    assert key == f"surgeon-provisional/{applicant}"
+    assert mail["to"] == ["contact@guthub.tw"] and mail["subject"] == "GutHub｜有臨時會員待抽查"
+    assert (
+        mail["text"] == "R2 已自動核可為臨時會員，正在等你抽查。\n\n到後台抽查：https://staging.example/admin/surgeons/"
+    )
+    for detail in [*LISTED.values(), "chen@cgmh.org.tw", "cgmh.org.tw", str(applicant)]:
+        assert detail not in mail["text"] and detail not in mail["html"]
+
+
+def test_without_a_mail_key_a_provisional_grant_sends_nothing(
+    client: TestClient,
+    people: tuple[uuid.UUID, uuid.UUID],
+    resend: str,  # noqa: F811
+) -> None:
+    _, applicant = people
+    cast("FastAPI", client.app).state.resend_base = resend
+    applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.json()["status"] == "provisional"
+    assert Resend.sent == []
+
+
+@pytest.mark.parametrize("failure", [429, 500, "exception"])
+def test_a_failed_mail_keeps_the_provisional_membership(
+    client: TestClient,
+    people: tuple[uuid.UUID, uuid.UUID],
+    resend: str,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: int | str,
+) -> None:
+    admin, applicant = people
+    app = cast("FastAPI", client.app)
+    app.state.settings = app.state.settings.model_copy(update={"resend_api_key": SecretStr("re_secret_key")})
+    app.state.resend_base = resend
+    if failure == "exception":
+
+        def boom(*_: Any) -> int:
+            raise OSError("unreachable")
+
+        monkeypatch.setattr(surgeons, "_send", boom)
+    else:
+        Resend.status = cast("int", failure)
+
+    with caplog.at_level(logging.WARNING, logger="guthub_api.surgeons"):
+        applied = client.put(ME, headers=mailed(applicant, "chen@cgmh.org.tw"), json=LISTED)
+    assert applied.status_code == 202 and applied.json()["status"] == "provisional"
+    assert status(client, applicant)["status"] == "provisional"
+    assert client.get(f"{API_PREFIX}/_test/forum", headers=bearer(applicant)).status_code == 200
+    assert sql("select provisional from app.surgeon_applications where account_id = %s", applicant) == [(True,)]
+    assert [m["accountId"] for m in provisional_queue(client, admin)] == [str(applicant)]
+    logged = caplog.text + "".join(repr(vars(r)) for r in caplog.records)
+    for secret in ["re_secret_key", "R2", "陳小華", "chen@cgmh.org.tw", "contact@guthub.tw"]:
+        assert secret not in logged
 
 
 def test_a_failed_mail_leaves_the_application_waiting(
