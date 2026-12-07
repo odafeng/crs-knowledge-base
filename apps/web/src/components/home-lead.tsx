@@ -1,0 +1,144 @@
+import Link from "next/link";
+import { NewsFigure } from "@/components/news-figure";
+import { AiChip, Icon, Phrases } from "@/components/reading";
+import type { Lead } from "@/lib/lead";
+import {
+  newsPath,
+  plateKicker,
+  topicPath,
+  type Paper,
+  type Topic,
+} from "@/lib/site";
+
+const longDate = (iso: string) => {
+  const [year, month, day] = iso.split("-").map(Number);
+  return `${year} 年 ${month} 月 ${day} 日`;
+};
+
+/** The home page's top story: the daily pick, with the figures card when it is a paper press release. */
+export function HomeLead({
+  lead,
+  papers,
+  topics,
+  lastUpdated,
+  weekSummary,
+}: {
+  lead: Lead;
+  papers: readonly Paper[];
+  topics: readonly Topic[];
+  lastUpdated: string;
+  weekSummary: string;
+}) {
+  return (
+    <section className="lead on-field" aria-labelledby="lead-title">
+      <svg
+        className="lead__motif"
+        viewBox="0 0 800 60"
+        preserveAspectRatio="none"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        aria-hidden="true"
+      >
+        <path d="M0 8h120v8h90v7h140v9h110v6h150v8h190" />
+        <path d="M0 8h70v14h80v12h110v10h140v8h400" />
+      </svg>
+      <div className="container">
+        <p className="lead__dateline">
+          <time dateTime={lastUpdated}>{longDate(lastUpdated)}</time>
+          <span>{weekSummary}</span>
+        </p>
+        {lead.type === "press" ? (
+          <PressLead item={lead.item} papers={papers} topics={topics} />
+        ) : (
+          <div className="lead__grid lead__grid--text">
+            <div>
+              <p className="eyebrow">
+                <span className="eyebrow__flag">頭條</span>
+                <span>{lead.label}</span>
+                <time dateTime={lead.date}>{lead.date}</time>
+              </p>
+              <h2 className="lead__headline" id="lead-title">
+                <Link href={lead.url}>{lead.title}</Link>
+              </h2>
+              <p className="lead__dek">{lead.conclusion}</p>
+              <div className="lead__actions">
+                <Link className="btn btn--primary" href={lead.url}>
+                  {lead.label === "文獻" ? "讀這篇文獻" : "讀這則消息"}
+                  <Icon name="arrow" />
+                </Link>
+                {lead.event && <AiChip label="AI 快訊" />}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function PressLead({
+  item,
+  papers,
+  topics,
+}: {
+  item: Extract<Lead, { type: "press" }>["item"];
+  papers: readonly Paper[];
+  topics: readonly Topic[];
+}) {
+  const paper = papers.find((p) => p.id === item.paperId);
+  const topic = paper && topics.find((t) => t.key === paper.topic);
+  return (
+    <div
+      className={
+        item.figures.length > 0 ? "lead__grid" : "lead__grid lead__grid--plate"
+      }
+    >
+      <div>
+        <p className="eyebrow">
+          <span className="eyebrow__flag">頭條</span>
+          {topic && (
+            <Link className="eyebrow__topic" href={topicPath(topic)}>
+              {topic.label}
+            </Link>
+          )}
+          <time dateTime={item.publishedAt}>{item.publishedAt}</time>
+          {paper && (
+            <span>
+              {paper.journal} {paper.year}
+            </span>
+          )}
+        </p>
+        <h2 className="lead__headline" id="lead-title">
+          <Link href={newsPath(item)}>
+            <Phrases item={item} />
+          </Link>
+        </h2>
+        <p className="lead__dek">{item.dek}</p>
+        <div className="lead__actions">
+          <Link className="btn btn--primary" href={newsPath(item)}>
+            讀這則消息
+            <Icon name="arrow" />
+          </Link>
+          <AiChip label="AI 新聞稿" />
+        </div>
+      </div>
+      {item.figures.length > 0 ? (
+        <NewsFigure item={item} />
+      ) : (
+        <div className="lead__plate">
+          <span className="lead__plate-kicker">
+            {plateKicker(item.key.value)}
+          </span>
+          <p className="lead__plate-value num">
+            {item.key.value}
+            {item.key.unit && (
+              <span className="stat__unit">{item.key.unit}</span>
+            )}
+          </p>
+          <p className="lead__plate-label">{item.key.label}</p>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -311,6 +311,10 @@ body {
   .lead__grid--plate {
     grid-template-columns: minmax(0, 8fr) minmax(16rem, 4fr);
   }
+  /* Daily-pick lead without a figure: text only, no empty second column */
+  .lead__grid--text {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Home body */
