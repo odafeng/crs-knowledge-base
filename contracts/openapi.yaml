@@ -2708,7 +2708,7 @@ components:
               conclusion: {type: string, description: An entry's existing bottom line.}
               url:
                 type: string
-                pattern: '^(?!.*//)/[A-Za-z0-9._~/-]*$'
+                pattern: '^(?!.*//)(?!.*\n)/[A-Za-z0-9._~/-]*$'
                 description: Path on the site; the web client's SITE_PATH check (apps/web/src/lib/safe-href.ts) uses the same pattern.
               date: {type: string, format: date}
               display_title:
