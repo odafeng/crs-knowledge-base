@@ -678,6 +678,10 @@ def write_news_for_new(published: list[dict[str, Any]], today: str | None = None
         print(f"  [News] {json.dumps(report, ensure_ascii=False)}")
     except Exception as exc:  # news is optional; the papers are already published
         print(f"  [News] not written: {exc}")
+        return
+    from display_title import fill_new  # never fatal: it reports its own failure
+
+    fill_new("news", [w["id"] for w in report["written"]])
 
 
 def main(argv: list[str] | None = None) -> int:
