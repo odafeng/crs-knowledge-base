@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" xml:base="http://www.fda.gov/">
+  <channel>
+    <title>FDA Press Releases RSS Feed</title>
+    <link>http://www.fda.gov/</link>
+    <description/>
+    <language>en</language>
+<item>
+  <title>FDA Approval Delivers a New Treatment Option for Adults with Rare Brain Cancer  </title>
+  <link>http://www.fda.gov/news-events/press-announcements/fda-approval-delivers-new-treatment-option-adults-rare-brain-cancer</link>
+  <description>FDA today granted accelerated approval to Velexbru (tirabrutinib) for adults with primary central nervous system lymphoma, making it the first FDA-approved treatment specifically indicated for this rare cancer. </description>
+  <pubDate>Thu, 03 Dec 2026 11:11:03 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/news-events/press-announcements/fda-approval-delivers-new-treatment-option-adults-rare-brain-cancer</guid>
+    </item>
+<item>
+  <title>FDA Approves First New Hormone Therapy for Early-Stage Breast Cancer in More Than 20 Years </title>
+  <link>http://www.fda.gov/news-events/press-announcements/fda-approves-first-new-hormone-therapy-early-stage-breast-cancer-more-20-years</link>
+  <description>The FDA today approved Wilserdly (giredestrant), used alone after surgery in adults with estrogen receptor–positive, HER2-negative breast cancer — the most common subtype of the disease. </description>
+  <pubDate>Mon, 23 Nov 2026 10:55:37 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/news-events/press-announcements/fda-approves-first-new-hormone-therapy-early-stage-breast-cancer-more-20-years</guid>
+    </item>
+<item>
+  <title>FDA Grants Accelerated Approval to a New Treatment for Head and Neck Squamous Cell Carcinoma</title>
+  <link>http://www.fda.gov/news-events/press-announcements/fda-grants-accelerated-approval-new-treatment-head-and-neck-squamous-cell-carcinoma</link>
+  <description>The U.S. Food and Drug Administration today granted accelerated approval to Rybrevant Faspro (amivantamab and hyaluronidase-lpuj) for the treatment of adults with recurrent or metastatic head and neck squamous cell carcinoma (HNSCC) whose disease has progressed on or after platinum-based chemotherap</description>
+  <pubDate>Thu, 05 Nov 2026 17:30:38 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/news-events/press-announcements/fda-grants-accelerated-approval-new-treatment-head-and-neck-squamous-cell-carcinoma</guid>
+    </item>
+<item>
+  <title>FDA Approves Immunotherapy That May Allow Certain Patients with Rectal Cancer to Avoid Chemotherapy, Radiation and Surgery</title>
+  <link>http://www.fda.gov/news-events/press-announcements/fda-approves-immunotherapy-may-allow-certain-patients-rectal-cancer-avoid-chemotherapy-radiation-and</link>
+  <description>The U.S. Food and Drug Administration today granted accelerated approval for a new use of the immunotherapy Jemperli (dostarlimab-gxly) that may allow some patients with locally advanced rectal cancer to avoid common treatments that can have a lasting impact on their daily life.</description>
+  <pubDate>Mon, 19 Oct 2026 12:19:38 EDT</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/news-events/press-announcements/fda-approves-immunotherapy-may-allow-certain-patients-rectal-cancer-avoid-chemotherapy-radiation-and</guid>
+    </item>
+<item>
+  <title>FDA Approves First Treatment for Certain People With BCG-Unresponsive Bladder Cancer  </title>
+  <link>http://www.fda.gov/news-events/press-announcements/fda-approves-first-treatment-certain-people-bcg-unresponsive-bladder-cancer</link>
+  <description>FDA Approves First Treatment for Certain People With BCG-Unresponsive Bladder Cancer  </description>
+  <pubDate>Wed, 14 Oct 2026 11:14:51 EDT</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/news-events/press-announcements/fda-approves-first-treatment-certain-people-bcg-unresponsive-bladder-cancer</guid>
+    </item>
+
+  </channel>
+</rss>

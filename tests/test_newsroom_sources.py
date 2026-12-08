@@ -2,6 +2,8 @@
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
+from xml.sax.saxutils import escape
 
 import pytest
 from newsroom.sources import (
@@ -11,6 +13,7 @@ from newsroom.sources import (
     ResponseTooLargeError,
     SourceDefinition,
     SSRFFetchError,
+    _https_fda_link,
     canonicalize_url,
     collect_sources,
     deduplicate_events,
@@ -186,6 +189,67 @@ def test_six_source_adapters_parse_fixtures_and_filter_noise() -> None:
     )
     assert len(tscrs_events) == 1
     assert tscrs_events[0].geography == "taiwan"
+
+
+def _crc_fda_item(link: str) -> bytes:
+    return f"""<?xml version="1.0"?><rss version="2.0"><channel><item>
+<title>FDA approves a therapy for metastatic colorectal cancer</title><link>{escape(link)}</link>
+<description>mCRC approval.</description><pubDate>Mon, 19 Oct 2026 12:00:00 EDT</pubDate>
+</item></channel></rss>""".encode()
+
+
+# #452: both FDA feeds list every item as http://www.fda.gov/..., so only that exact host is upgraded to https.
+@pytest.mark.parametrize(
+    ("link", "expected"),
+    [
+        ("http://www.fda.gov/x", "https://www.fda.gov/x"),  # upgraded
+        ("http://www.FDA.gov/x", "https://www.fda.gov/x"),  # upgraded: hostname is case-insensitive
+        ("http://www.fda.gov:80/x", "https://www.fda.gov/x"),  # upgraded: default port dropped
+        ("http://www.fda.gov/x?b=2&a=1", "https://www.fda.gov/x?b=2&a=1"),  # upgraded, query kept
+        ("http://www.fda.gov.evil.com/x", None),  # dropped: hostname is www.fda.gov.evil.com
+        ("http://fda.gov@evil.com/x", None),  # dropped: hostname is evil.com, and it has userinfo
+        ("http://www.fda.gov:8080/x", None),  # dropped: non-default port
+        ("http://www.fda.gov:abc/x", None),  # dropped: unparseable port
+        ("http://user@www.fda.gov/x", None),  # dropped: userinfo
+        ("http://user:pw@www.fda.gov/x", None),  # dropped: userinfo with password
+        ("http://example.com/x", None),  # dropped: other host
+        ("http://fda.gov/x", None),  # dropped: bare fda.gov is not www.fda.gov
+        ("ftp://www.fda.gov/x", None),  # dropped: not http
+        ("www.fda.gov/x", None),  # dropped: no scheme
+        ("https://www.fda.gov/drugs/x?utm_source=rss", "https://www.fda.gov/drugs/x?utm_source=rss"),  # https unchanged
+        ("https://example.com/x", "https://example.com/x"),  # https unchanged, whatever the host (as before)
+    ],
+)
+def test_fda_feed_links_upgrade_only_plain_http_www_fda_gov(link: str, expected: str | None) -> None:
+    assert _https_fda_link(link) == expected
+    events = parse_fda_oncology_feed(_crc_fda_item(link))
+    if expected is None:
+        assert events == []
+    else:
+        assert [e.canonical_url for e in events] == [canonicalize_url(expected)]
+
+
+FDA_FIXTURES = Path(__file__).parent / "fixtures" / "fda"
+
+
+def test_real_fda_press_releases_excerpt_yields_only_the_rectal_cancer_approval() -> None:
+    # Excerpt of the real press-releases feed (#452): every link is http://www.fda.gov/..., and the four other
+    # cancer approvals (brain, breast, head and neck, bladder) are not colorectal, so they must still be filtered.
+    events = parse_fda_oncology_feed((FDA_FIXTURES / "press-releases-excerpt.xml").read_bytes())
+
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.title.startswith("FDA Approves Immunotherapy That May Allow Certain Patients with Rectal Cancer")
+    assert ev.canonical_url.startswith("https://www.fda.gov/")
+    assert ev.canonical_url == (
+        "https://www.fda.gov/news-events/press-announcements/"
+        "fda-approves-immunotherapy-may-allow-certain-patients-rectal-cancer-avoid-chemotherapy-radiation-and"
+    )
+    assert (ev.event_type, ev.milestone_stage) == ("regulatory", "approval")
+
+
+def test_real_fda_drugs_excerpt_yields_nothing_without_raising() -> None:
+    assert parse_fda_oncology_feed((FDA_FIXTURES / "drugs-excerpt.xml").read_bytes()) == []
 
 
 def test_deterministic_dedup_preserves_distinct_trial_milestones() -> None:
