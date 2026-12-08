@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { DailyPick } from "./daily";
-import { chooseLead, loadPick, moreNews, type Pick } from "./lead";
+import {
+  chooseLead,
+  HEADLINE_MAX,
+  leadHeadline,
+  loadPick,
+  moreNews,
+  type Pick,
+  type PickWithDisplayTitle,
+} from "./lead";
 import type { News } from "./site";
 
 const story = (id: string, publishedAt = "2026-12-01"): News => ({
@@ -17,7 +25,9 @@ const story = (id: string, publishedAt = "2026-12-01"): News => ({
 
 const news = [story("verdict"), story("older", "2026-11-20")];
 
-const pick = (overrides: Partial<Pick>): Pick => ({
+const pick = (
+  overrides: Partial<PickWithDisplayTitle>,
+): PickWithDisplayTitle => ({
   kind: "news",
   title: "今日頭條",
   conclusion: "一兩句的重點。",
@@ -36,6 +46,7 @@ describe("chooseLead", () => {
       type: "plain",
       label: "消息",
       event: true,
+      headline: "一兩句的重點",
       title: "今日頭條",
       conclusion: "一兩句的重點。",
       url: "/news/events/nccn-update/",
@@ -104,6 +115,95 @@ describe("chooseLead", () => {
 
   it("has no lead when there is neither a pick nor a press release", () => {
     expect(chooseLead([], null)).toBeNull();
+  });
+});
+
+// The 12/8 paper pick whose English title ran to six lines on a phone.
+const PANITUMUMAB = {
+  title:
+    "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）",
+  conclusion:
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；僅肝轉移者轉化手術率 50.0% vs bevacizumab 19.4%，但 PFS、OS 三組相近",
+};
+const length = (text: string) => Array.from(text).length;
+
+describe("leadHeadline", () => {
+  it("makes a short Chinese headline from the conclusion when there is no display_title", () => {
+    const headline = leadHeadline(PANITUMUMAB);
+    expect(headline).not.toContain("n=");
+    expect(headline).not.toContain("2016");
+    expect(headline).not.toContain("Oncol Res");
+    expect(length(headline)).toBeLessThanOrEqual(HEADLINE_MAX);
+    expect(headline).toBe("一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2%…");
+  });
+
+  it("uses display_title when there is one", () => {
+    expect(
+      leadHeadline({
+        ...PANITUMUMAB,
+        display_title: "  一線 panitumumab 轉化手術率最高  ",
+      }),
+    ).toBe("一線 panitumumab 轉化手術率最高");
+  });
+
+  it.each(["", "   ", null, undefined, 42])(
+    "falls back to the conclusion when display_title is %j",
+    (display_title) => {
+      expect(leadHeadline({ ...PANITUMUMAB, display_title })).toBe(
+        leadHeadline(PANITUMUMAB),
+      );
+    },
+  );
+
+  it.each(["", "   ", "；後面才有字"])(
+    "falls back to the title when the conclusion is %j",
+    (conclusion) => {
+      expect(leadHeadline({ ...PANITUMUMAB, conclusion })).toBe(
+        PANITUMUMAB.title,
+      );
+    },
+  );
+
+  it("keeps a short first sentence whole, colon and all", () => {
+    expect(
+      leadHeadline({
+        title: "t",
+        conclusion: "NCCN 更新：新增 KRAS G12C 用藥。其餘不變",
+      }),
+    ).toBe("NCCN 更新：新增 KRAS G12C 用藥");
+  });
+
+  it("keeps a long sentence without a colon and cuts it between words", () => {
+    const headline = leadHeadline({
+      title: "t",
+      conclusion:
+        "健保自明年一月起給付 trifluridine/tipiracil 合併 bevacizumab 用於三線轉移性大腸直腸癌病人！",
+    });
+    expect(length(headline)).toBeLessThanOrEqual(HEADLINE_MAX);
+    expect(headline.endsWith("…")).toBe(true);
+    // Not in the middle of "bevacizumab".
+    expect(headline).toMatch(/(bevacizumab|合併)…$/);
+  });
+
+  it.each([
+    ["news", "/news/events/nccn-update/"],
+    ["regulatory", "/news/events/nhi-cap/"],
+    ["paper", "/papers/panitumumab-oncol-res/"],
+  ] as const)("applies the same rule to a %s lead", (kind, url) => {
+    const withoutDisplay = chooseLead(
+      news,
+      pick({ kind, url, ...PANITUMUMAB }),
+    );
+    expect(withoutDisplay).toMatchObject({
+      type: "plain",
+      headline: leadHeadline(PANITUMUMAB),
+      title: PANITUMUMAB.title,
+    });
+    const withDisplay = chooseLead(
+      news,
+      pick({ kind, url, ...PANITUMUMAB, display_title: "短標題" }),
+    );
+    expect(withDisplay).toMatchObject({ headline: "短標題" });
   });
 });
 

@@ -262,6 +262,41 @@ body {
   font-size: var(--text-base);
   line-height: 1.72;
 }
+/* Daily-pick text lead: a short headline of at most two lines on a phone, a three-line dek and the pick's own
+   title in small type. The press-release lead (.lead__grid without --text) keeps its look. */
+.lead__grid--text .lead__headline {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  font-size: clamp(
+    1.5rem,
+    1.2rem + 1.3vw,
+    2.25rem
+  ); /* 24px at 390, 36px from 1290 */
+  line-height: 1.3;
+  text-wrap: balance;
+}
+.lead__grid--text .lead__dek {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+.lead__source {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  max-width: var(--measure);
+  margin-block-start: var(--space-2);
+  color: var(--ink-3);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
 .lead__actions {
   display: flex;
   flex-wrap: wrap;

@@ -4,6 +4,8 @@ import { safeSitePath } from "./safe-href";
 import { newsPath, type News } from "./site";
 
 export type Pick = NonNullable<DailyPick["pick"]>;
+/** The pick with Newsroom's short Chinese headline, which newer APIs add and older ones leave out. */
+export type PickWithDisplayTitle = Pick & { display_title?: string | null };
 export type LeadLabel = "消息" | "給付·安全性" | "文獻";
 
 /** A press release keeps the figures card; anything else is a plain text lead. */
@@ -13,6 +15,9 @@ export type Lead =
       type: "plain";
       label: LeadLabel;
       event: boolean;
+      /** The large headline, from `leadHeadline`. */
+      headline: string;
+      /** The pick's own title (for a paper, the structured English one with the journal). */
       title: string;
       conclusion: string;
       url: string;
@@ -38,6 +43,48 @@ export async function loadPick(
   }
 }
 
+/** Longest headline taken from a conclusion, counting the closing "…". */
+export const HEADLINE_MAX = 40;
+
+const chars = (text: string) => Array.from(text);
+// A run of these is one word: "panitumumab", "69.7%", "RAS-wt". A cut never falls inside one.
+const WORD_CHAR = /[A-Za-z0-9.%+\-]/;
+
+/** Cuts `text` to at most `max` characters, ellipsis included, without splitting a word. */
+function shorten(text: string, max = HEADLINE_MAX): string {
+  const all = chars(text);
+  if (all.length <= max) return text;
+  let cut = max - 1;
+  while (cut > 0 && WORD_CHAR.test(all[cut - 1]) && WORD_CHAR.test(all[cut]))
+    cut--;
+  if (cut === 0) cut = max - 1;
+  return `${all
+    .slice(0, cut)
+    .join("")
+    .replace(/[\s、，,：:（(]+$/, "")}…`;
+}
+
+/**
+ * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when there is one, else
+ * the conclusion's first sentence (the part after its first "：" when the sentence is too long), cut to
+ * HEADLINE_MAX; the pick's title only when the conclusion is empty.
+ */
+export function leadHeadline(pick: {
+  title: string;
+  conclusion: string;
+  display_title?: unknown;
+}): string {
+  const display =
+    typeof pick.display_title === "string" ? pick.display_title.trim() : "";
+  if (display) return display;
+  const sentence = (pick.conclusion.split(/[；。！？]/)[0] ?? "").trim();
+  if (!sentence) return pick.title;
+  if (chars(sentence).length <= HEADLINE_MAX) return sentence;
+  const colon = sentence.indexOf("：");
+  const afterColon = colon >= 0 ? sentence.slice(colon + 1).trim() : "";
+  return shorten(afterColon || sentence);
+}
+
 function labelOf(pick: Pick): LeadLabel {
   if (pick.kind === "regulatory") return "給付·安全性";
   if (pick.url.startsWith("/papers/")) return "文獻";
@@ -50,7 +97,7 @@ function labelOf(pick: Pick): LeadLabel {
  */
 export function chooseLead(
   news: readonly News[],
-  pick: Pick | null | undefined,
+  pick: PickWithDisplayTitle | null | undefined,
 ): Lead | null {
   const url = pick ? safeSitePath(pick.url) : null;
   if (pick && url) {
@@ -64,6 +111,7 @@ export function chooseLead(
       type: "plain",
       label: labelOf(pick),
       event: url.startsWith("/news/events/"),
+      headline: leadHeadline(pick),
       title: pick.title,
       conclusion: pick.conclusion,
       url,

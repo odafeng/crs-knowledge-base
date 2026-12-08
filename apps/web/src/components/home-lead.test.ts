@@ -1,7 +1,8 @@
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { chooseLead, type Lead, type Pick } from "@/lib/lead";
+import { chooseLead, type Lead, type PickWithDisplayTitle } from "@/lib/lead";
 import type { News } from "@/lib/site";
 import { HomeLead } from "./home-lead";
 
@@ -37,7 +38,7 @@ const render = (lead: Lead) =>
     }),
   );
 
-const plain = (overrides: Partial<Pick>) =>
+const plain = (overrides: Partial<PickWithDisplayTitle>) =>
   render(
     chooseLead([pressRelease], {
       kind: "news",
@@ -75,6 +76,69 @@ describe("HomeLead", () => {
     const html = plain({});
     expect(html).toContain("&lt;b&gt;今日頭條&lt;/b&gt;");
     expect(html).not.toContain("<b>今日頭條</b>");
+  });
+
+  it("shows a short headline, and the paper's own title in small type under the dek", () => {
+    const title =
+      "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）";
+    const html = plain({
+      kind: "paper",
+      url: "/papers/panitumumab-oncol-res/",
+      title,
+      conclusion:
+        "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；但 PFS、OS 三組相近",
+    });
+    expect(html).toMatch(
+      /class="lead__headline"[^>]*><a [^>]*>一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2%…<\/a>/,
+    );
+    expect(html).toContain(`<p class="lead__source" lang="en">${title}</p>`);
+    // The dek keeps the whole conclusion, numbers included.
+    expect(html).toContain("轉化手術率 34.2% 最高；但 PFS、OS 三組相近");
+  });
+
+  it("leaves out the small title when it is the headline itself", () => {
+    expect(plain({ conclusion: "" })).not.toContain("lead__source");
+  });
+
+  it("renders display_title, title and conclusion as text, not markup", () => {
+    const html = plain({
+      display_title: "<i>短標題</i>",
+      conclusion: "<em>重點</em>",
+    });
+    expect(html).toContain("&lt;i&gt;短標題&lt;/i&gt;");
+    expect(html).toContain("&lt;b&gt;今日頭條&lt;/b&gt;");
+    expect(html).toContain("&lt;em&gt;重點&lt;/em&gt;");
+    expect(html).not.toMatch(/<(i|b|em)>/);
+    const source = readFileSync(
+      new URL("./home-lead.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(source).not.toContain("dangerouslySetInnerHTML");
+  });
+
+  it("clamps the text lead to two headline lines, three dek lines and two small-title lines", () => {
+    const css = readFileSync(
+      new URL("../styles/layout.css", import.meta.url),
+      "utf8",
+    );
+    const rule = (selector: string) =>
+      css.match(
+        new RegExp(`\n${selector.replace(/\./g, "\\.")} \\{([^}]*)\\}`),
+      )?.[1] ?? "";
+    for (const [selector, lines] of [
+      [".lead__grid--text .lead__headline", 2],
+      [".lead__grid--text .lead__dek", 3],
+      [".lead__source", 2],
+    ] as const) {
+      const body = rule(selector);
+      expect(body, selector).toContain("display: -webkit-box;");
+      expect(body, selector).toContain("overflow: hidden;");
+      expect(body, selector).toContain(`-webkit-line-clamp: ${lines};`);
+      expect(body, selector).toContain(`line-clamp: ${lines};`);
+    }
+    expect(rule(".lead__grid--text .lead__headline")).toContain(
+      "text-wrap: balance;",
+    );
   });
 
   it("keeps the figures card for a press release pick", () => {
