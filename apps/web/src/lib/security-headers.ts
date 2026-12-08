@@ -1,7 +1,7 @@
 // Site-wide security headers (K20 #401). next.config.ts applies them to every path.
 // Pages carry dozens of inline Next.js scripts (the RSC payload); a nonce would force every page to render per request
 // and give up ISR. So only the directives that cannot block a resource are enforced; the full allowlist runs as
-// Report-Only until the signed-in flows (Google and LINE sign-in, admin, forum, push) have been checked against it.
+// Report-Only. Phase 1: Report-Only with reporting to /api/csp-report/; Paul decides when it switches to enforced.
 
 type Origins = {
   /** NEXT_PUBLIC_GUTHUB_API_URL: comments, sign-in, push, avatars. */
@@ -13,6 +13,10 @@ type Origins = {
 };
 
 const originOf = (url?: string) => (url ? new URL(url).origin : null);
+
+// Trailing slash: next.config.ts sets trailingSlash, and a POST to /api/csp-report gets a 308 that browsers may
+// not follow when sending reports.
+const REPORT_URL = "/api/csp-report/";
 
 /** Directives that hold whatever the page loads. */
 const ENFORCED = [
@@ -44,6 +48,9 @@ export function contentSecurityPolicyReportOnly({
     "manifest-src 'self'",
     "form-action 'self'",
     ...ENFORCED,
+    // report-uri for Firefox and Safari; browsers that support report-to use it and ignore report-uri.
+    `report-uri ${REPORT_URL}`,
+    "report-to csp",
   ].join("; ");
 }
 
@@ -66,5 +73,6 @@ export function securityHeaders(origins: Origins) {
       key: "Content-Security-Policy-Report-Only",
       value: contentSecurityPolicyReportOnly(origins),
     },
+    { key: "Reporting-Endpoints", value: `csp="${REPORT_URL}"` },
   ];
 }

@@ -37,6 +37,10 @@ describe("securityHeaders", () => {
       "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
     );
   });
+
+  it("names the report endpoint for report-to", () => {
+    expect(headers["Reporting-Endpoints"]).toBe('csp="/api/csp-report/"');
+  });
 });
 
 describe("contentSecurityPolicyReportOnly", () => {
@@ -58,6 +62,12 @@ describe("contentSecurityPolicyReportOnly", () => {
     const policy = contentSecurityPolicyReportOnly(ORIGINS);
     expect(directive(policy, "frame-ancestors")).toEqual(["'none'"]);
     expect(directive(policy, "object-src")).toEqual(["'none'"]);
+  });
+
+  it("sends violation reports to /api/csp-report/", () => {
+    const policy = contentSecurityPolicyReportOnly(ORIGINS);
+    expect(directive(policy, "report-uri")).toEqual(["/api/csp-report/"]);
+    expect(directive(policy, "report-to")).toEqual(["csp"]);
   });
 
   it("allows the vercel.live toolbar on preview builds only", () => {
