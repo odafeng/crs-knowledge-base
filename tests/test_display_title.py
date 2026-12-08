@@ -549,6 +549,119 @@ def test_words_ending_in_n_and_sample_without_a_number_pass(title: str) -> None:
     assert problems(title, paper_text(PAPER)[1]) == []
 
 
+# --- #447 review item 8: false refusals ---------------------------------------------------------------------------------
+
+# A paper in the journal Cancer whose own text uses "cancer" as a word; entry_text() writes the journal line.
+CANCER_PAPER: dict[str, Any] = {**PAPER, "journal": "Cancer", "bottomLine": "大腸癌 cancer screening：糞便潛血篩檢"}
+
+
+@pytest.mark.parametrize("title", ["Cancer 篩檢：糞便潛血追蹤", "大腸 cancer：糞便潛血篩檢", "CANCER 篩檢與大腸鏡"])
+def test_a_one_word_journal_used_as_an_ordinary_word_in_the_source_passes(title: str) -> None:
+    _, sources = paper_text(CANCER_PAPER)
+    assert "journal: Cancer" in sources
+    assert problems(title, sources, "Cancer") == []
+
+
+@pytest.mark.parametrize(
+    ("title", "journal"),
+    [
+        ("Cancer 期刊：糞便潛血篩檢", "Cancer"),
+        ("《Cancer》：糞便潛血篩檢", "Cancer"),
+        ("刊於 Cancer：糞便潛血篩檢", "Cancer"),
+        ("Cancer. 75(3) 糞便潛血篩檢", "Cancer"),
+        ("Gut 期刊：微菌相與大腸癌手術", "Gut"),
+        ("Surgery 雜誌：腹腔鏡大腸切除", "Surgery"),
+        ("發表於 Lancet：大腸癌篩檢", "Lancet"),
+    ],
+)
+def test_a_one_word_journal_named_as_a_journal_is_refused(title: str, journal: str) -> None:
+    # The source uses the word as an ordinary word too, so only the journal marker refuses it.
+    _, sources = paper_text({**CANCER_PAPER, "journal": journal, "bottomLine": f"大腸癌 {journal.lower()} 篩檢"})
+    assert f"contains the journal {journal}" in problems(title, sources, journal)
+
+
+def test_a_citation_with_year_and_volume_names_the_journal() -> None:
+    _, sources = paper_text({**CANCER_PAPER, "journal": "Gut", "bottomLine": "gut microbiome 微菌相"})
+    found = problems("Gut 2026;75:123：微菌相", sources, "Gut")
+    assert "contains the journal Gut" in found and "contains a year" in found
+
+
+def test_a_one_word_journal_the_source_only_has_as_its_journal_is_refused() -> None:
+    """When the word appears nowhere but in the journal line, a title with it is naming the journal."""
+    _, sources = paper_text({**PAPER, "journal": "Gut"})
+    assert problems("Gut 研究：panitumumab 轉化手術率最高", sources, "Gut") == ["contains the journal Gut"]
+
+
+@pytest.mark.parametrize(
+    ("title", "journal", "refused"),
+    [
+        ("Gutenberg 計畫：肝轉移", "Gut", False),  # a longer word is not the journal
+        ("OncolRes 研究：肝轉移", "Oncol Res", True),  # several words, any punctuation or none between them
+        ("Oncol-Res 研究：肝轉移", "Oncol Res", True),
+        ("ONCOL. RES. 研究：肝轉移", "Oncol Res", True),
+        ("Oncol Research 研究：肝轉移", "Oncol Res", False),
+        ("Dis Colon Rectum：肝轉移", "Dis Colon Rectum", True),
+    ],
+)
+def test_journal_words_are_matched_whole(title: str, journal: str, refused: bool) -> None:
+    assert (f"contains the journal {journal}" in problems(title, "", journal)) is refused
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "mCRC 三線：regorafenib 對比最佳支持療法",
+        "mCRC 三線：regorafenib 對比最佳支持治療",
+        "mCRC 三線：regorafenib 對比最佳支持性照護",
+        "三線：vs best supportive care",
+        "三線：vs Best-Supportive Care",
+    ],
+)
+def test_best_supportive_care_is_not_a_recommendation(title: str) -> None:
+    assert problems(title, "regorafenib versus placebo") == []
+
+
+@pytest.mark.parametrize(
+    ("title", "phrase"),
+    [
+        ("mCRC 三線：regorafenib 為最佳治療", "最佳"),
+        ("mCRC 三線：regorafenib 為最佳選擇", "最佳"),
+        ("最佳支持療法之外：最佳治療", "最佳"),  # the mask covers the treatment name only
+        ("三線：best option regorafenib", "best"),
+    ],
+)
+def test_best_on_its_own_is_still_refused(title: str, phrase: str) -> None:
+    # A source with best supportive care does not allow 最佳 or "best" used on their own.
+    found = problems(title, "regorafenib versus best supportive care（最佳支持療法）")
+    assert found == [f"recommendation wording not in the source: {phrase}"]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "納入 3 項試驗的統合分析：肝轉移",
+        "納入三項試驗統合分析：肝轉移",
+        "納入 12 篇研究：肝轉移切除",
+        "納入 3 項隨機對照試驗",
+    ],
+)
+def test_a_count_of_trials_in_the_source_passes(title: str) -> None:
+    assert problems(title, "a meta-analysis of 3 trials and 12 studies") == []
+
+
+@pytest.mark.parametrize(
+    ("title", "found"),
+    [
+        ("納入 241 位病人：肝轉移", "contains a case count"),
+        ("納入兩百四十一位：肝轉移", "contains a case count"),
+        ("納入 241 例：肝轉移", "contains a case count"),
+        ("納入 5 項試驗的統合分析", "numbers not in the source: 5"),  # a trial count still needs its number
+    ],
+)
+def test_a_sample_size_after_na_ru_is_still_refused(title: str, found: str) -> None:
+    assert found in problems(title, "241 patients from 3 trials")
+
+
 # --- the Newsroom hook ------------------------------------------------------------------------------------------------
 
 
@@ -643,6 +756,41 @@ def test_an_event_title_is_stored_only_against_the_revision_it_was_written_from(
     conn = FakeConn(revision=None)
     assert write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
     assert conn.updates == []
+
+
+def test_a_failed_store_is_logged_by_its_type_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#447 review item 7: a write that fails is told apart from a refusal, without the title or the error text."""
+    import newsroom.pipeline as pipeline
+
+    secret = "password=hunter2 肛門膿瘍引流後"
+
+    def broken(*args: Any) -> bool:
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(pipeline, "store_display_title", broken)
+    ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    assert pipeline.write_display_title(FakeConn(), lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
+    out, err = capsys.readouterr()
+    assert out == "display title not stored: RuntimeError\n" and err == ""
+    assert "hunter2" not in out and ok["display_title"] not in out
+
+
+def test_an_event_with_no_first_revision_is_not_written_and_not_logged_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#447 review item 7: the revision lookup finds nothing, so store() is never called. Without the
+    `revision is not None` guard, revision[0] raises and the store-failure line is printed."""
+    import newsroom.pipeline as pipeline
+
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(pipeline, "store_display_title", lambda *args: calls.append(args) or True)
+    ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    conn = FakeConn(revision=None)
+    assert pipeline.write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
+    assert calls == [] and conn.updates == []
+    assert capsys.readouterr().out == ""
 
 
 def test_the_importer_clears_titles_on_exactly_the_columns_they_are_written_from() -> None:

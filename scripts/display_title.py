@@ -38,6 +38,13 @@ RECOMMENDATION_PHRASES = (
     "推薦", "優先", "第一選擇", "應使用", "最優", "首要", "標準治療", "preferred",
     "建议使用", "首选", "优于所有", "推荐", "优先", "第一选择", "应使用", "最优", "标准治疗",
 )  # fmt: skip
+# Treatment names that contain a recommendation word without recommending anything: best supportive care is the
+# comparator arm of many trials. Masked on both sides before the comparison, so they neither refuse a title nor let a
+# source allow 最佳 or "best" used on its own.
+NOT_RECOMMENDATIONS = (
+    "最佳支持療法", "最佳支持治療", "最佳支持性治療", "最佳支持照護", "最佳支持性照護",
+    "最佳支持疗法", "最佳支持治疗", "最佳支持性治疗", "最佳支持照护", "最佳支持性照护", "best supportive care",
+)  # fmt: skip
 TABLES: dict[str, LiteralString] = {"paper": "papers", "news": "news", "event": "news_events"}
 
 _CJK = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
@@ -46,11 +53,17 @@ _CJK = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _N_EQUALS = re.compile(r"(?<![a-z])n\s*[=:為为是]")
 # A sample size written as a label and a number ("收案數 241 位", "納入 241 位"), on the same text after Chinese
 # numerals became Arabic. A count with only a unit ("8 位 irAE") is not refused: it is as often a result as a sample
-# size, and its number must be in the source anyway.
+# size, and its number must be in the source anyway. Nor is a count of studies ("納入 3 項試驗", "納入 12 篇研究"):
+# a meta-analysis is described by it, and rule (a) still needs the number in the source.
 _CASE_COUNT = re.compile(
     r"(?:收案人數|收案人数|收案數|收案数|收案|納入|纳入|樣本數|样本数|樣本|样本|病例數|病例数|個案數|个案数|受試者|受试者|例數|例数)"
     r"[:=為为共約约達达計计]*\d"
+    r"(?!\d*(?:項|项|篇|個|个|份)?(?:隨機|随机)?(?:對照|对照)?(?:試驗|试验|研究|文獻|文献|trials?|studies|study|rcts?))"
 )
+# A word that names the journal as a journal: "Gut 期刊", "《Gut》", "刊於 Gut", "Gut 2026;75:123".
+_JOURNAL_AFTER = r"\s*[.,]?\s*(?:期刊|雜誌|杂志|journal|(?:19|20)\d{2}|\d+\s*[;:(])"
+_JOURNAL_BEFORE = r"(?:刊於|刊于|刊登於|刊登于|發表於|发表于|登上|published\s+in)\s*"
+_JOURNAL_FIELD = re.compile(r"^\s*journal:.*$", re.MULTILINE)  # the entry line paper_summary.entry_text() writes
 # A 19xx/20xx year, alone or as either end of a range ("2016-2024"). A count such as "2000 位" is refused as well.
 _YEAR = re.compile(r"(?<![\d.])(?:19|20)\d{2}(?![\d.])")
 # Never part of a headline: markup and links. The page renders the title as plain text; this keeps it plain.
@@ -129,11 +142,6 @@ def _tight(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-def _compact(text: str) -> str:
-    """Letters and digits only, so "Oncol. Res." and "oncol res" are the same journal."""
-    return re.sub(r"[\W_]+", "", _fold(text))
-
-
 def _bare(text: str) -> str:
     """Folded and decomposed, combining marks (Mn, Me) dropped and each run of other non-alphanumeric characters made
     one space: "推·薦", "推。薦" and "推" + U+FE0F + "薦" are all "推 薦", "bést" is "best", "lab-estimate" is
@@ -201,6 +209,40 @@ def _longest_mark_run(text: str) -> int:
     return longest
 
 
+def _names_journal(text: str, sources: str, journal: str) -> bool:
+    """Whether `text` names `journal`. Its words are matched whole, with any punctuation or none between them, so
+    "ONCOL. RES." and "OncolRes" are Oncol Res but "Gutenberg" is not Gut. A journal named by one English word
+    (Cancer, Gut, Surgery, Lancet, JAMA) is that word only when the title marks it as a journal ("Gut 期刊", "《Gut》",
+    "刊於 Gut", "Gut 2026;75:123") or the source text never uses the word outside its journal line. When the source
+    does ("colorectal cancer"), "Cancer 篩檢" in a title is the ordinary word."""
+    words = _bare(journal).split()
+    if not words:
+        return False
+    name = " ?".join(re.escape(w) for w in words)
+    bounded = rf"(?<![a-z]){name}(?![a-z])"
+    if not re.search(bounded, _bare(text)):
+        return False
+    if len(words) > 1 or not words[0].isascii() or not words[0].isalpha():
+        return True
+    folded = _fold(text)
+    if re.search(rf"{bounded}{_JOURNAL_AFTER}|{_JOURNAL_BEFORE}{bounded}|《\s*{bounded}\s*》", folded):
+        return True
+    return not re.search(bounded, _bare(_JOURNAL_FIELD.sub("", sources)))
+
+
+def _unrecommending(words: str) -> tuple[str, str]:
+    """(words, joined) as the recommendation check compares them, with NOT_RECOMMENDATIONS masked by "#" (which is in
+    no phrase, so the text on either side of a mask is not joined into one)."""
+    for phrase in NOT_RECOMMENDATIONS:
+        if phrase.isascii():
+            words = words.replace(phrase, "#")
+    joined = words.replace(" ", "")
+    for phrase in NOT_RECOMMENDATIONS:
+        if not phrase.isascii():
+            joined = joined.replace(phrase, "#")
+    return words, joined
+
+
 def problems(title: str | None, sources: str, journal: str | None = None) -> list[str]:
     """Why a candidate cannot be stored (ADR-0051); empty when it may be. `sources` is the item's own text."""
     text = (title or "").strip()
@@ -229,10 +271,9 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         found.append("contains a year")
     if _ZH_OVERLONG.search(counted):
         found.append(f"a Chinese numeral run longer than {_ZH_RUN} characters")
-    if journal and (name := _compact(journal)) and name in _compact(text):
+    if journal and _names_journal(text, sources, journal):
         found.append(f"contains the journal {journal}")
-    words, source_words = _bare(text), _bare(sources)
-    joined, source_joined = words.replace(" ", ""), source_words.replace(" ", "")
+    (words, joined), (source_words, source_joined) = _unrecommending(_bare(text)), _unrecommending(_bare(sources))
     for phrase in RECOMMENDATION_PHRASES:
         wording = phrase.casefold()
         here, there = (words, source_words) if wording.isascii() else (joined, source_joined)

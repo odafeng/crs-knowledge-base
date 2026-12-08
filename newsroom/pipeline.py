@@ -448,7 +448,8 @@ def write_display_title(
                 "select id from app.news_revisions where event_id = %s and revision_number = 1", (event_id,)
             ).fetchone()
             stored = revision is not None and store_display_title(conn, "event", event_id, title, revision[0])
-    except Exception:
+    except Exception as exc:  # the type only: the message may quote the title or the row
+        print(f"display title not stored: {type(exc).__name__}", flush=True)
         stored = False
     return stored, spent["usd"]
 

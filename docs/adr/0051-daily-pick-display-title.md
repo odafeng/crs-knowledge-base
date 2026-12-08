@@ -59,7 +59,7 @@ Before this change, the rules compared text after NFKC only. Chinese numerals, s
 - Rule (b) also covers 推薦, 優先, 第一選擇 and 應使用, plus the Simplified forms 建议使用, 首选, 优于所有, 推荐, 优先, 第一选择 and 应使用 (最佳 and 必用 are written the same in both scripts). Chinese phrases are compared after all whitespace has been removed from both sides, so 最 佳 and 建議　使用 are caught. English phrases keep their spaces, so "lab estimate" does not contain "best". A phrase is still allowed when the source has the same phrase after the same normalisation. A Simplified phrase needs the Simplified phrase in the source: the title should be Traditional Chinese anyway.
 - Rule (c) is checked on text with all whitespace removed and also catches `n:` and `n：`. A new rule refuses a sample-size label followed by a number: 收案(人)數, 收案, 納入, 樣本數, 病例數, 個案數, 受試者 and 例數 (and their Simplified forms), as in 收案數 241 位 or 納入兩百四十一位. A count that has only a unit, such as "8 位 irAE", is still allowed when its number is in the source. It is as often a result as a sample size, and a deterministic rule cannot tell the two apart.
 
-Trade-offs. A false conversion only makes a candidate fail; the page then shows the original title. In the other direction, a false conversion in the source can allow a number. That is the same kind of looseness `numbers()` already has, where "CA19-9" in a source allows 19 and 9. The numeral and counting-word lists are hand-written and will miss some forms, such as financial numerals (壹, 貳) and 七成五, which is read as 70 followed by a lone 五. Refusing 納入 + number also refuses "納入 3 項試驗".
+Trade-offs. A false conversion only makes a candidate fail; the page then shows the original title. In the other direction, a false conversion in the source can allow a number. That is the same kind of looseness `numbers()` already has, where "CA19-9" in a source allows 19 and 9. The numeral and counting-word lists are hand-written and will miss some forms, such as financial numerals (壹, 貳) and 七成五, which is read as 70 followed by a lone 五. Refusing 納入 + number also refused "納入 3 項試驗"; since the #447 item 8 addendum below, a count of trials or studies passes when its number is in the source.
 
 ### 2. Markup, links and hidden characters
 `problems()` refuses `<`, `>`, `://` and `www.` (after NFKC, so full-width ＜ and ｗｗｗ． are caught). It also refuses any character in Unicode categories Cc and Cf (newline, tab, zero-width characters, bidi controls such as U+202E), and the line and paragraph separators Zl and Zp, since those also break a line. A full-width space (Zs) is still allowed. The prompt now tells the model to write one plain line.
@@ -122,6 +122,36 @@ The case-count rule also refuses 樣本 (样本) followed by a number, as in 樣
 The review also suggested adding n為 to the case-count list; it is not there. That list is matched with whitespace removed and has no boundary, so it would refuse "regimen 為 3". Rule (c) already refuses n 為 241, and it keeps the boundary.
 
 Trade-off. Folding removes a zero-width character between a word and n, so mCRC + U+200B + n=241 becomes mcrcn=241, which rule (c) misses. The title is still refused, because the hidden-character rule catches the U+200B.
+
+## Addendum (2026-12-08, #447 review items 7 and 8): store failures, the --redo gap and three false refusals
+This section covers items 7 and 8 of Quincy's review of #447. Where it disagrees with the sections above, this section wins. There is no migration, and `apps/web` is unchanged.
+
+### Store failures in the Newsroom hook (item 7)
+`write_display_title` set `stored = False` on any exception from the revision lookup or the write and logged nothing, so a failed write looked the same as a refused candidate. It now prints `display title not stored: <exception type>`. Only the type is printed, because the message could quote the title or the row. One test makes the store raise and checks that the line has the type and nothing from the message. Another covers an event whose revision 1 cannot be found: `store()` is not called and nothing is printed. If the `revision is not None` guard is removed, `revision[0]` raises, the failure line is printed and that test fails. Before, the same mutation passed every test.
+
+Papers and legacy stories still have no revision id, so the race described in section 3 of the #439 addendum stays open for them. It is tracked in #443.
+
+### Operations: `paper_summary.py --redo` clears display titles (item 7)
+`summary` is one of the columns a paper's title is written from (section 4 of the #439 addendum). `python scripts/paper_summary.py --redo` rewrites summaries through the importer, so it sets `display_title` to null for every paper whose summary it changes. Nothing writes the title again: `run()` does not call `fill_new`, and only `summarize_new` (Paper Watch) does. Until someone acts, the home page shows the original title for those papers. After a `--redo` run, run `python scripts/display_title.py --kind paper --only <the same IDs>`, with `--dry-run` first to see the candidates. The note is kept here because the repository has no runbook for Paper Watch or the summaries; `docs/runbook-cutover.md` covers only the cutover.
+
+### Journal names that are also ordinary words (item 8)
+Rule (e) compared the journal with the title on letters and digits only, as a substring. For a paper in `Cancer`, `Gut` or `Surgery`, every title that used that English word was refused, and `Gutenberg` counted as `Gut`. The journal's words are now matched whole. No letter may come right before or after them, and any punctuation, or none, may come between them. `ONCOL. RES.`, `Oncol-Res` and `OncolRes` still match `Oncol Res`; `Oncol Research` does not.
+
+A journal whose name is one English word (Cancer, Gut, Surgery, Lancet, and acronyms such as JAMA) has one more condition. The word in a title counts as the journal only when either:
+- the title marks it as a journal: 期刊, 雜誌, "journal", a 19xx/20xx year or a volume such as `75(3)` or `75:` follows it; 刊於, 刊登於, 發表於, 登上 or "published in" comes before it; or it is set in 《》; or
+- the item's text never uses the word outside its `journal:` entry line.
+
+For a paper in `Cancer` whose bottom line says "cancer screening", `Cancer 篩檢` passes, while `Cancer 期刊：…`, `《Cancer》：…` and `Gut 2026;75:123` are refused. A journal of several words, or one not written in Latin letters, is refused whenever its words appear, as before.
+
+Trade-offs. When the source uses the word and the title names the journal without any of the markers (`Cancer 研究顯示…`), the title passes. We accept that: the rule exists to keep citations out of the headline, and a bare word that the source also uses as a word adds nothing the source does not say. The journal line is recognised by its `journal:` prefix, the format `paper_summary.entry_text()` writes. If that format changes, the line will count as ordinary use and the rule becomes looser for one-word journals. Legacy stories and events have no such line in their text.
+
+### Best supportive care (item 8)
+最佳支持療法, 最佳支持治療, 最佳支持性治療, 最佳支持照護, 最佳支持性照護, their Simplified forms and "best supportive care" name a comparator arm. They do not recommend anything. Both the title and the source have them masked before rule (b) runs. A title with one of them now passes, and a source with one of them no longer allows 最佳 or "best" on its own: 最佳治療 and 最佳選擇 are refused even when the source compares against best supportive care. This replaces the sentence in Consequences that says "best supportive care" is refused. 優先處理, also listed in item 8, is still refused.
+
+### Trial counts after 納入 (item 8)
+The case-count rule no longer refuses a number after a label when the number counts studies: the number, then optionally 項, 篇, 個 or 份, then optionally 隨機 and 對照, then 試驗, 研究, 文獻, trial(s), study, studies or RCT(s). 納入 3 項試驗的統合分析 and 納入三項試驗 pass when the source has 3, because rule (a) still checks the number. 納入 241 位病人, 納入 241 例 and 納入兩百四十一位 are still refused. The trade-off sentence in section 1 of the #439 addendum has been updated to match.
+
+Trade-offs. The exception applies to every label in the list, not only 納入, so 收案 3 項研究 passes too. A count of studies with a word the list lacks, such as 納入 3 個資料庫, is still refused.
 
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049
