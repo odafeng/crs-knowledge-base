@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { DailyPick } from "./daily";
 import {
   chooseLead,
-  HEADLINE_MAX,
   leadHeadline,
   loadPick,
   moreNews,
@@ -125,16 +124,16 @@ const PANITUMUMAB = {
   conclusion:
     "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；僅肝轉移者轉化手術率 50.0% vs bevacizumab 19.4%，但 PFS、OS 三組相近",
 };
-const length = (text: string) => Array.from(text).length;
 
 describe("leadHeadline", () => {
-  it("makes a short Chinese headline from the conclusion when there is no display_title", () => {
+  it("uses the conclusion's first sentence, uncut, when there is no display_title", () => {
     const headline = leadHeadline(PANITUMUMAB);
+    expect(headline).toBe(
+      "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
+    );
     expect(headline).not.toContain("n=");
     expect(headline).not.toContain("2016");
     expect(headline).not.toContain("Oncol Res");
-    expect(length(headline)).toBeLessThanOrEqual(HEADLINE_MAX);
-    expect(headline).toBe("一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2%…");
   });
 
   it("uses display_title when there is one", () => {
@@ -156,34 +155,40 @@ describe("leadHeadline", () => {
   );
 
   it.each(["", "   ", "；後面才有字"])(
-    "falls back to the title when the conclusion is %j",
+    "falls back to the title without display_title, when the conclusion is %j",
     (conclusion) => {
-      expect(leadHeadline({ ...PANITUMUMAB, conclusion })).toBe(
+      expect(leadHeadline({ title: PANITUMUMAB.title, conclusion })).toBe(
         PANITUMUMAB.title,
       );
+      expect(
+        leadHeadline({
+          title: PANITUMUMAB.title,
+          conclusion,
+          display_title: null,
+        }),
+      ).toBe(PANITUMUMAB.title);
     },
   );
 
-  it("keeps a short first sentence whole, colon and all", () => {
-    expect(
-      leadHeadline({
-        title: "t",
-        conclusion: "NCCN 更新：新增 KRAS G12C 用藥。其餘不變",
-      }),
-    ).toBe("NCCN 更新：新增 KRAS G12C 用藥");
-  });
-
-  it("keeps a long sentence without a colon and cuts it between words", () => {
-    const headline = leadHeadline({
-      title: "t",
-      conclusion:
-        "健保自明年一月起給付 trifluridine/tipiracil 合併 bevacizumab 用於三線轉移性大腸直腸癌病人！",
-    });
-    expect(length(headline)).toBeLessThanOrEqual(HEADLINE_MAX);
-    expect(headline.endsWith("…")).toBe(true);
-    // Not in the middle of "bevacizumab".
-    expect(headline).toMatch(/(bevacizumab|合併)…$/);
-  });
+  it.each([
+    [
+      "。",
+      "NCCN 更新：新增 KRAS G12C 用藥。其餘不變",
+      "NCCN 更新：新增 KRAS G12C 用藥",
+    ],
+    [
+      "！",
+      "健保明年起給付 trifluridine/tipiracil 合併 bevacizumab！三線使用",
+      "健保明年起給付 trifluridine/tipiracil 合併 bevacizumab",
+    ],
+    ["？", "術前放療還需要嗎？新試驗說不一定", "術前放療還需要嗎"],
+    ["none", "  沒有句號的整段結論  ", "沒有句號的整段結論"],
+  ])(
+    "cuts the conclusion at its first sentence end (%s) and nowhere else",
+    (_, conclusion, expected) => {
+      expect(leadHeadline({ title: "t", conclusion })).toBe(expected);
+    },
+  );
 
   it.each([
     ["news", "/news/events/nccn-update/"],

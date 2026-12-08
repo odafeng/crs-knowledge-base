@@ -43,31 +43,10 @@ export async function loadPick(
   }
 }
 
-/** Longest headline taken from a conclusion, counting the closing "…". */
-export const HEADLINE_MAX = 40;
-
-const chars = (text: string) => Array.from(text);
-// A run of these is one word: "panitumumab", "69.7%", "RAS-wt". A cut never falls inside one.
-const WORD_CHAR = /[A-Za-z0-9.%+\-]/;
-
-/** Cuts `text` to at most `max` characters, ellipsis included, without splitting a word. */
-function shorten(text: string, max = HEADLINE_MAX): string {
-  const all = chars(text);
-  if (all.length <= max) return text;
-  let cut = max - 1;
-  while (cut > 0 && WORD_CHAR.test(all[cut - 1]) && WORD_CHAR.test(all[cut]))
-    cut--;
-  if (cut === 0) cut = max - 1;
-  return `${all
-    .slice(0, cut)
-    .join("")
-    .replace(/[\s、，,：:（(]+$/, "")}…`;
-}
-
 /**
  * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when there is one, else
- * the conclusion's first sentence (the part after its first "：" when the sentence is too long), cut to
- * HEADLINE_MAX; the pick's title only when the conclusion is empty.
+ * the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only when that is empty.
+ * Length is left to the CSS line clamp, never cut here.
  */
 export function leadHeadline(pick: {
   title: string;
@@ -78,11 +57,7 @@ export function leadHeadline(pick: {
     typeof pick.display_title === "string" ? pick.display_title.trim() : "";
   if (display) return display;
   const sentence = (pick.conclusion.split(/[；。！？]/)[0] ?? "").trim();
-  if (!sentence) return pick.title;
-  if (chars(sentence).length <= HEADLINE_MAX) return sentence;
-  const colon = sentence.indexOf("：");
-  const afterColon = colon >= 0 ? sentence.slice(colon + 1).trim() : "";
-  return shorten(afterColon || sentence);
+  return sentence || pick.title;
 }
 
 function labelOf(pick: Pick): LeadLabel {

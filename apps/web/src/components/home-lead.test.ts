@@ -78,26 +78,56 @@ describe("HomeLead", () => {
     expect(html).not.toContain("<b>今日頭條</b>");
   });
 
-  it("shows a short headline, and the paper's own title in small type under the dek", () => {
-    const title =
-      "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）";
-    const html = plain({
-      kind: "paper",
-      url: "/papers/panitumumab-oncol-res/",
-      title,
-      conclusion:
-        "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；但 PFS、OS 三組相近",
-    });
-    expect(html).toMatch(
-      /class="lead__headline"[^>]*><a [^>]*>一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2%…<\/a>/,
-    );
-    expect(html).toContain(`<p class="lead__source" lang="en">${title}</p>`);
-    // The dek keeps the whole conclusion, numbers included.
-    expect(html).toContain("轉化手術率 34.2% 最高；但 PFS、OS 三組相近");
-  });
+  const PAPER_TITLE =
+    "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）";
+  const PAPER_CONCLUSION =
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；但 PFS、OS 三組相近";
 
-  it("leaves out the small title when it is the headline itself", () => {
-    expect(plain({ conclusion: "" })).not.toContain("lead__source");
+  it.each([
+    [
+      "the conclusion's first sentence",
+      undefined,
+      "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
+    ],
+    [
+      "display_title",
+      "一線 panitumumab 轉化手術率最高",
+      "一線 panitumumab 轉化手術率最高",
+    ],
+  ])(
+    "headlines with %s and keeps the English title and journal in small type under the dek",
+    (_, display_title, headline) => {
+      const html = plain({
+        kind: "paper",
+        url: "/papers/panitumumab-oncol-res/",
+        title: PAPER_TITLE,
+        conclusion: PAPER_CONCLUSION,
+        display_title,
+      });
+      expect(html).toMatch(
+        new RegExp(`class="lead__headline"[^>]*><a [^>]*>${headline}</a>`),
+      );
+      // Small title after the dek, with the journal, marked as English.
+      expect(html).toMatch(
+        /<p class="lead__dek">[^<]*<\/p><p class="lead__source" lang="en">[^<]*<\/p>/,
+      );
+      expect(html).toContain(
+        `<p class="lead__source" lang="en">${PAPER_TITLE}</p>`,
+      );
+      expect(html).toContain("Oncol Res 2026");
+      // The dek keeps the whole conclusion, numbers included.
+      expect(html).toContain(`<p class="lead__dek">${PAPER_CONCLUSION}</p>`);
+    },
+  );
+
+  it("headlines with the title, shown once, without display_title or conclusion", () => {
+    const html = plain({ title: PAPER_TITLE, conclusion: "" });
+    expect(html).toMatch(
+      new RegExp(
+        `class="lead__headline"[^>]*><a [^>]*>${PAPER_TITLE.replace(/[()+]/g, "\\$&")}</a>`,
+      ),
+    );
+    expect(html).not.toContain("lead__source");
   });
 
   it("renders display_title, title and conclusion as text, not markup", () => {
