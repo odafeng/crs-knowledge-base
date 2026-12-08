@@ -13,13 +13,48 @@
 # revalidate_main with its own allowlist (its TLS stubs listen on https://127.0.0.1:<port>). When this file is executed
 # (bash scripts/revalidate-after-deploy.sh, as deploy.yml does), the guard at the bottom calls revalidate_main with no
 # arguments, so the built-in allowlist is used. Command-line arguments and the environment cannot change the allowlist.
-set +x
+# First command on purpose: a BASH_ENV DEBUG trap whose action fails would abort the script under an inherited set -e
+# before anything else runs, unless this very first command turns errexit off. It also turns off xtrace so the secret
+# can never be traced.
+set +ex
 set -uo pipefail
+
+# Startup hardening (#443, Quincy #438 review, low): BASH_ENV (sourced by non-interactive bash before this file), an
+# exported variable or an exported function can pre-define the allowlist or the functions below, possibly as readonly.
+# Without set -e the definitions below would then fail silently and the pre-defined values would be used.
+#
+# 1. The special builtins this script depends on (directly, or via declare/readonly) are switched back on, and alias
+#    expansion is switched off, so a BASH_ENV file cannot replace them with its own function or alias.
+# 2. Refuse to run (exit 1) if the allowlist or any of the functions is already defined in this shell.
+# 3. The allowlist is defined and made readonly in one statement, and the functions are made readonly right after
+#    they are defined, so a DEBUG trap installed by BASH_ENV cannot replace them between commands.
+eval 'shopt -u expand_aliases' 2> /dev/null || true
+# Drop DEBUG/RETURN/ERR traps a BASH_ENV file may have installed; they would otherwise run before every command below.
+# (The assignment is wrapped in eval so a failing trap action cannot trip an inherited set -e.)
+eval 'trap - DEBUG RETURN ERR' 2> /dev/null || true
+for revalidate_builtin in set unset declare enable readonly trap eval export local exit return shopt; do
+  builtin enable "$revalidate_builtin" 2> /dev/null || true
+done
+unset revalidate_builtin
+revalidate_startup_problem=""
+if builtin declare -p REVALIDATE_BUILTIN_ALLOWED_ORIGINS > /dev/null 2>&1; then
+  revalidate_startup_problem="REVALIDATE_BUILTIN_ALLOWED_ORIGINS is already defined"
+fi
+for revalidate_fn in revalidate_origin_allowed revalidate_main; do
+  if builtin declare -F "$revalidate_fn" > /dev/null 2>&1; then
+    revalidate_startup_problem="function $revalidate_fn is already defined"
+  fi
+done
+if [ -n "$revalidate_startup_problem" ]; then
+  echo "::error::Refusing to run: $revalidate_startup_problem before this script defined it (for example via BASH_ENV)."
+  exit 1
+fi
+unset revalidate_fn revalidate_startup_problem
 
 # Origin allowlist: the Bearer secret is only ever sent to one of these exact origins. www is listed only because it is a
 # domain we own; production must be configured with the apex https://guthub.tw (www answers POST with a 308 redirect and
 # curl does not follow redirects, so the step would fail).
-REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://guthub.tw https://www.guthub.tw)
+readonly -a REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://guthub.tw https://www.guthub.tw)
 
 # revalidate_origin_allowed <origin> <allowed>...: succeed if <origin>, after dropping one trailing slash, equals one of
 # the <allowed> origins exactly. No other normalisation, so http://, userinfo, a port, a path, a query and look-alike
@@ -34,6 +69,7 @@ revalidate_origin_allowed() {
   done
   return 1
 }
+readonly -f revalidate_origin_allowed
 
 # revalidate_main [<allowed origin>...]: run the revalidate. With no arguments the built-in allowlist is used; arguments
 # are only given by the test, which sources this file.
@@ -92,6 +128,8 @@ revalidate_main() {
       ;;
   esac
 }
+
+readonly -f revalidate_main
 
 # Entry point when executed. Command-line arguments are rejected, so the allowlist cannot be changed from outside.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
