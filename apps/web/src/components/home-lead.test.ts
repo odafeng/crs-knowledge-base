@@ -146,7 +146,7 @@ describe("HomeLead", () => {
     expect(source).not.toContain("dangerouslySetInnerHTML");
   });
 
-  it("clamps the text lead to two headline lines, three dek lines and two small-title lines", () => {
+  it("clamps the text lead's headline to two lines and dek to three, never the small title", () => {
     const css = readFileSync(
       new URL("../styles/layout.css", import.meta.url),
       "utf8",
@@ -158,7 +158,6 @@ describe("HomeLead", () => {
     for (const [selector, lines] of [
       [".lead__grid--text .lead__headline", 2],
       [".lead__grid--text .lead__dek", 3],
-      [".lead__source", 2],
     ] as const) {
       const body = rule(selector);
       expect(body, selector).toContain("display: -webkit-box;");
@@ -169,6 +168,10 @@ describe("HomeLead", () => {
     expect(rule(".lead__grid--text .lead__headline")).toContain(
       "text-wrap: balance;",
     );
+    // The small title carries the journal, which must stay visible on a phone.
+    const source = rule(".lead__source");
+    expect(source).toContain("font-size: var(--text-xs);");
+    expect(source).not.toMatch(/line-clamp|-webkit-box|overflow/);
   });
 
   it("keeps the figures card for a press release pick", () => {

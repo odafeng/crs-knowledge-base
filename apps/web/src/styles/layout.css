@@ -286,11 +286,6 @@ body {
   line-clamp: 3;
 }
 .lead__source {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
   max-width: var(--measure);
   margin-block-start: var(--space-2);
   color: var(--ink-3);

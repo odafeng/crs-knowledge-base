@@ -88,6 +88,12 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-prac
       return el && { height: el.getBoundingClientRect().height, line: parseFloat(getComputedStyle(el).lineHeight) };
     });
     if (lead && lead.height > 2 * lead.line + 1) problems.push(`home: lead headline is ${lead.height}px, over two ${lead.line}px lines @390`);
+    // The pick's own title under the dek (with the journal) is shown whole, never clipped.
+    const source = await phone.evaluate(() => {
+      const el = document.querySelector('.lead__source');
+      return el && { clipped: el.scrollHeight > el.clientHeight, visible: el.innerText.trim(), full: el.textContent.trim() };
+    });
+    if (source && (source.clipped || source.visible !== source.full)) problems.push(`home: lead small title is cut @390: ${JSON.stringify(source.visible)}`);
     console.log('lead headline @390:', lead ? `${(lead.height / lead.line).toFixed(2)} lines` : 'press release lead, not clamped');
     await phone.close();
   }
