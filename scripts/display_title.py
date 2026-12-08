@@ -3,11 +3,13 @@
 python scripts/display_title.py [--database-url URL] [--kind paper news event] [--only ID ...] [--dry-run]
 
 The headline on the home page is the daily pick. A journal article's own title is long English with n counts, years
-and the journal; display_title is a reader-facing Chinese title of at most 30 characters instead. Claude writes a
-candidate from the item's public text only (abstract and entry fields, a story's text, a Newsroom event's revision and
-the quotes its claims rest on); never patient data. A candidate is stored only if the deterministic check below
-passes. A refused one is written once more, the model told which rules refused it; if that fails too, display_title
-stays null, the page shows the original title (which keeps its own column) and no_valid_short_title counts it.
+and the journal; display_title is a reader-facing Chinese title of display width at most 22 and at most 30 characters
+instead. Claude writes a candidate from the item's public text only (abstract and entry fields, a story's text, a
+Newsroom event's revision and the quotes its claims rest on); never patient data. A candidate is stored only if the
+deterministic check below passes. A refused one is written once more, the model told which rules refused it. If the
+rewrite is still too long, the original title is stored instead when it passes the same check; otherwise, or if the
+rewrite is refused for another rule, display_title stays null, the page shows the original title (which keeps its own
+column) and no_valid_short_title counts it. A title is never cut.
 
 Paper Watch fills it for new papers (paper_summary.summarize_new) and new stories (news_writer.write_news_for_new),
 the Newsroom pipeline for the events it stores. This command fills rows that are still null, e.g. older ones.
@@ -28,16 +30,19 @@ from content_store import DATABASE_ENV
 from paper_summary import entry_text, numbers, spelled
 from usage import USAGE
 
-MAX_CHARS = 30
+MAX_CHARS = 30  # code points, as the column's char_length check counts them
+MAX_WIDTH = 22  # display width (width()): two lines of the headline on a phone
 # Wording that tells a reader what to do or ranks a treatment absolutely, its synonyms, and the Simplified forms of
 # each. Allowed only when the item's own source text uses the same phrase. Both sides are compared without combining
 # marks (U+0301, the variation selector U+FE0F): Chinese phrases with every other non-alphanumeric character removed
-# too ("最 佳", "推·薦", "推_薦"); English ones case-insensitively with each run of them a single space, so
-# "lab estimate" and "lab-estimate" are not "best".
+# too ("最 佳", "推·薦", "推_薦"); English ones case-insensitively as whole words, so "suboptimal", "bestow" and
+# "lab-estimate" contain no phrase, while punctuation inside a word does not split it ("opti-mal" is "optimal").
 RECOMMENDATION_PHRASES = (
     "最佳", "建議使用", "首選", "優於所有", "必用", "recommended", "best",
-    "推薦", "優先", "第一選擇", "應使用", "最優", "首要", "標準治療", "preferred",
-    "建议使用", "首选", "优于所有", "推荐", "优先", "第一选择", "应使用", "最优", "标准治疗",
+    "推薦", "優先", "第一選擇", "應使用", "最優", "preferred",
+    "最好", "最理想", "宜使用", "應該使用", "建議採用", "金標準",
+    "optimal", "optimally", "superior", "superiorly",
+    "建议使用", "首选", "优于所有", "推荐", "优先", "第一选择", "应使用", "最优", "应该使用", "建议采用", "金标准",
 )  # fmt: skip
 # Treatment names that contain a recommendation word without recommending anything: best supportive care is the
 # comparator arm of many trials. Masked on both sides before the comparison, so they neither refuse a title nor let a
@@ -72,6 +77,8 @@ _UNSAFE = ("<", ">", "://", "www.")
 # Characters a reader cannot see or that break the line: controls (newline, tab), format characters (zero-width,
 # bidi overrides such as U+202E), the line and paragraph separators, private-use and unassigned code points.
 _HIDDEN = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cn"})
+# And three invisible combining marks (Mn) the categories miss: the Khmer inherent vowels and the grapheme joiner.
+_HIDDEN_CHARS = frozenset("឴឵͏")
 # Letters and symbols that render as blank space: Hangul fillers, the braille blank, the object replacement character.
 _BLANK = frozenset("ㅤ⠀ᅟᅠﾠ￼")
 # More combining marks in a row than this pile up over the line ("Zalgo" text); a title needs none.
@@ -92,18 +99,35 @@ _ZH_NUMBER = re.compile(
 _ZH_OVERLONG = re.compile(rf"[{_ZH_NUMERAL}]{{{_ZH_RUN + 1},}}")
 # Not 只 (Simplified 隻): it is also "only".
 _COUNTING = ("成", "位", "例", "人", "名", "年", "個月", "个月", "月", "倍", "次", "歲", "岁", "週", "周", "天", "日", "小時", "小时", "%", "趴", "組", "组", "項", "项", "種", "种", "級", "级", "隻", "家", "所", "條", "条", "顆", "颗", "件")  # fmt: skip
-# Words made of numerals that are not numbers: the duodenum, "in case", "by all means", "one by one".
-_NOT_NUMBERS = re.compile(rf"(?<![{_ZH_NUMERAL}])(?:十二指[腸肠]|萬一|万一|千萬|千万|一一)(?![{_ZH_NUMERAL}])")
+# What makes a lone numeral character _arabic() does not read a quantity ("參位", "廿天", "Ⅻ位"). Wider than
+# _COUNTING, which _arabic() uses for the numerals it reads, where 十分 ("very") and 一個 ("a") are words.
+_UNITS = (*_COUNTING, "分", "個", "个", "％")
+# Words made of numerals that are not numbers: the duodenum, "in case", "by all means", "one by one", "a kind of",
+# primary, secondary and tertiary prevention.
+_NOT_NUMBERS = re.compile(
+    rf"(?<![{_ZH_NUMERAL}])(?:十二指[腸肠]|萬一|万一|千萬|千万|一一|一[種种]|[一二三][級级](?:預防|预防))(?![{_ZH_NUMERAL}])"
+)
+# What may stand between a numeral and the numeral or unit after it and still be read as one number: whitespace
+# (NBSP and the full-width space are spaces after NFKC), middle dots and combining marks such as U+FE0F. Format
+# characters (zero-width, soft hyphen, bidi) are already gone after _fold().
+_GAP_DOTS = frozenset("·・‧")
+# Roman numerals: NFKC would make Ⅻ the letters XII, so the numeral check keeps them as they are.
+_ROMAN = re.compile("([Ⅰ-Ⅻⅰ-ⅻ])")
 _ZH_SPACED = re.compile(rf"(?<=[{_ZH_NUMERAL}])\s+(?=[{_ZH_NUMERAL}點点成])")
 _TENTHS = re.compile(r"(?<![\d.])([1-9])成")  # "2成" is 20%
 _ARABIC_LARGE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*([萬万億亿])")  # "3萬" is 30000, "1.2億" 120000000
 # A share with no number in it. Allowed only when the source has the same wording; a lone 半 ("半年") is not one.
 _VAGUE = ("一半", "過半", "过半", "近半")
-_FRACTION = re.compile(rf"[\d{_ZH_NUMERAL}]+分之[\d{_ZH_NUMERAL}]+")  # 三分之一; 百分之… is already a percentage
+_FRACTION = re.compile(rf"[\d{_ZH_NUMERAL}]{{1,20}}分之[\d{_ZH_NUMERAL}]{{1,20}}")  # 三分之一; 百分之… is a percentage
 
 SCHEMA = {
     "type": "object",
-    "properties": {"display_title": {"type": "string", "description": "30 字以內的繁體中文標題"}},
+    "properties": {
+        "display_title": {
+            "type": "string",
+            "description": "顯示寬度 22 以內（中文字算 1，英文字母、數字與空白算 0.5）、最多 30 字的繁體中文標題",
+        }
+    },
     "required": ["display_title"],
     "additionalProperties": False,
 }
@@ -111,7 +135,7 @@ SCHEMA = {
 PROMPT = """你替一個給台灣大腸直腸外科醫師看的實證網站，替首頁頭條寫一個短標題。原本的標題常是英文、帶收案數、年份和期刊，在手機上會占七行。
 
 規則：
-- 繁體中文、台灣用語，30 個字以內（英文字母與空白也算字），手機上最多兩行。
+- 繁體中文、台灣用語，手機上最多兩行：顯示寬度 22 以內，中文字、全形符號與 emoji 每個算 1，英文字母、數字、半形符號與空白每個算 0.5；總字數（英文字母與空白也算字）不超過 30。
 - 寫出族群與最重要的發現，格式像「族群：治療與最重要的結果」。
 - 不寫收案數（n=）、年份或年份區間、期刊名稱或縮寫。
 - 數字盡量不寫；要寫就只能照抄下面原文出現過的寫法。
@@ -143,12 +167,48 @@ def _tight(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def _unmarked(text: str) -> str:
+    """Folded and decomposed, combining marks (Mn, Me) dropped: "bést" is "best", "推" + U+FE0F + "薦" is "推薦"."""
+    return "".join(c for c in unicodedata.normalize("NFD", _fold(text)) if unicodedata.category(c) not in ("Mn", "Me"))
+
+
 def _bare(text: str) -> str:
-    """Folded and decomposed, combining marks (Mn, Me) dropped and each run of other non-alphanumeric characters made
-    one space: "推·薦", "推。薦" and "推" + U+FE0F + "薦" are all "推 薦", "bést" is "best", "lab-estimate" is
-    "lab estimate"."""
-    kept = (c for c in unicodedata.normalize("NFD", _fold(text)) if unicodedata.category(c) not in ("Mn", "Me"))
-    return re.sub(r"[\W_]+", " ", "".join(kept))
+    """_unmarked(), each run of other non-alphanumeric characters made one space: "推·薦", "推。薦" and "推_薦" are
+    all "推 薦", "lab-estimate" is "lab estimate"."""
+    return re.sub(r"[\W_]+", " ", _unmarked(text))
+
+
+def _glued(text: str) -> str:
+    """_unmarked(), punctuation removed but whitespace kept as one space: "opti-mal" is "optimal", "lab-estimate" is
+    "labestimate", "best option" stays two words."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]|_", "", _unmarked(text)))
+
+
+def _is_numeral(c: str) -> bool:
+    """A character with a Unicode numeric value that is not a digit: 一, 十, 廿, 壹, 參, 億, 京, Ⅻ."""
+    return unicodedata.category(c) != "Nd" and unicodedata.numeric(c, None) is not None
+
+
+def _is_gap(c: str) -> bool:
+    return c.isspace() or c in _GAP_DOTS or unicodedata.category(c) in ("Mn", "Me")
+
+
+def _close_gaps(text: str) -> str:
+    """Remove what stands between a numeral and the numeral or unit after it: "三·成", "三" + U+FE0F + "成",
+    "兩 倍" and "Ⅻ 位" are "三成", "兩倍" and "Ⅻ位". Linear: each gap is scanned at most twice."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        out.append(c)
+        i += 1
+        if _is_numeral(c):
+            j = i
+            while j < len(text) and _is_gap(text[j]):
+                j += 1
+            if j > i and j < len(text) and (_is_numeral(text[j]) or text.startswith(_UNITS, j)):
+                i = j
+    return "".join(out)
 
 
 def _zh_value(run: str) -> int:
@@ -179,7 +239,7 @@ def _large(m: re.Match[str]) -> str:
 def _arabic(text: str) -> str:
     """Chinese numerals as Arabic ones (四十三 -> 43, 百分之四十三 -> 43%, 三點五 -> 3.5), "兩成"/"2成" as 20 and
     "3萬" as 30000, so a number is compared by value whichever way the candidate or the source writes it."""
-    text = _ARABIC_LARGE.sub(_large, _ZH_SPACED.sub("", text))  # before 萬 alone can be read as 10000
+    text = _ARABIC_LARGE.sub(_large, _ZH_SPACED.sub("", _close_gaps(text)))  # before 萬 alone can be read as 10000
     text = _NOT_NUMBERS.sub(lambda m: "#" * len(m.group()), text)
 
     def number(m: re.Match[str]) -> str:
@@ -189,17 +249,63 @@ def _arabic(text: str) -> str:
         value = str(_zh_value(run)) + ("." + "".join(str(_ZH_DIGITS[c]) for c in decimals) if decimals else "")
         return value + ("%" if percent else "")
 
-    return _TENTHS.sub(r"\g<1>0", _ZH_NUMBER.sub(number, text))
+    # 億 after a converted run ("二十億" -> "20億") is multiplied out too, as it is after an Arabic number.
+    return _ARABIC_LARGE.sub(_large, _TENTHS.sub(r"\g<1>0", _ZH_NUMBER.sub(number, text)))
 
 
-def _numeral_chars(text: str) -> set[str]:
-    """Numeral characters _arabic() does not read (廿, 卅, 壹, 參, 億 ...: any with a Unicode numeric value). Digits
-    are left to numbers(), and the numerals it does read are either numbers by now or words (一線, 三期)."""
-    return {
-        c
-        for c in text
-        if c not in _ZH_NUMERAL and unicodedata.category(c) != "Nd" and unicodedata.numeric(c, None) is not None
-    }
+def _numeral_text(text: str) -> str:
+    """_arabic(_fold(text)), with Roman numerals kept as one numeral character each instead of NFKC's letters."""
+    parts = _ROMAN.split(text)
+    return _arabic("".join(p.casefold() if i % 2 else _fold(p) for i, p in enumerate(parts)))
+
+
+def _quantities(text: str) -> list[str]:
+    """Numeral expressions _arabic() does not read, on _numeral_text(): a run of two or more numeral characters with
+    one it does not read in it (壹拾參, 貳零貳陸, 三億), or one such character alone before a unit (參位, 廿天, Ⅻ位).
+    One alone and before no unit is a word or a name (北京, 陸續, 參與, 壹), not a quantity. The numerals _arabic()
+    reads are numbers by now, or words (一線, 三期); digits are left to numbers()."""
+    found: list[str] = []
+    i = 0
+    while i < len(text):
+        if not _is_numeral(text[i]):
+            i += 1
+            continue
+        j = i
+        while j < len(text) and _is_numeral(text[j]):
+            j += 1
+        run = text[i:j]
+        if any(c not in _ZH_NUMERAL for c in run):
+            if len(run) > 1:
+                found.append(run)
+            elif unit := next((u for u in _UNITS if text.startswith(u, j)), None):
+                found.append(run + unit)
+        i = j
+    return found
+
+
+def width(text: str) -> float:
+    """Display width on the page, as the length limit counts it: after NFKC, without hidden and blank characters,
+    a combining mark (Mn) or format character (Cf) is 0, an East Asian wide or full-width character (CJK, emoji) is
+    1 and any other character 0.5."""
+    total = 0.0
+    for c in unicodedata.normalize("NFKC", text):
+        category = unicodedata.category(c)
+        if category in _HIDDEN or c in _HIDDEN_CHARS or c in _BLANK or category == "Mn":
+            continue
+        total += 1 if unicodedata.east_asian_width(c) in ("W", "F") else 0.5
+    return total
+
+
+def too_long(title: str | None) -> list[str]:
+    """Why a title does not fit the headline: more than MAX_CHARS code points (the column's char_length check) or
+    display width more than MAX_WIDTH. Both are checked; either one is enough."""
+    text = (title or "").strip()
+    found = []
+    if len(text) > MAX_CHARS:
+        found.append(f"{len(text)} characters, more than {MAX_CHARS}")
+    if (wide := width(text)) > MAX_WIDTH:
+        found.append(f"display width {wide:g}, more than {MAX_WIDTH}")
+    return found
 
 
 def _longest_mark_run(text: str) -> int:
@@ -231,30 +337,42 @@ def _names_journal(text: str, sources: str, journal: str) -> bool:
     return not re.search(bounded, _bare(_JOURNAL_FIELD.sub("", sources)))
 
 
-def _unrecommending(words: str) -> tuple[str, str]:
-    """(words, joined) as the recommendation check compares them, with NOT_RECOMMENDATIONS masked by "#" (which is in
-    no phrase, so the text on either side of a mask is not joined into one)."""
+def _unrecommending(text: str) -> tuple[tuple[str, str], str]:
+    """((words, glued), joined) as the recommendation check compares them: English phrases as whole words in either
+    _bare() or _glued() text, Chinese ones in `joined`, _bare() without its spaces. NOT_RECOMMENDATIONS are masked by
+    "#" (which is in no phrase, so the text on either side of a mask is not joined into one)."""
+    words, glued = _bare(text), _glued(text)
     for phrase in NOT_RECOMMENDATIONS:
         if phrase.isascii():
-            words = words.replace(phrase, "#")
+            words, glued = words.replace(phrase, "#"), glued.replace(phrase, "#")
     joined = words.replace(" ", "")
     for phrase in NOT_RECOMMENDATIONS:
         if not phrase.isascii():
             joined = joined.replace(phrase, "#")
-    return words, joined
+    return (words, glued), joined
+
+
+def _has_phrase(phrase: str, english: tuple[str, str], joined: str) -> bool:
+    if not phrase.isascii():
+        return phrase in joined
+    word = re.compile(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])")
+    return any(word.search(text) for text in english)
 
 
 def problems(title: str | None, sources: str, journal: str | None = None) -> list[str]:
-    """Why a candidate cannot be stored (ADR-0051); empty when it may be. `sources` is the item's own text."""
+    """Why a candidate cannot be stored (ADR-0051); empty when it may be. `sources` is the item's own text.
+
+    A title that is too long (too_long()) is refused for that alone, before any other rule reads it, so an overlong
+    candidate never reaches the patterns below."""
     text = (title or "").strip()
     if not text:
         return ["empty"]
-    found: list[str] = []
+    if found := too_long(text):
+        return found
     if not _CJK.search(text):
         found.append("no Chinese characters")
-    if len(text) > MAX_CHARS:
-        found.append(f"{len(text)} characters, more than {MAX_CHARS}")
-    if hidden := sorted({f"U+{ord(c):04X}" for c in text if unicodedata.category(c) in _HIDDEN}):
+    hidden = {c for c in text if unicodedata.category(c) in _HIDDEN or c in _HIDDEN_CHARS}
+    if hidden := sorted(f"U+{ord(c):04X}" for c in hidden):
         found.append(f"control or format characters: {', '.join(hidden)}")
     if blank := sorted({f"U+{ord(c):04X}" for c in text if c in _BLANK}):
         found.append(f"blank characters: {', '.join(blank)}")
@@ -274,11 +392,10 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         found.append(f"a Chinese numeral run longer than {_ZH_RUN} characters")
     if journal and _names_journal(text, sources, journal):
         found.append(f"contains the journal {journal}")
-    (words, joined), (source_words, source_joined) = _unrecommending(_bare(text)), _unrecommending(_bare(sources))
+    (english, joined), (source_english, source_joined) = _unrecommending(text), _unrecommending(sources)
     for phrase in RECOMMENDATION_PHRASES:
         wording = phrase.casefold()
-        here, there = (words, source_words) if wording.isascii() else (joined, source_joined)
-        if wording in here and wording not in there:
+        if _has_phrase(wording, english, joined) and not _has_phrase(wording, source_english, source_joined):
             found.append(f"recommendation wording not in the source: {phrase}")
     tight, source_tight = _tight(folded), _tight(source_folded)
     counted_tight, source_counted_tight = _tight(counted), _tight(source_counted)
@@ -289,8 +406,12 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
     allowed = numbers(source_counted) | spelled(source_counted)
     if missing := sorted(numbers(counted) - allowed):
         found.append(f"numbers not in the source: {', '.join(missing)}")
-    if unsourced := sorted(_numeral_chars(counted) - set(source_folded)):
-        found.append(f"numeral characters not in the source: {' '.join(unsourced)}")
+    # The sources are read for quantities only when the title has one: a long source is scanned character by character.
+    if quantities := _quantities(_numeral_text(text)):
+        source_quantities = set(_quantities(_numeral_text(sources)))
+        if unsourced := [q for q in quantities if q not in source_quantities]:
+            chars = sorted({c for q in unsourced for c in q if _is_numeral(c) and c not in _ZH_NUMERAL})
+            found.append(f"numeral characters not in the source: {' '.join(chars)}")
     return found
 
 
@@ -298,31 +419,61 @@ RETRY = "\n\n上一個標題沒有通過檢查，沒通過的規則：\n{rules}\
 
 
 def _rule(finding: str) -> str:
-    """A refusal as the retry prompt names it: the rule only, never the numbers, words or journal it quoted."""
+    """A refusal as the retry prompt names it: the rule only, never the numbers, words or journal it quoted, nor the
+    measured length or width."""
+    if finding.startswith("display width "):
+        return f"display width more than {MAX_WIDTH}"
     rule = finding.split(":", 1)[0]
     return "contains the journal" if rule.startswith("contains the journal") else rule
 
 
-def generate(call: Caller, item: str, sources: str, journal: str | None = None) -> tuple[str | None, list[str]]:
+def _checked(title: str, sources: str, journal: str | None) -> list[str]:
+    try:
+        return problems(title, sources, journal)
+    except Exception as exc:  # the type only: the message may quote the item's text
+        return [f"check failed: {type(exc).__name__}"]
+
+
+def generate(
+    call: Caller, item: str, sources: str, journal: str | None = None, original: str | None = None
+) -> tuple[str | None, list[str]]:
     """A candidate, kept only if it passes the check. A refused candidate is written once more, the second prompt
-    told which rules refused it (ADR-0051); the check is the same both times. A failed call is not retried. A failed
-    call or check is a refusal, never an exception; what is returned with None is why the last candidate failed."""
+    told which rules refused it (ADR-0051); the check is the same both times. When the rewrite is still too long
+    (too_long()), the item's `original` title is returned instead if it passes the same check; it is never cut. A
+    failed call is not retried. A failed call or check is a refusal, never an exception; what is returned with None is
+    why the last candidate failed."""
     prompt = PROMPT.format(item=item)
     found: list[str] = []
+    candidate = ""
     for _ in range(2):
         try:
             candidate = call(prompt).strip()
         except Exception as exc:  # a display title is optional; the item is published either way
             return None, [f"generation failed: {type(exc).__name__}"]
-        try:
-            found = problems(candidate, sources, journal)
-        except Exception as exc:  # the type only: the message may quote the item's text
-            found = [f"check failed: {type(exc).__name__}"]
+        found = _checked(candidate, sources, journal)
         if not found:
             return candidate, []
         rules = dict.fromkeys(_rule(f) for f in found)
         prompt = PROMPT.format(item=item) + RETRY.format(rules="\n".join(f"- {r}" for r in rules))
+    fallback = (original or "").strip()
+    if fallback and too_long(candidate) and not _checked(fallback, sources, journal):
+        return fallback, []
     return None, found
+
+
+def original_title(kind: str, row: dict[str, Any]) -> str:
+    """The title the page shows when there is no display title (apps/api daily.py): a paper's summary title when it
+    has a summary with a takeaway, else the regimen with the journal and year in full-width parentheses; a story's or
+    an event's headline."""
+    if kind == "paper":
+        summary = row.get("summary")
+        if isinstance(summary, dict):
+            title, takeaway = str(summary.get("title") or "").strip(), str(summary.get("takeaway") or "").strip()
+            if title and takeaway:
+                return title
+        return f"{row.get('regimen')}（{row.get('journal')} {row.get('year')}）"
+    headline = row.get("headline")
+    return "".join(headline) if isinstance(headline, list) else str(headline or "")
 
 
 def claude(client: Any) -> Caller:
@@ -440,7 +591,8 @@ def fill(
     abstract: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Generate, check and store titles for `kind` rows that have none; returns what was written and why not.
-    no_valid_short_title counts the rows whose candidate was refused after its retry (or whose call failed)."""
+    no_valid_short_title counts the rows left without one: the candidate was refused after its retry (and the original
+    title could not stand in for it), or the call failed."""
     report: dict[str, Any] = {"written": [], "skipped": {}, "no_valid_short_title": 0}
     for row in _rows(conn, kind, only):
         if kind == "paper":
@@ -450,7 +602,8 @@ def fill(
             item, sources = news_text(row)
         else:
             item, sources = event_text(row)
-        title, found = generate(call, item, sources, row.get("journal") if kind != "event" else None)
+        journal = row.get("journal") if kind != "event" else None
+        title, found = generate(call, item, sources, journal, original_title(kind, row))
         if dry_run:
             print(json.dumps({"kind": kind, "id": row["id"], "title": title, "problems": found}, ensure_ascii=False))
         if title is None:
@@ -479,7 +632,7 @@ def fill_new(kind: str, ids: list[str]) -> None:
             report = fill(conn, kind, claude(Anthropic(api_key=ANTHROPIC_API_KEY)), only=ids, abstract=abstract_for)
         print(f"  [Display title] {kind}: {json.dumps(report, ensure_ascii=False)}")
     except Exception as exc:  # the items are already published; the page falls back to the original title
-        print(f"  [Display title] {kind} not written: {type(exc).__name__}: {exc}")
+        print(f"  [Display title] {kind} not written: {type(exc).__name__}")  # the type only: never the message
 
 
 def main(argv: list[str] | None = None) -> int:

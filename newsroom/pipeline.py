@@ -427,7 +427,8 @@ def write_display_title(
     conn: Any, title_caller: ModelCaller, event_id: str, draft: dict[str, Any], verified_text: str
 ) -> tuple[bool, float]:
     """A short headline title for a stored event (ADR-0051), checked against the draft and the re-fetched source text
-    before it is stored. Returns (stored, cost), the cost of every call including generate()'s one retry. Never raises: the event is stored and published either way, and the
+    before it is stored; when the rewrite is still too long, the draft's headline is stored instead if it fits and passes
+    the same check. Returns (stored, cost), the cost of every call including generate()'s one retry. Never raises: the event is stored and published either way, and the
     page falls back to the headline."""
     spent = {"usd": 0.0}
 
@@ -438,7 +439,7 @@ def write_display_title(
 
     quotes = "\n".join(str(c.get("evidence_quote") or "") for c in draft.get("claims") or [])
     item, sources = event_text({**draft, "quotes": quotes}, verified_text)
-    title, _ = generate(call, item, sources)
+    title, _ = generate(call, item, sources, original=str(draft.get("headline") or ""))
     if title is None:
         return False, spent["usd"]
     try:

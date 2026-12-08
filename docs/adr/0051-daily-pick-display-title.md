@@ -86,18 +86,24 @@ Not covered: writers outside `import_content.py`. No other code path updates the
 Quincy's review of #447 listed eight low-severity items, and Paul decided to handle all of them in one follow-up PR. This section covers items 2, 5 and 6. Where it disagrees with the sections above, this section wins. There is no migration, and `apps/web` is unchanged.
 
 ### Numeral characters the conversion does not read (item 2)
-廿, 卅, 卌, the financial numerals (壹 貳 參 叁 肆 伍 陸 柒 捌 玖 拾 佰 仟), 億 and their Simplified forms got past both the numbers rule and the year rule: 貳零貳陸年, 壹拾參趴 and 共參位 were all accepted. The conversion table is not extended to cover them. Instead, a title is refused when it contains a numeral character that the source text does not contain. A numeral character is any character with a Unicode numeric value, with two exceptions. Digits are left to rule (a), which compares them by value. The characters the conversion already reads (〇 零 一 二 兩 两 三 四 五 六 七 八 九 十 百 千 萬 万) are also left out: after conversion they are either numbers or words such as 一線, 第一, 三期, 進一步 and 十二指腸, and those words still pass.
+廿, 卅, 卌, the financial numerals (壹 貳 參 叁 肆 伍 陸 柒 捌 玖 拾 佰 仟), 億 and their Simplified forms got past both the numbers rule and the year rule: 貳零貳陸年, 壹拾參趴 and 共參位 were all accepted. The conversion table is not extended to cover them. Instead, a title is refused when it uses one of them as a quantity that the source text does not have. A numeral character is any character with a Unicode numeric value except a digit, so it also covers the Roman numerals Ⅰ to Ⅻ and ⅰ to ⅻ (see the PR #450 addendum below for how they survive NFKC). A title is refused in exactly two cases:
+- a run of two or more numeral characters, at least one of them one the conversion does not read (壹拾參, 貳零貳陸, 三億), that is not also a run in the source text;
+- one such character standing alone right before a unit (參位, 廿天, Ⅻ位), when the source does not have the same character and unit.
 
-An Arabic number followed by 萬 or 億 is multiplied out before the comparison, so 3萬 is 30000 and 1.2萬 is 12000. When the source has only 3, a title with 3萬 is refused. When the source has 30000 or 3萬, it passes.
+The units are the counting words below (成, 位, 例, 人, 名, 年, 月, 倍, 次, 歲, 週, 天, 項, 種, 級, 家, 所 …, %, 趴) plus 分, 個 (个) and the full-width ％. Before either check, whatever stands between a numeral and the numeral or unit after it is removed: whitespace (NBSP and the full-width space are spaces after NFKC), line breaks, the middle dots ·, ・ and ‧, and combining marks (Mn and Me, which include the variation selector U+FE0F and the grapheme joiner U+034F). Zero-width characters, the word joiner, the soft hyphen and bidi controls are format characters, which folding has already removed. So 參 位, 參·位 and 參 + U+FE0F + 位 are all 參位. The same removal happens before the conversion, so 三·成 is 30, and 兩 倍 and 十 例 are 2 and 10.
 
-Trade-offs. The check looks at single characters, not numbers. A source that contains 參 anywhere, for example in 參與, therefore allows 共參位. Unicode also gives a numeric value to some characters that are usually ordinary words, among them 京, 什, 兆, 拐, 洞, 漆, 參 and 陸. A title that uses one of them as a word (北京, 陸續) is refused when the source does not have that character, and the page shows the original title.
+A numeral character alone and not before a unit is a word or a name, and passes: 北京, 陸續, 參與, 壹. Digits are left to rule (a), which compares them by value. The characters the conversion already reads (〇 零 一 二 兩 两 三 四 五 六 七 八 九 十 百 千 萬 万) are left to the conversion. After it they are either numbers or words such as 一線, 第一, 三期, 進一步 and 十二指腸, and those words still pass. The wider unit list does not apply to them, so 十分 ("very") and 一個 ("a") stay words.
+
+An Arabic number followed by 萬 or 億 is multiplied out before the comparison, so 3萬 is 30000 and 1.2萬 is 12000. When the source has only 3, a title with 3萬 is refused. When the source has 30000 or 3萬, it passes. The same happens after a converted Chinese number, so 二十億 is 2000000000 and not 20 followed by a word.
+
+Trade-offs. A numeral character used as a quantity before a word that is not in the unit list (壹元, 參篇) is not refused. A run is compared whole, so a source with 壹拾參 does not allow 壹拾, and a source that has 參 only in 參與 no longer allows 共參位. Grade written with a Roman numeral (Ⅲ級) is refused when the source writes "grade 3", and the page shows the original title. Roman numerals typed as letters (XII 位) are ordinary letters and pass.
 
 ### Shares and counts with no number in them (item 5)
 一半, 過半 (过半), 近半 and any X分之Y such as 二分之一 or 三分之一 are refused unless the source has the same wording. They are compared with whitespace removed, and X分之Y after numeral conversion, so 十二分之一 in a title matches 十二分之一 in the source. 百分之… is still a percentage and is compared by value. A lone 半, as in 半年, is not refused.
 
 The counting words now also include 種, 級, 隻, 家, 所, 條, 顆 and 件, plus the Simplified 种, 级, 条 and 颗, so 七種, 五級 and 七家 count as numbers. 只 (Simplified 隻) is left out because it also means "only".
 
-Trade-offs. A single numeral before one of these words is now a number. 一種 ("a kind of"), 二級預防 (secondary prevention) and 三級醫院 (tertiary hospital) are refused when the source has neither that number nor the same Chinese wording, for example when the source is an English abstract that says "secondary prevention". Roman numerals (IV, XII after NFKC) are still not checked, since IV 期 is a normal stage.
+Trade-offs. A single numeral before one of these words is now a number, so 三種藥物 needs 3 in the source. 一種 ("a kind of") and 一級預防, 二級預防 and 三級預防 (primary, secondary and tertiary prevention), with their Simplified forms, are masked like 十二指腸 and pass. 三級醫院 (tertiary hospital) and 二級併發症 are still refused when the source has neither that number nor the same Chinese wording, for example when the source is an English abstract. Roman numerals are covered by the numeral-character rule above; Ⅳ期 passes because 期 is not a unit.
 
 ### Private-use, unassigned and blank characters, and stacked marks (item 6)
 The hidden-character rule now also covers Unicode categories Co (private use, such as U+E000) and Cn (unassigned, such as U+0378). They are reported under the same finding as control and format characters. A separate finding refuses characters that render as blank space: the Hangul fillers U+3164, U+FFA0, U+115F and U+1160, the braille blank U+2800 and the object replacement character U+FFFC. A run of more than two combining marks (category Mn) is refused as well. Twenty marks stacked on one letter fit in 30 code points but spill over the lines around them. The full-width space U+3000 is still allowed.
@@ -112,7 +118,7 @@ Rule (b) used to remove only whitespace from Chinese phrases. 推·薦, 推-薦,
 
 The list now also has 最優, 首要, 標準治療 and "preferred", plus the Simplified forms 最优 and 标准治疗 (首要 is written the same in both scripts).
 
-Trade-offs. Removing punctuation can join the end of one clause to the start of the next. 安全性優，先前研究… reads as 優先 and is refused, and the same join in a source can allow a phrase. 首要 is also part of 首要終點 (primary endpoint), and 標準治療 is part of 對比標準治療 (versus standard of care). When the source is an English abstract, a title with either phrase is refused and the page shows the original title. Not covered: the other synonyms the review listed (最好, 最理想, 宜使用, 應該使用, 建議採用, 金標準, optimal, superior), and Cyrillic or Greek look-alike letters such as the е in bеst.
+Trade-offs. Removing punctuation can join the end of one clause to the start of the next. 安全性優，先前研究… reads as 優先 and is refused, and the same join in a source can allow a phrase. 首要 and 標準治療 were on the list here, but they are part of 首要終點 (primary endpoint) and 對比標準治療 (versus standard of care), which titles need, so the PR #450 addendum below removed them. The other synonyms the review listed (最好, 最理想, 宜使用, 應該使用, 建議採用, 金標準, optimal, superior) are refused since that addendum. Cyrillic or Greek look-alike letters (the Cyrillic о, е or а in "optimal", the е in bеst) still get through; that bypass is an observation item in #443 and is not handled here.
 
 ### Sample-size labels (item 4) and the boundary before n (Codex P2)
 #439 checked rule (c) on text with all whitespace removed. That also removed the boundary in front of n. mCRC n=241 was read as mcrcn=241, the `(?<![a-z])` lookbehind saw the c, and the title passed, although it had been refused before #439. Rule (c) now runs on folded text with its whitespace kept, and the pattern allows whitespace inside the label: `(?<![a-z])n\s*[=:為为是]`. n = 241, n ＝ 241 and ｎ：241 are still caught (via NFKC), and n 為 241 and n 是 241 are now caught too. A word that ends in n, such as "regimen 為主" or "Conversion 是", is not the label.
@@ -177,6 +183,45 @@ The daily check is the comment-digest job. `apps/api/src/guthub_api/newsroom_adm
 At most one more call per item, and only when the first candidate is refused. The retry prompt is the first prompt plus a few short rule names. In the Newsroom both calls go through the charged title caller, so both count toward the run's cost and the monthly budget, and neither counts as a draft. `write_display_title` returns the cost of both. In Paper Watch both are recorded by `USAGE`.
 
 Trade-offs. A refused first try now costs a second call, and some items still end up with no title. The retry prompt does not show the model what it wrote, only which rules it broke. A model that does not see its own mistake may repeat it, but nothing from the refused title goes back out. The count does not tell a refused candidate from a failed call or write. For that, the backfill's `skipped` map and the Newsroom's store-failure log line are still there.
+
+### When there is no title caller
+`draft_and_gate` writes a title, and counts `no_valid_short_title`, only when it is given a `title_caller`. When `title_caller is None` (tests and callers that do not ask for titles), no title is attempted and `no_valid_short_title` is not counted, so the key is absent from `counts` and `run_summary()` reports 0. The count means "a title was attempted and none was stored", not "this event has no title".
+
+## Addendum (2026-12-08, PR #450 follow-up): narrower numeral rule, more recommendation words, display width
+This section follows Quincy's offline probe of PR #450 and two decisions by Paul. Where it disagrees with the sections above, this section wins. There is no migration and no change to the database, `apps/web` or the workflows. Titles already stored are not touched; the next pipeline run writes new items under these rules.
+
+### Numeral characters
+The numeral-character rule from the #447 item 2 section refused any such character missing from the source, so 北京, 陸續 and 參與 were refused against an English abstract. It now refuses a run of two or more, or a single one before a unit. The rule, the unit list and the characters removed between a numeral and its unit are described in that section, which has been rewritten to match.
+
+Roman numerals. NFKC turns Ⅻ into the letters XII, so "Ⅻ 位" passed. There were two possible fixes: run the same check on the source as well, or add Ⅰ to Ⅻ and ⅰ to ⅻ to the numeral characters. Paul chose the second. The first would not have caught this case: the title side never saw a numeral at all. The numeral check now folds the text with the Roman numerals cut out first and put back afterwards, so they reach it as single numeral characters. Every other rule still sees XII.
+
+### Recommendation words
+- Removed: 首要 and 標準治療 (and 标准治疗). 首要終點, 對比標準治療 and 標準治療 on its own now pass.
+- Added: 最好, 最理想, 宜使用, 應該使用, 建議採用 and 金標準, the Simplified 应该使用, 建议采用 and 金标准, and the English optimal, optimally, superior and superiorly. Chinese phrases get the same treatment as the rest of the list: punctuation, NBSP and combining marks are removed before the comparison, so 最-好, 最·好, 最 + U+FE0F + 好, 最_好, 金-標準 and 建議—採用 are refused.
+- English phrases are matched as whole words. NFKC, casefolding and dropping combining marks come first, then no Latin letter or digit may stand right before or after the phrase. Chinese next to it counts as a boundary, so 為optimal一線 is refused. suboptimal, bestow and bestseller pass. An English phrase is looked for twice: once with every run of non-alphanumeric characters made one space ("best option"), and once with punctuation removed but spaces kept, so "opti-mal" is "optimal" while "lab-estimate" becomes "labestimate", where "best" is not a whole word. Full-width ｏｐｔｉｍａｌ and opti + U+0301 + mal are refused too.
+- optimally and superiorly are phrases of their own. Quincy's probe expected "optimal" to be refused inside "optimally". With whole-word matching it is not, but optimally is refused as itself, and suboptimal passes, as Paul asked.
+- The best supportive care mask is unchanged and still applies to both forms of the text.
+
+Trade-offs. 最好 is also part of 最好發 ("most often occurs in"), and "superior" is also anatomy (superior rectal artery). When the source does not use the same word, such a title is refused and the page shows the original title. Look-alike letters from other scripts are not handled (#443).
+
+### Hidden characters and the backfill log
+U+17B4 and U+17B5 (the Khmer inherent vowels) and U+034F (the combining grapheme joiner) render as nothing but are combining marks, not format characters. They are now refused under the same finding as control and format characters. `fill_new` printed the exception message when Paper Watch's title step failed. It now prints the type only, as the Newsroom hook does, because the message can quote a connection string or the item's text.
+
+### Display width 22 and 30 code points
+The length limit now lives in the backend only, which both generates and checks the title. A title must pass both of these limits:
+- at most 30 code points, the same count as the column's `char_length` check;
+- display width at most 22, which is two lines of the headline on a phone. `width()` applies NFKC and drops the characters the hidden and blank rules refuse. It then counts Mn and Cf as 0, a character whose `unicodedata.east_asian_width` is W or F (CJK, full-width forms, most emoji) as 1, and anything else as 0.5. There is no hand-kept table. A full-width colon is ASCII after NFKC and counts 0.5. An emoji that Unicode marks as narrow, such as ❤ (U+2764), also counts 0.5.
+
+`problems()` checks the two limits first. A title over either one is refused for that alone, before any other rule reads it, so an overlong candidate never reaches the patterns. The quantifiers in the fraction pattern are capped at 20 as well. This replaces rule (f) of the Decision.
+
+A title over either limit is not cut and gets no "…":
+1. The candidate is rewritten once, the retry prompt naming the limit. This is the same single retry as for any other rule, not an extra one. The width finding goes into the prompt as the fixed name `display width more than 22`, without the measured width.
+2. If the rewrite is still too long, the item's original title is used instead, the title the page shows when there is no display title. For a paper that is its summary title when it has a summary with a takeaway, otherwise "regimen（journal year）". For a legacy story or an event it is the headline. This mirrors `_paper_copy()` in `apps/api/src/guthub_api/daily.py`.
+3. The original title goes through the same `problems()`, so both limits and every other rule apply. If it fails, nothing is stored and `no_valid_short_title` counts the item.
+
+A rewrite refused for a different rule still leaves the title null; the original title stands in only for a length failure. An original title that is stored counts as a title: it is in `written` and not in `no_valid_short_title`.
+
+Trade-offs. Running the whole check on the original title, not only the two limits, means a paper's "regimen（journal year）" is never stored, because it has a year. The page shows that same title when the column is null, so nothing visible is lost, and the column keeps holding only checked titles. An English candidate narrow enough for width 22 but over 30 code points takes the same path and is never written. The width counts what Unicode says, not what a given phone font draws, so a title of width 22 can still wrap onto a third line on some devices.
 
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049

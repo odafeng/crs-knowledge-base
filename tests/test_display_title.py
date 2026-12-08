@@ -78,11 +78,18 @@ def test_todays_headline_gets_the_good_title_and_the_raw_title_is_refused(raw: s
     # The model was given the entry, never the journal or the year as such.
     assert "Oncol Res" not in calls[0] and "year:" not in calls[0]
 
-    title, found = generate(stub(raw), item, sources, paper["journal"])
+    # The raw title is too long, which is refused before any other rule reads it; the original title (the same raw
+    # title, as the page builds it) is too long to stand in.
+    title, found = generate(stub(raw), item, sources, paper["journal"], display_title.original_title("paper", paper))
     assert title is None
+    assert found == [
+        f"{len(raw)} characters, more than 30",
+        f"display width {display_title.width(raw):g}, more than 22",
+    ]
+    # A short raw title is refused for every rule it breaks.
+    found = problems("mCRC (n=76)（Oncol Res 2026）", sources, paper["journal"])
     assert "no Chinese characters" in found and "contains n=" in found and "contains a year" in found
     assert "contains the journal Oncol Res" in found
-    assert any(f.startswith(f"{len(raw)} characters") for f in found)
 
 
 def test_the_backfilled_title_in_the_migration_passes_the_check() -> None:
@@ -105,7 +112,7 @@ def test_recommendation_wording_needs_the_same_phrase_in_the_source() -> None:
     candidate = "RAS 野生型 mCRC：panitumumab 為最佳一線標靶"  # 32 characters, so the length rule refuses it too
     _, sources = paper_text(PAPER)
     title, found = generate(stub(candidate), "", sources, "Oncol Res")
-    assert title is None and "recommendation wording not in the source: 最佳" in found
+    assert title is None and found == ["32 characters, more than 30"]  # too long, so no other rule is read
     short = "RAS 野生型：panitumumab 為最佳一線標靶"
     assert problems(short, sources, "Oncol Res") == ["recommendation wording not in the source: 最佳"]
     with_phrase = sources + "\n作者認為 panitumumab 是最佳一線標靶"
@@ -126,8 +133,8 @@ def test_recommendation_wording_needs_the_same_phrase_in_the_source() -> None:
         ("panitumumab 組 n = 76 轉化手術率最高", "contains n="),
         ("2016 年起 panitumumab 轉化手術率最高", "contains a year"),
         ("１９９９ 年 panitumumab 轉化手術率最高", "contains a year"),
-        ("回溯 2016-2024：panitumumab 轉化手術率最高", "contains a year"),
-        ("ONCOL. RES. 研究：panitumumab 轉化手術率最高", "contains the journal Oncol Res"),
+        ("回溯 2016-2024：panitumumab 轉化最高", "contains a year"),
+        ("ONCOL. RES. 研究：轉化手術率最高", "contains the journal Oncol Res"),
     ],
 )
 def test_each_rule_refuses_on_its_own(title: str, message: str) -> None:
@@ -135,9 +142,15 @@ def test_each_rule_refuses_on_its_own(title: str, message: str) -> None:
     assert message in problems(title, sources, "Oncol Res")
 
 
-def test_thirty_characters_is_the_limit() -> None:
-    assert problems("肝" * 30, "") == []
-    assert len(GOOD) == 30 and problems(GOOD + "。", paper_text(PAPER)[1]) == ["31 characters, more than 30"]
+def test_thirty_characters_and_display_width_22_are_the_limits() -> None:
+    assert problems("肝" * 22, "") == []
+    assert problems("肝" * 23, "") == ["display width 23, more than 22"]
+    assert problems("肝" * 30, "") == ["display width 30, more than 22"]
+    assert len(GOOD) == 30 and display_title.width(GOOD) == 21.5 and problems(GOOD, paper_text(PAPER)[1]) == []
+    assert problems(GOOD + "。", paper_text(PAPER)[1]) == [
+        "31 characters, more than 30",
+        "display width 22.5, more than 22",
+    ]
 
 
 def test_a_failed_call_stores_nothing() -> None:
@@ -233,11 +246,9 @@ def test_an_overlong_numeral_run_in_the_sources_is_no_number_and_no_error(source
 @pytest.mark.parametrize(
     "title",
     [
-        "肝轉移：" + "二" * 21,
-        "肝轉移：" + "二 " * 21,  # the spaces go before the run is measured
-        "肝轉移：三點" + "五" * 21,
-        HUGE,
-        HUGE_SPACED,
+        "二" * 21,  # display width 21: short enough for the other rules to read it
+        "二" * 10 + " " + "二" * 11,  # the space goes before the run is measured
+        "二" * 22,
     ],
 )
 def test_an_overlong_numeral_run_in_the_title_is_refused(title: str) -> None:
@@ -246,10 +257,17 @@ def test_an_overlong_numeral_run_in_the_title_is_refused(title: str) -> None:
     assert generate(stub(title), "", title) == (None, found)
 
 
+@pytest.mark.parametrize("title", ["肝轉移：三點" + "五" * 21, HUGE, HUGE_SPACED])
+def test_a_longer_numeral_run_is_refused_for_its_length(title: str) -> None:
+    found = problems(title, title)
+    assert found and all("more than" in f for f in found) and not any(OVERLONG in f for f in found)
+    assert generate(stub(title), "", title) == (None, found)
+
+
 def test_a_numeral_run_of_twenty_is_still_a_number() -> None:
     run = "二" * 20
-    assert problems(f"肝轉移：{run}位", f"{run} 位") == []
-    assert problems(f"肝轉移：{run}位", "") == [f"numbers not in the source: {'2' * 20}"]
+    assert problems(f"{run}位", f"{run} 位") == []
+    assert problems(f"{run}位", "") == [f"numbers not in the source: {'2' * 20}"]
 
 
 def test_the_newsroom_hook_survives_an_overlong_numeral_run() -> None:
@@ -258,7 +276,7 @@ def test_the_newsroom_hook_survives_an_overlong_numeral_run() -> None:
     draft = {**EVENT_DRAFT, "what_happened": HUGE}
     ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
     assert write_display_title(FakeConn(), lambda p, s: (ok, 0.001), "e1", draft, HUGE_SPACED) == (True, 0.001)
-    bad = {"display_title": "肛門膿瘍：" + "二" * 21}  # refused twice: the retry is charged too
+    bad = {"display_title": "二" * 21}  # refused twice: the retry is charged too
     assert write_display_title(FakeConn(), lambda p, s: (bad, 0.001), "e1", draft, HUGE) == (False, 0.002)
 
 
@@ -485,7 +503,7 @@ def test_ordinary_titles_and_up_to_two_marks_pass(title: str) -> None:
         ("肝轉移：推́薦 panitumumab", "推薦"),  # a combining acute accent (Mn)
         ("肝轉移：推⃝薦 panitumumab", "推薦"),  # a combining enclosing circle (Me)
         ("肝轉移：首、選 panitumumab", "首選"),
-        ("肝轉移：標準·治療 panitumumab", "標準治療"),
+        ("肝轉移：金·標準 panitumumab", "金標準"),
         ("肝轉移：bést panitumumab", "best"),  # NFKC makes it bést; the accent is still dropped
         ("肝轉移：PREFERRED panitumumab", "preferred"),
     ],
@@ -495,7 +513,8 @@ def test_punctuation_and_combining_marks_do_not_split_recommendation_wording(tit
 
 
 def test_recommendation_wording_in_the_source_counts_however_either_side_punctuates_it() -> None:
-    assert {"最優", "首要", "標準治療", "preferred", "最优", "标准治疗"} <= set(RECOMMENDATION_PHRASES)
+    assert {"最優", "preferred", "最优"} <= set(RECOMMENDATION_PHRASES)
+    assert not {"首要", "標準治療", "标准治疗"} & set(RECOMMENDATION_PHRASES)  # removed: see the tests below
     assert problems("肝轉移：推薦 panitumumab", CONCLUSION + "\n作者推·薦 panitumumab") == []
     assert problems("肝轉移：推-薦 panitumumab", CONCLUSION + "\n作者推薦 panitumumab") == []
     assert problems("肝轉移：preferred panitumumab", CONCLUSION + "\npanitumumab was preferred") == []
@@ -863,7 +882,7 @@ def test_a_title_refused_twice_is_not_tried_a_third_time(monkeypatch: pytest.Mon
     calls: list[str] = []
     title, found = generate(scripted(REFUSED, RAW_TITLE, GOOD, calls=calls), item, sources, "Oncol Res")
     assert title is None and len(calls) == 2  # a third call would have returned GOOD
-    assert "no Chinese characters" in found  # why the retry, the last candidate, failed
+    assert found[0] == f"{len(RAW_TITLE)} characters, more than 30"  # why the retry, the last candidate, failed
 
     monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1"}])
     conn, calls = FakeConn(), []
@@ -1038,6 +1057,300 @@ def test_the_importer_clears_titles_on_exactly_the_columns_they_are_written_from
 def test_paper_watch_hooks_do_nothing_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(display_title.DATABASE_ENV, raising=False)
     display_title.fill_new("paper", ["chiang-liver-limited"])  # returns without calling anything
+
+
+def test_a_failed_paper_watch_hook_prints_the_type_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Probe item 8: the message may quote a connection string or the item's text."""
+    import psycopg
+
+    secret = "postgresql://user:hunter2@db 肝轉移"
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(secret)
+
+    monkeypatch.setenv(display_title.DATABASE_ENV, "postgresql://unused")
+    monkeypatch.setattr(display_title, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(psycopg, "connect", broken)
+    display_title.fill_new("paper", ["p1"])
+    out = capsys.readouterr().out
+    assert out == "  [Display title] paper not written: RuntimeError\n"
+    assert "hunter2" not in out and "肝轉移" not in out
+
+
+# --- PR #450 follow-up: numeral characters, recommendation words, length -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "absent"),
+    [
+        ("北京研究：肝轉移轉化手術", "京"),  # 京 has a numeric value (10^16) but stands alone before no unit
+        ("陸續發表：肝轉移追蹤", "陸"),
+        ("參與試驗：肝轉移轉化手術", "參"),
+        ("壹：肝轉移轉化手術", "壹"),
+        ("一種新術式：肝轉移切除", "一種"),
+        ("二級預防：大腸癌篩檢", "二級預防"),
+        ("首要終點：肝轉移轉化手術率", "首要"),
+        ("regorafenib 對比標準治療：mCRC 三線", "標準治療"),
+        ("標準治療：肝轉移轉化手術", "標準治療"),
+    ],
+)
+def test_lone_numerals_and_removed_phrases_pass_with_a_source_without_them(title: str, absent: str) -> None:
+    assert absent not in CONCLUSION
+    assert problems(title, CONCLUSION) == []
+
+
+def test_one_kind_and_levels_of_prevention_are_words_but_three_kinds_is_a_number() -> None:
+    for title in ("一種新術式：肝轉移", "二級預防：大腸癌篩檢", "一級預防：大腸癌", "三級预防：大肠癌"):
+        assert problems(title, CONCLUSION) == [], title
+    assert problems("七種藥物：肝轉移", CONCLUSION) == ["numbers not in the source: 7"]
+    assert problems("三種藥物：肝轉移", "two drugs") == ["numbers not in the source: 3"]
+    assert problems("二級併發症：肝轉移", "") == ["numbers not in the source: 2"]  # 二級 without 預防 is a count
+
+
+@pytest.mark.parametrize(
+    ("title", "message"),
+    [
+        ("肝轉移：三·成可轉化", "numbers not in the source: 30"),
+        ("肝轉移：三️成可轉化", "numbers not in the source: 30"),  # VS16 (Mn)
+        ("肝轉移：三́成可轉化", "numbers not in the source: 30"),  # a combining accent
+        ("肝轉移：高兩 倍", "numbers not in the source: 2"),
+        ("肝轉移：高兩 倍", "numbers not in the source: 2"),  # NBSP
+        ("肝轉移：高兩　倍", "numbers not in the source: 2"),  # full-width space
+        ("肝轉移：高兩​倍", "numbers not in the source: 2"),  # ZWSP is refused as hidden, and read through
+        ("十 例肝轉移：轉化手術", "numbers not in the source: 10"),
+        ("十\n例肝轉移：轉化手術", "numbers not in the source: 10"),
+        ("參 位肝轉移：轉化手術", "numeral characters not in the source: 參"),
+        ("參・位肝轉移：轉化手術", "numeral characters not in the source: 參"),
+        ("參️位肝轉移：轉化手術", "numeral characters not in the source: 參"),
+        ("壹 拾 參位：肝轉移", "numeral characters not in the source: 參 壹 拾"),
+    ],
+)
+def test_what_stands_between_a_numeral_and_its_unit_is_read_through(title: str, message: str) -> None:
+    assert message in problems(title, CONCLUSION)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "廿分鐘內：肝轉移切除",
+        "卅天內再手術：肝轉移",
+        "陸月追蹤：肝轉移",
+        "參週後：肝轉移",
+        "卌歲以下：肝轉移",
+        "參個中心：肝轉移",
+        "參％可轉化：肝轉移",
+        "參%可轉化：肝轉移",
+    ],
+)
+def test_a_lone_numeral_character_before_a_unit_is_refused(title: str) -> None:
+    found = problems(title, CONCLUSION)
+    assert len(found) == 1 and found[0].startswith("numeral characters not in the source: ")
+
+
+@pytest.mark.parametrize("title", ["十分重要：肝轉移追蹤", "一個中心：肝轉移切除", "三分鐘看懂：肝轉移"])
+def test_numerals_the_conversion_reads_are_not_refused_by_the_wider_unit_list(title: str) -> None:
+    # 十分 is "very", 一個 "a": the wider unit list applies only to the numeral characters _arabic() does not read.
+    assert not any(f.startswith("numeral characters") for f in problems(title, CONCLUSION))
+
+
+@pytest.mark.parametrize(
+    ("title", "sources", "found"),
+    [
+        ("壹拾：肝轉移", CONCLUSION, ["numeral characters not in the source: 壹 拾"]),  # a run, no unit needed
+        ("壹拾：肝轉移", "壹拾參", ["numeral characters not in the source: 壹 拾"]),  # a longer run is another number
+        ("壹拾：肝轉移", "共壹拾", []),
+        ("參位：肝轉移", "參與", ["numeral characters not in the source: 參"]),  # 參 as a word allows no count
+        ("參位：肝轉移", "共 參 位", []),
+        ("二十億元：肝轉移手術成本", "20 dollars", ["numbers not in the source: 2000000000"]),
+        ("二十億元：肝轉移手術成本", "二十億元", []),
+    ],
+)
+def test_numeral_runs_and_counts_compare_with_the_same_expression_in_the_source(
+    title: str, sources: str, found: list[str]
+) -> None:
+    assert problems(title, sources) == found
+
+
+@pytest.mark.parametrize(
+    "title", ["Ⅻ位肝轉移：轉化手術", "Ⅻ 位肝轉移：轉化手術", "ⅻ位肝轉移：轉化手術", "Ⅲ例：肝轉移切除"]
+)
+def test_a_roman_numeral_before_a_unit_is_refused(title: str) -> None:
+    """Probe item 7: NFKC made Ⅻ the letters XII, so "Ⅻ 位" passed. Roman numerals are now numeral characters."""
+    found = problems(title, CONCLUSION)
+    assert len(found) == 1 and found[0].startswith("numeral characters not in the source: ")
+
+
+def test_a_roman_numeral_as_a_stage_or_in_the_source_passes() -> None:
+    assert problems("Ⅳ期大腸癌：肝轉移切除", CONCLUSION) == []  # 期 is not a unit
+    assert problems("Ⅻ位肝轉移：轉化手術", "共 Ⅻ 位") == []
+
+
+@pytest.mark.parametrize(
+    ("title", "phrase"),
+    [
+        ("肝轉移：最好的一線標靶", "最好"),
+        ("肝轉移：最-好的一線標靶", "最好"),
+        ("肝轉移：最·好的一線標靶", "最好"),
+        ("肝轉移：最️好的一線標靶", "最好"),
+        ("肝轉移：最_好的一線標靶", "最好"),
+        ("肝轉移：最 好的一線標靶", "最好"),
+        ("肝轉移：最́好的一線標靶", "最好"),
+        ("肝轉移：最理想的一線標靶", "最理想"),
+        ("肝轉移：宜使用 panitumumab", "宜使用"),
+        ("肝轉移：應該使用 panitumumab", "應該使用"),
+        ("肝轉移：建議—採用 panitumumab", "建議採用"),
+        ("肝轉移：金-標準 panitumumab", "金標準"),
+        ("肝轉移：金标准 panitumumab", "金标准"),
+        ("肝轉移：optimal 一線標靶", "optimal"),
+        ("肝轉移：OPTIMAL 一線標靶", "optimal"),
+        ("肝轉移：ｏｐｔｉｍａｌ 一線標靶", "optimal"),  # full-width, NFKC
+        ("肝轉移：opti-mal 一線標靶", "optimal"),
+        ("肝轉移：optímal 一線標靶", "optimal"),
+        ("肝轉移：為optimal一線標靶", "optimal"),  # Chinese on both sides is a word boundary
+        ("肝轉移：superior 轉化率", "superior"),
+        ("肝轉移：Superior 轉化率", "superior"),
+    ],
+)
+def test_more_recommendation_words_are_refused_however_they_are_split(title: str, phrase: str) -> None:
+    assert problems(title, CONCLUSION) == [f"recommendation wording not in the source: {phrase}"]
+
+
+@pytest.mark.parametrize(
+    "title", ["suboptimal 劑量：肝轉移", "bestow：肝轉移轉化手術", "bestseller：肝轉移", "lab-estimate：肝轉移"]
+)
+def test_english_recommendation_words_match_whole_words_only(title: str) -> None:
+    assert problems(title, CONCLUSION) == []
+
+
+def test_suboptimal_passes_and_optimally_is_refused() -> None:
+    assert problems("suboptimal 劑量：肝轉移", CONCLUSION) == []
+    assert problems("optimally 給藥：肝轉移", CONCLUSION) == ["recommendation wording not in the source: optimally"]
+    assert problems("superiorly 給藥：肝轉移", CONCLUSION) == ["recommendation wording not in the source: superiorly"]
+    assert problems("optimally 給藥：肝轉移", "dosed optimally") == []
+
+
+def test_the_best_supportive_care_mask_still_holds_with_the_new_words() -> None:
+    assert problems("regorafenib 對比最佳支持療法", "regorafenib versus placebo") == []
+    found = problems("最佳支持療法之外：最好治療", "regorafenib versus best supportive care")
+    assert found == ["recommendation wording not in the source: 最好"]
+
+
+@pytest.mark.parametrize("char", ["឴", "឵", "͏"])
+def test_invisible_combining_marks_are_hidden_characters(char: str) -> None:
+    assert problems(f"肝轉移{char}轉化手術", "") == [f"control or format characters: U+{ord(char):04X}"]
+
+
+def test_an_overlong_title_is_refused_before_any_other_rule_reads_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreachable(text: str) -> str:
+        raise AssertionError("an overlong title reached the patterns")
+
+    monkeypatch.setattr(display_title, "_arabic", unreachable)
+    huge = "肝" * 100_000
+    assert problems(huge, CONCLUSION) == ["100000 characters, more than 30", "display width 100000, more than 22"]
+    english = "a" * 31 + "肝"  # display width 16.5: only the code points are too many
+    assert problems(english, CONCLUSION) == ["32 characters, more than 30"]
+
+
+def test_a_share_is_at_most_twenty_numerals_on_either_side() -> None:
+    assert display_title._FRACTION.fullmatch("1" * 20 + "分之" + "一" * 20)
+    assert not display_title._FRACTION.fullmatch("1" * 21 + "分之1")
+    assert not display_title._FRACTION.fullmatch("1分之" + "一" * 21)
+
+
+# --- display width 22 and 30 code points; one rewrite, then the original title, never a cut -----------------------------
+
+MIXED_22 = "術後 PPOI：alvimopan 未縮短住院天數與再入院率"  # 30 code points, display width 22
+TOO_WIDE = "PPOI 預防：alvimopan 縮短住院天數未達顯著差異之外"  # 32 code points, display width 24
+SHORT = "PPOI：術後腸麻痺預防"
+ENGLISH = "Alvimopan shortens postoperative ileus"  # display width 19, but 38 code points
+
+
+def test_display_width_counts_wide_characters_and_emoji_as_one_and_others_as_half() -> None:
+    width = display_title.width
+    assert width("肝" * 22) == 22
+    assert width(MIXED_22) == 22 and len(MIXED_22) == 30
+    assert width(SHORT) == 9.5  # PPOI 2, the full-width colon 0.5 after NFKC, seven CJK 7
+    assert width("肝轉移🎯轉化手術") == 8  # the emoji is East Asian wide
+    assert width("肝️") == 1 and width("é") == 0.5  # combining marks are 0
+    assert width("ｏｐｔ") == 1.5  # full-width letters are ASCII after NFKC
+    assert width("肝​\n轉") == 2  # hidden characters are not counted (and are refused anyway)
+    assert width(ENGLISH) == 19 and len(ENGLISH) == 38
+
+
+def test_a_title_of_display_width_22_passes() -> None:
+    assert problems(MIXED_22, "") == []
+    assert problems("肝" * 22, "") == []
+    assert problems("肝轉移🎯轉化手術", "") == []
+    assert problems(MIXED_22 + "。", "") == ["31 characters, more than 30", "display width 23, more than 22"]
+
+
+def test_a_too_wide_title_is_rewritten_once_and_the_rewrite_is_kept() -> None:
+    calls: list[str] = []
+    assert generate(scripted(TOO_WIDE, SHORT, calls=calls), "item", "", original=MIXED_22) == (SHORT, [])
+    assert len(calls) == 2
+    assert "- 32 characters, more than 30" in calls[1] and "- display width more than 22\n" in calls[1]
+    assert TOO_WIDE not in calls[1] and "display width 24" not in calls[1]  # a fixed rule name, not the measure
+
+
+def test_a_rewrite_still_too_long_falls_back_to_the_original_title() -> None:
+    calls: list[str] = []
+    assert generate(scripted(TOO_WIDE, TOO_WIDE, SHORT, calls=calls), "item", "", original=SHORT) == (SHORT, [])
+    assert len(calls) == 2  # no third call
+    # An original that is too long as well: nothing, never a cut title.
+    title, found = generate(scripted(TOO_WIDE, TOO_WIDE, calls=[]), "item", "", original=TOO_WIDE)
+    assert title is None and found == ["32 characters, more than 30", "display width 24, more than 22"]
+    # The original must pass the other rules too.
+    assert generate(scripted(TOO_WIDE, TOO_WIDE, calls=[]), "item", "", original="2026 年 PPOI：術後腸麻痺")[0] is None
+    # A rewrite refused for another rule is not replaced by the original.
+    assert generate(scripted(TOO_WIDE, "最佳 PPOI 預防", calls=[]), "item", "", original=SHORT) == (
+        None,
+        ["recommendation wording not in the source: 最佳"],
+    )
+
+
+def test_an_english_title_narrow_enough_but_over_30_code_points_is_never_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1"}])
+    conn, calls = FakeConn(), []
+    report = display_title.fill(conn, "paper", scripted(ENGLISH, ENGLISH, calls=calls))
+    # Rewritten once, still too long; the original title (regimen and journal) is too long too: null.
+    assert report == {"written": [], "skipped": {"p1": "38 characters, more than 30"}, "no_valid_short_title": 1}
+    assert conn.updates == [] and len(calls) == 2
+
+    # With a summary, the page's original title is its summary title, which fits and passes: it is stored.
+    summary = {"title": "肝轉移：panitumumab 轉化手術", "takeaway": "轉化手術率較高", "meaning": ""}
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1", "summary": summary}])
+    conn = FakeConn()
+    report = display_title.fill(conn, "paper", scripted(ENGLISH, ENGLISH, calls=[]))
+    assert report == {"written": ["p1"], "skipped": {}, "no_valid_short_title": 0}
+    assert [params for _, params in conn.updates] == [[summary["title"], "p1"]]
+
+
+def test_original_titles_are_the_ones_the_page_shows() -> None:
+    assert display_title.original_title("paper", PAPER) == f"{PAPER['regimen']}（Oncol Res 2026）"
+    with_summary = {**PAPER, "summary": {"title": "標題", "takeaway": "重點"}}
+    assert display_title.original_title("paper", with_summary) == "標題"
+    no_takeaway = {**PAPER, "summary": {"title": "標題"}}
+    assert display_title.original_title("paper", no_takeaway) == f"{PAPER['regimen']}（Oncol Res 2026）"
+    assert display_title.original_title("news", {"headline": ["肝轉移", "轉化手術"]}) == "肝轉移轉化手術"
+    assert display_title.original_title("event", {"headline": "PERIQxA 試驗"}) == "PERIQxA 試驗"
+
+
+def test_the_newsroom_hook_falls_back_to_the_event_headline() -> None:
+    from newsroom.pipeline import write_display_title
+
+    long_reply = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管且住院天數與再入院率均無差異"}
+    draft = {**EVENT_DRAFT, "headline": "PERIQxA：抗生素未減少瘻管"}
+    conn = FakeConn()
+    assert write_display_title(conn, lambda p, s: (long_reply, 0.001), "e1", draft, "") == (True, 0.002)
+    assert [params for _, params in conn.updates] == [["PERIQxA：抗生素未減少瘻管", "e1", "rev-1"]]
+    # EVENT_DRAFT's own headline is display width 23.5: nothing is stored.
+    conn = FakeConn()
+    assert write_display_title(conn, lambda p, s: (long_reply, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.002)
+    assert conn.updates == []
 
 
 # --- storage (Supabase local) -----------------------------------------------------------------------------------------
