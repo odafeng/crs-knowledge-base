@@ -1387,9 +1387,11 @@ def test_fill_stores_a_checked_title_and_leaves_null_when_refused() -> None:
             "skipped": {},
             "no_valid_short_title": 0,
         }
-        refused = display_title.fill(conn, "paper", stub(RAW_TITLE), only=ids[1:])
-        assert refused["written"] == [] and "contains n=" in refused["skipped"]["display-title-raw"]
-        assert refused["no_valid_short_title"] == 1
+        # Within the length and width limits, so the refusal is the n= rule's and the original title is not tried.
+        with_n = "panitumumab n=76 轉化手術率最高"
+        assert display_title.too_long(with_n) == []
+        refused = display_title.fill(conn, "paper", stub(with_n), only=ids[1:])
+        assert refused == {"written": [], "skipped": {"display-title-raw": "contains n="}, "no_valid_short_title": 1}
         stored = conn.execute("select id, display_title from app.papers where id = any(%s) order by id", (ids,))
         assert stored.fetchall() == [("display-title-good", GOOD), ("display-title-raw", None)]
 
