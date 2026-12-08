@@ -214,6 +214,77 @@ def test_ordinary_words_with_numerals_are_not_numbers(title: str) -> None:
     assert problems(title, "") == []
 
 
+# --- #447 review item 1: an overlong Chinese numeral run never raises ------------------------------------------------
+
+# 5000 numerals: int() of more than 4300 digits raises ValueError, so this used to escape problems().
+HUGE = "二三" * 2500
+HUGE_SPACED = "二 三 " * 2500
+OVERLONG = "Chinese numeral run longer than 20 characters"
+
+
+@pytest.mark.parametrize("source", [HUGE, HUGE_SPACED, "三點" + "五" * 5000])
+def test_an_overlong_numeral_run_in_the_sources_is_no_number_and_no_error(source: str) -> None:
+    assert problems("肝轉移：轉化手術率最高", source) == []
+    # It allows no number either: 43 is not read out of it.
+    assert problems("肝轉移：轉化手術率 43%", source) == ["numbers not in the source: 43"]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "肝轉移：" + "二" * 21,
+        "肝轉移：" + "二 " * 21,  # the spaces go before the run is measured
+        "肝轉移：三點" + "五" * 21,
+        HUGE,
+        HUGE_SPACED,
+    ],
+)
+def test_an_overlong_numeral_run_in_the_title_is_refused(title: str) -> None:
+    found = problems(title, title)  # even when the source has the same run: it cannot be compared by value
+    assert any(OVERLONG in f for f in found)
+    assert generate(stub(title), "", title) == (None, found)
+
+
+def test_a_numeral_run_of_twenty_is_still_a_number() -> None:
+    run = "二" * 20
+    assert problems(f"肝轉移：{run}位", f"{run} 位") == []
+    assert problems(f"肝轉移：{run}位", "") == [f"numbers not in the source: {'2' * 20}"]
+
+
+def test_the_newsroom_hook_survives_an_overlong_numeral_run() -> None:
+    from newsroom.pipeline import write_display_title
+
+    draft = {**EVENT_DRAFT, "what_happened": HUGE}
+    ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    assert write_display_title(FakeConn(), lambda p, s: (ok, 0.001), "e1", draft, HUGE_SPACED) == (True, 0.001)
+    bad = {"display_title": "肛門膿瘍：" + "二" * 21}
+    assert write_display_title(FakeConn(), lambda p, s: (bad, 0.001), "e1", draft, HUGE) == (False, 0.001)
+
+
+def _check_breaks(title: str | None, sources: str, journal: str | None = None) -> list[str]:
+    raise RuntimeError("secret source text")
+
+
+def test_a_check_that_raises_is_a_refusal_never_an_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    from newsroom.pipeline import write_display_title
+
+    monkeypatch.setattr(display_title, "problems", _check_breaks)
+    assert generate(stub(GOOD), "", "") == (None, ["check failed: RuntimeError"])  # the type only, not the text
+
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1"}])
+    conn = FakeConn()
+    assert display_title.fill(conn, "paper", stub(GOOD)) == {
+        "written": [],
+        "skipped": {"p1": "check failed: RuntimeError"},
+    }
+    assert conn.updates == []
+
+    ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    conn = FakeConn()
+    assert write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
+    assert conn.updates == []
+
+
 # --- #439 item 2: markup, links and hidden characters are never stored ----------------------------------------------
 
 

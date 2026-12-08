@@ -62,7 +62,14 @@ _HIDDEN = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _ZH_DIGITS = {"〇": 0, "零": 0, "一": 1, "二": 2, "兩": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}  # fmt: skip
 _ZH_UNITS = {"十": 10, "百": 100, "千": 1000, "萬": 10000, "万": 10000}
 _ZH_NUMERAL = "".join(_ZH_DIGITS) + "".join(_ZH_UNITS)
-_ZH_NUMBER = re.compile(rf"(百分之)?([{_ZH_NUMERAL}]+)(?:[點点]([{''.join(_ZH_DIGITS)}]+))?")
+# A run of more than 20 numerals is no number at all: it is not converted (int() refuses more than 4300 digits, and a
+# run cut into pieces would compare by accident). One in the sources allows no number; one in a title is refused.
+_ZH_RUN = 20
+_ZH_NUMBER = re.compile(
+    rf"(?<![{_ZH_NUMERAL}])(百分之)?([{_ZH_NUMERAL}]{{1,{_ZH_RUN}}})(?![{_ZH_NUMERAL}])"
+    rf"(?:[點点]([{''.join(_ZH_DIGITS)}]{{1,{_ZH_RUN}}})(?![{''.join(_ZH_DIGITS)}]))?"
+)
+_ZH_OVERLONG = re.compile(rf"[{_ZH_NUMERAL}]{{{_ZH_RUN + 1},}}")
 _COUNTING = ("成", "位", "例", "人", "名", "年", "個月", "个月", "月", "倍", "次", "歲", "岁", "週", "周", "天", "日", "小時", "小时", "%", "趴", "組", "组", "項", "项")  # fmt: skip
 # Words made of numerals that are not numbers: the duodenum, "in case", "by all means", "one by one".
 _NOT_NUMBERS = re.compile(rf"(?<![{_ZH_NUMERAL}])(?:十二指[腸肠]|萬一|万一|千萬|千万|一一)(?![{_ZH_NUMERAL}])")
@@ -169,6 +176,8 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         found.append("contains a case count")
     if _YEAR.search(counted):
         found.append("contains a year")
+    if _ZH_OVERLONG.search(counted):
+        found.append(f"a Chinese numeral run longer than {_ZH_RUN} characters")
     if journal and (name := _compact(journal)) and name in _compact(text):
         found.append(f"contains the journal {journal}")
     tight, source_tight = _tight(folded), _tight(source_folded)
@@ -184,12 +193,15 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
 
 
 def generate(call: Caller, item: str, sources: str, journal: str | None = None) -> tuple[str | None, list[str]]:
-    """One candidate, kept only if it passes the check. A failed call is a refusal, never an exception."""
+    """One candidate, kept only if it passes the check. A failed call or check is a refusal, never an exception."""
     try:
         candidate = call(PROMPT.format(item=item)).strip()
     except Exception as exc:  # a display title is optional; the item is published either way
         return None, [f"generation failed: {type(exc).__name__}"]
-    found = problems(candidate, sources, journal)
+    try:
+        found = problems(candidate, sources, journal)
+    except Exception as exc:  # the type only: the message may quote the item's text
+        return None, [f"check failed: {type(exc).__name__}"]
     return (None if found else candidate), found
 
 
