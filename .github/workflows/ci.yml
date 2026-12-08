@@ -40,6 +40,10 @@ jobs:
           GUTHUB_REQUIRE_DB: '1'
         run: python -m pytest tests/ -v
 
+      # Post-deploy revalidate step (scripts/revalidate-after-deploy.sh): fake gcloud and local HTTP stubs only.
+      - name: Test post-deploy revalidate script
+        run: bash scripts/revalidate-after-deploy.test.sh
+
   web:
     runs-on: ubuntu-latest
     steps:

@@ -471,34 +471,13 @@ jobs:
       # web's 1-hour fetch cache expires. Purge it after every deploy: the call is cheap and idempotent, so it runs on
       # each run instead of trying to detect visibility migrations. Last in the job, and gated on the migration and API
       # steps by outcome, so it runs after both succeeded even if a later job step failed. A failure here fails the
-      # deploy run but never rolls back the migrations, which have already been applied.
+      # deploy run but never rolls back the migrations, which have already been applied. DEPLOY_REVALIDATE_ENABLED is
+      # separate from REVALIDATE_ENABLED (which wires revalidation into the services) and is off until set to true.
       - name: Revalidate the site after migrations
         id: revalidate
         if: >-
           ${{ !cancelled() && steps.migrations.outcome == 'success' && steps.api.outcome == 'success'
-          && vars.REVALIDATE_ENABLED == 'true' && github.event_name != 'pull_request' }}
+          && vars.DEPLOY_REVALIDATE_ENABLED == 'true' && github.event_name != 'pull_request' }}
         env:
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
-        run: |
-          set +x
-          GUTHUB_REVALIDATE_SECRET="$(gcloud secrets versions access latest --secret=revalidate-secret --project="$PROJECT")"
-          if [ -z "$GUTHUB_REVALIDATE_SECRET" ]; then
-            echo "::error::revalidate-secret is empty"
-            exit 1
-          fi
-          echo "::add-mask::$GUTHUB_REVALIDATE_SECRET"
-          export GUTHUB_REVALIDATE_SECRET
-          # Trailing slash: Next.js trailingSlash answers 308 on POST without it.
-          URL="${SITE_ORIGIN%/}/api/revalidate/"
-          # The secret goes to curl on stdin as a header line, never on the command line or in the log.
-          # -sS -f only; the response body is discarded. A 3xx (e.g. 308) is not a success either.
-          STATUS="$(printf 'Authorization: Bearer %s\n' "$GUTHUB_REVALIDATE_SECRET" | curl -sS -f -o /dev/null \
-            -w '%{http_code}' -H @- -X POST -H 'Content-Type: application/json' \
-            --data '{"tags":["guthub-content"]}' --max-time 30 "$URL")" || STATUS="${STATUS:-000}"
-          case "$STATUS" in
-            2??) echo "Revalidated guthub-content at $URL (HTTP $STATUS)" ;;
-            *)
-              echo "::error::Revalidating $URL failed (HTTP $STATUS). Migrations are applied; rerun this deploy or POST to $URL by hand."
-              exit 1
-              ;;
-          esac
+        run: bash scripts/revalidate-after-deploy.sh
