@@ -155,9 +155,9 @@ run_case empty-secret 1 "$P200" FAKE_SECRET=
 if grep -q '::add-mask::' "$OUT"; then fail "empty-secret: add-mask emitted for empty secret"; else pass "empty-secret: no add-mask for empty secret"; fi
 
 # No request should have reached the 200 server from the gcloud-denied / empty-secret cases.
-if [ "$(wc -l < "$WORK/log200.jsonl")" = 1 ]; then pass "no request when the secret is unavailable"; else fail "unexpected extra requests to the 200 server"; fi
+if [ "$(wc -l < "$WORK/log200.jsonl" | tr -d " ")" = 1 ]; then pass "no request when the secret is unavailable"; else fail "unexpected extra requests to the 200 server"; fi
 
-count_200() { if [ -f "$WORK/log200.jsonl" ]; then wc -l < "$WORK/log200.jsonl"; else echo 0; fi; }
+count_200() { if [ -f "$WORK/log200.jsonl" ]; then wc -l < "$WORK/log200.jsonl" | tr -d " "; else echo 0; fi; }
 BASE_200="$(count_200)"
 
 # Guard: staging is skipped (exit 0), even if DEPLOY_REVALIDATE_ENABLED=true let the step run.
