@@ -28,6 +28,14 @@ set -uo pipefail
 # 2. Refuse to run (exit 1) if the allowlist or any of the functions is already defined in this shell.
 # 3. The allowlist is defined and made readonly in one statement, and the functions are made readonly right after
 #    they are defined, so a DEBUG trap installed by BASH_ENV cannot replace them between commands.
+# 0. A BASH_ENV file can shadow a builtin with a function of the same name (for example builtin() { return 1; }), which
+#    would blind the declare checks below. In posix mode the special builtins (unset, set, ...) are found before
+#    functions, so unset -f can remove the shadows of the builtins used here first. (If such a shadow is readonly, unset -f
+#    fails and posix mode ends the shell: it exits 1 without running anything.) deploy.yml also starts this script with
+#    bash --noprofile --norc -p, which ignores BASH_ENV and inherited functions altogether; this is the second layer.
+set -o posix
+unset -f builtin command declare compgen enable readonly trap eval export shopt local
+set +o posix
 eval 'shopt -u expand_aliases' 2> /dev/null || true
 # Drop DEBUG/RETURN/ERR traps a BASH_ENV file may have installed; they would otherwise run before every command below.
 # (The assignment is wrapped in eval so a failing trap action cannot trip an inherited set -e.)

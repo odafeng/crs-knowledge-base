@@ -76,6 +76,15 @@ jobs:
           supabase db push --include-all \
             --db-url "postgresql://postgres.${SUPABASE_REF}:${PASSWORD}@${SUPABASE_POOLER}:5432/postgres?sslmode=require"
 
+      # Read-only check of the catalog right after the migrations (staging and production alike): every app table with a
+      # hidden_at column is read only through views that filter hidden_at IS NULL, and the display_title CHECK
+      # constraints exist. It reads the database password from the same secret as the step above (no new secret or
+      # variable), masks it, and only logs true/false per check plus the failing constraint, table or view names. A
+      # failure stops the deploy before the images are built; the migrations stay applied. Started with -p like the
+      # revalidate step below, so bash ignores BASH_ENV and inherited functions.
+      - name: Assert database catalog after migrations
+        run: bash --noprofile --norc -p scripts/assert-db-catalog.sh
+
       - name: Build and push images
         run: |
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
@@ -483,4 +492,4 @@ jobs:
           # Production only, with the dedicated origin var (no fallback). The script checks both again.
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
           DEPLOY_REVALIDATE_ORIGIN: ${{ vars.DEPLOY_REVALIDATE_ORIGIN }}
-        run: bash scripts/revalidate-after-deploy.sh
+        run: bash --noprofile --norc -p scripts/revalidate-after-deploy.sh
