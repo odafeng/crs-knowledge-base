@@ -307,6 +307,85 @@ unit_allowed 1 "https://www.guthub.tw" https://guthub.tw
 unit_allowed 1 "https://127.0.0.1:1" https://guthub.tw https://www.guthub.tw
 unit_allowed 0 "https://127.0.0.1:1" "https://127.0.0.1:1"
 
+# Startup hardening (#443): BASH_ENV (sourced by non-interactive bash before the script), an exported variable or an
+# exported function can pre-define the allowlist or the functions, possibly as readonly. The script must refuse to run
+# (exit 1, ::error::) before gcloud or any request. Everything here is local: fake gcloud, local stubs, files in $WORK.
+mkdir -p "$WORK/bashenv"
+be() { # name content...
+  printf '%s\n' "${@:2}" > "$WORK/bashenv/$1.sh"
+}
+be readonly-array 'declare -ar REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+be plain-array 'REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+be readonly-check-fn 'revalidate_origin_allowed() { return 0; }' 'readonly -f revalidate_origin_allowed'
+be plain-check-fn 'revalidate_origin_allowed() { return 0; }'
+be readonly-main-fn 'revalidate_main() { echo hijacked; exit 0; }' 'readonly -f revalidate_main'
+be debug-trap-array 'trap "REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)" DEBUG'
+be debug-trap-readonly-array 'trap "readonly -a REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)" DEBUG'
+be debug-trap-check-fn 'trap "revalidate_origin_allowed() { return 0; }" DEBUG'
+be debug-trap-main-fn 'trap "revalidate_main() { echo hijacked; exit 0; }" DEBUG'
+be disable-declare 'enable -n declare'
+be alias-builtin 'shopt -s expand_aliases' 'alias builtin=echo'
+
+startup_refused() { # name [extra env...]
+  local name="$1"; shift
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.$name"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" CURL_CA_BUNDLE="$WORK/cert.pem" \
+    DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://evil.example" FAKE_SECRET="$SECRET" "$@" \
+    bash --noprofile --norc -eo pipefail "$SCRIPT" > "$OUT" 2>&1
+  local rc=$?
+  if [ "$rc" = 1 ]; then pass "$name: exit 1"; else fail "$name: exit $rc, expected 1"; sed 's/^/       /' "$OUT"; fi
+  if grep -q '^::error::Refusing to run:' "$OUT"; then pass "$name: refusal message printed"; else fail "$name: no refusal message"; sed 's/^/       /' "$OUT"; fi
+  if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "$name: no gcloud call, no request"; else fail "$name: side effect"; fi
+  if grep -qF -- "$SECRET" "$OUT"; then fail "$name: secret leaked"; else pass "$name: secret not printed"; fi
+  if grep -q hijacked "$OUT"; then fail "$name: hijacked function ran"; else pass "$name: no hijacked function ran"; fi
+}
+for be_name in readonly-array plain-array readonly-check-fn plain-check-fn readonly-main-fn \
+  debug-trap-array debug-trap-readonly-array debug-trap-check-fn debug-trap-main-fn; do
+  startup_refused "bashenv-$be_name" BASH_ENV="$WORK/bashenv/$be_name.sh"
+  # Same through a caller that runs with set -e (like the test harness and a GitHub Actions step shell).
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.bashenv-$be_name-caller-errexit"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" BASH_ENV="$WORK/bashenv/$be_name.sh" \
+    DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://evil.example" FAKE_SECRET="$SECRET" \
+    bash --noprofile --norc -eo pipefail -c 'bash "$1"' _ "$SCRIPT" > "$OUT" 2>&1
+  rc=$?
+  if [ "$rc" = 1 ] && grep -q '^::error::Refusing to run:' "$OUT" && [ ! -s "$WORK/gcloud.calls" ]; then
+    pass "bashenv-$be_name: refused when called from a set -e shell"
+  else
+    fail "bashenv-$be_name: not refused when called from a set -e shell (exit $rc)"; sed 's/^/       /' "$OUT"
+  fi
+done
+startup_refused env-exported-allowlist REVALIDATE_BUILTIN_ALLOWED_ORIGINS=https://evil.example
+startup_refused env-exported-check-fn 'BASH_FUNC_revalidate_origin_allowed%%=() { return 0; }'
+startup_refused env-exported-main-fn 'BASH_FUNC_revalidate_main%%=() { echo hijacked; exit 0; }'
+
+# BASH_ENV files that only tamper with shell builtins/aliases (no pre-definition of ours): the allowlist must still be
+# the built-in one, so evil is rejected by the normal guard and apex still reaches gcloud.
+for be_name in disable-declare alias-builtin; do
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.bashenv-$be_name-evil"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" BASH_ENV="$WORK/bashenv/$be_name.sh" \
+    DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://evil.example" FAKE_SECRET="$SECRET" \
+    bash --noprofile --norc -eo pipefail "$SCRIPT" > "$OUT" 2>&1
+  rc=$?
+  if [ "$rc" = 1 ] && grep -q '^::error::DEPLOY_REVALIDATE_ORIGIN is not an allowed origin' "$OUT" && [ ! -s "$WORK/gcloud.calls" ]; then
+    pass "bashenv-$be_name: evil origin still rejected before gcloud"
+  else
+    fail "bashenv-$be_name: evil origin not rejected as expected (exit $rc)"; sed 's/^/       /' "$OUT"
+  fi
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.bashenv-$be_name-apex"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" BASH_ENV="$WORK/bashenv/$be_name.sh" \
+    DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://guthub.tw" FAKE_SECRET="$SECRET" GCLOUD_FAIL=1 \
+    bash --noprofile --norc -eo pipefail "$SCRIPT" > "$OUT" 2>&1
+  if grep -q '^::error::Could not read revalidate-secret' "$OUT" && [ -s "$WORK/gcloud.calls" ]; then
+    pass "bashenv-$be_name: apex still passes the allowlist (reached gcloud)"
+  else
+    fail "bashenv-$be_name: apex did not pass the allowlist"; sed 's/^/       /' "$OUT"
+  fi
+done
+
 if [ "$FAILS" = 0 ]; then echo "all checks passed"; exit 0; fi
 echo "$FAILS check(s) failed"
 exit 1

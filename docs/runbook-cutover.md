@@ -146,6 +146,13 @@ gcloud iam workload-identity-pools providers update-oidc github-oidc --project=g
 8. **快取**：公開內容與詳情頁 ISR TTL 為 3600 秒（1 小時，K3 #253），並透過 `POST /api/revalidate/` 支援即時失效；啟用方式為在 Vercel 設定 `GUTHUB_REVALIDATE_SECRET`、在 Secret Manager 建立同值的 `revalidate-secret`（授權 `worker-runtime` 讀取），並在 GitHub `production` environment 設 `REVALIDATE_ENABLED=true` 後重新執行 Deploy production。讀者瀏覽器裡的 Service Worker 快取（`guthub-public-v1`）只存公開頁面，下次連線時會改用新版內容，不需要手動清除。只有快取格式改變時才需要調高版本號。
    - 會改變公開可見性的 data migration（隱藏、下架新聞等）靠部署流程最後的「Revalidate the site after migrations」步驟即時反映到網站。這一步只在 production 執行：步驟的 `if:` 要求 `inputs.environment == 'production'`，腳本再檢查一次 `DEPLOY_ENVIRONMENT`，其他環境印 `::notice::` 跳過（exit 0）。另外要 `DEPLOY_REVALIDATE_ENABLED=true`（預設關閉，和服務用的 `REVALIDATE_ENABLED` 分開），而且 production environment 要設定專用的 `DEPLOY_REVALIDATE_ORIGIN`（沒有 fallback）。**production 的 `DEPLOY_REVALIDATE_ORIGIN` 只能設成 apex `https://guthub.tw`**：`www.guthub.tw` 對 POST 會回 308 轉址，而 curl 沒有 `-L`、不會跟著轉址，所以設成 www 這一步會失敗。腳本內建 origin 白名單，只接受完全等於 `https://guthub.tw` 或 `https://www.guthub.tw` 的值（可多一個結尾斜線）；www 留在白名單只是因為它是我們擁有的網域，不代表 production 可以設成 www。production 沒設，或不是白名單上的 origin（例如 http、帶 userinfo、帶 port、帶路徑、其他網域）時，這一步以 `::error::` 失敗（exit 1），但不會先讀 secret 或發出請求。白名單寫死在 `scripts/revalidate-after-deploy.sh`，只能在腳本裡改；以 `bash scripts/revalidate-after-deploy.sh` 執行時（deploy.yml 就是這樣呼叫）不接受任何參數，環境變數也不能改白名單。測試會 source 這支腳本，用函式參數把本機 stub 的 origin 當白名單傳進去。這一步失敗時 migration 不會回滾，手動補救是重跑該環境的部署，或直接 `POST /api/revalidate/`（Bearer `revalidate-secret`，body `{"tags":["guthub-content"]}`）。
    - 啟用順序：合併後，Paul 先在 `production` environment 設定 `DEPLOY_REVALIDATE_ORIGIN=https://guthub.tw`，再設 `DEPLOY_REVALIDATE_ENABLED=true`，然後看第一次部署這一步的結果；兩項設定的設定前、設定後狀態都要記錄。
+   - **部署後健康檢查要用 API 的 Cloud Run run.app 網址，不要用 guthub.tw**（guthub.tw 是 Vercel 上的網站，不是 API）。完整網址用下面這行取得，和 `.github/workflows/deploy.yml` 部署 API 後的健康檢查用的是同一個來源：
+     ```sh
+     URL=$(gcloud run services describe guthub-api --project=$P --region=asia-northeast1 --format='value(status.url)')
+     curl -sf "$URL/api/v1/health"
+     ```
+   - **隱藏新聞與 revalidate（ADR-0049）**：依 ADR-0049，隱藏新聞用 migration 做（設定 `hidden_at`）。從 #431 起，production 部署只要 migrations 和 API 兩個步驟都成功，最後的「Revalidate the site after migrations」步驟就會自動清掉網站快取，所以用 migration 隱藏新聞不需要另外呼叫 revalidate。直接對 production 資料庫下 SQL 不會觸發這個步驟，而且本來就不允許直接改 production 資料庫。
+
 9. **恢復寫入**，重新啟用 `paper-accept.yml` 與 `unpublish.yml`。它們讀到 `data/WRITER=postgres` 後只會啟動 `content-requests` job。
 10. **驗收**：對正式網址跑 `tools/next-verify.js`、`tools/next-offline.js`、`tools/check_next_parity.py`，以及 `tools/next-auth.js`、`tools/next-comments.js`（這兩支會建立測試帳號，跑完照 F2 #77 的方式清掉）。
 
