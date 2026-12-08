@@ -227,6 +227,15 @@ JSON_COLUMNS: dict[str, set[str]] = {
     "news": {"headline", "key", "figures", "body"},
 }
 PRIMARY_KEYS: dict[str, LiteralString] = {"topics": "key", "papers": "id", "news": "id"}
+# The columns a display title is written from (scripts/display_title.py paper_text() and news_text(), ADR-0051). When
+# one of them changes, the stored title no longer matches its text and is cleared in the same update; any other change
+# keeps it. A paper's doi is the key its abstract is fetched by. A story's title also reads its paper's bottom line and
+# journal, so a change to those clears the paper's stories too.
+DISPLAY_TITLE_SOURCES: dict[str, tuple[str, ...]] = {
+    "papers": ("regimen", "study_type", "n", "endpoint", "result", "bottom_line", "journal", "year", "summary", "doi"),
+    "news": ("paper_id", "headline", "dek", "key", "body"),
+}
+PAPER_COLUMNS_IN_NEWS_TITLES = ("bottom_line", "journal")
 
 
 @dataclass
@@ -495,6 +504,32 @@ def apply(conn: Any, rows: Rows, *, dry_run: bool = False, writer: str = "json")
         key = PRIMARY_KEYS[table]
         updates = [c for c in cols if c != key]
         target = [*updates, "withdrawn_at"] if table != "topics" else updates
+
+        def old(columns: list[str] | tuple[str, ...]) -> sql.Composed:
+            return sql.SQL(", ").join(
+                sql.SQL("{}.{}").format(sql.Identifier(table), sql.Identifier(c)) for c in columns
+            )
+
+        def new(columns: list[str] | tuple[str, ...]) -> sql.Composed:
+            return sql.SQL(", ").join(
+                sql.SQL("null") if c == "withdrawn_at" else sql.SQL("excluded.{}").format(sql.Identifier(c))
+                for c in columns
+            )
+
+        sets = [
+            sql.SQL("{0} = {1}").format(
+                sql.Identifier(c),
+                sql.SQL("null") if c == "withdrawn_at" else sql.SQL("excluded.{}").format(sql.Identifier(c)),
+            )
+            for c in target
+        ]
+        if table in DISPLAY_TITLE_SOURCES:
+            # SET reads the old row, so this compares what the title was written from with what is coming in.
+            sets.append(
+                sql.SQL(
+                    "display_title = case when ({0}) is distinct from ({1}) then null else {2}.display_title end"
+                ).format(old(DISPLAY_TITLE_SOURCES[table]), new(DISPLAY_TITLE_SOURCES[table]), sql.Identifier(table))
+            )
         query = sql.SQL(
             "insert into app.{table} ({cols}) values ({params}) on conflict ({key}) do update set {sets}"
             " where ({old}) is distinct from ({new}) returning (xmax = 0)"
@@ -503,18 +538,9 @@ def apply(conn: Any, rows: Rows, *, dry_run: bool = False, writer: str = "json")
             cols=sql.SQL(", ").join(map(sql.Identifier, cols)),
             params=sql.SQL(", ").join(sql.Placeholder() * len(cols)),
             key=sql.Identifier(key),
-            sets=sql.SQL(", ").join(
-                sql.SQL("{0} = {1}").format(
-                    sql.Identifier(c),
-                    sql.SQL("null") if c == "withdrawn_at" else sql.SQL("excluded.{}").format(sql.Identifier(c)),
-                )
-                for c in target
-            ),
-            old=sql.SQL(", ").join(sql.SQL("{}.{}").format(sql.Identifier(table), sql.Identifier(c)) for c in target),
-            new=sql.SQL(", ").join(
-                sql.SQL("null") if c == "withdrawn_at" else sql.SQL("excluded.{}").format(sql.Identifier(c))
-                for c in target
-            ),
+            sets=sql.SQL(", ").join(sets),
+            old=old(target),
+            new=new(target),
         )
         inserted = updated = 0
         for item in rows.tables[table]:
@@ -550,12 +576,25 @@ def apply(conn: Any, rows: Rows, *, dry_run: bool = False, writer: str = "json")
         )
         return {"removed": removed, "written": len(rows.tables[table])}
 
+    def clear_story_titles(cur: Any, before: dict[str, tuple[Any, ...]]) -> None:
+        """A story's display title also reads its paper's bottom line and journal: clear it when the paper's changed."""
+        incoming = {p["id"]: tuple(p[c] for c in PAPER_COLUMNS_IN_NEWS_TITLES) for p in rows.tables["papers"]}
+        changed = [pid for pid, old in before.items() if pid in incoming and incoming[pid] != old]
+        cur.execute(
+            "update app.news set display_title = null where paper_id = any(%s) and display_title is not null",
+            (changed,),
+        )
+
     changes: dict[str, dict[str, int]] = {}
     with conn.transaction(), conn.cursor() as cur:
         check_writer(conn, writer)
+        cur.execute("select id, bottom_line, journal from app.papers")
+        paper_sources = {row[0]: tuple(row[1:]) for row in cur.fetchall()}
         for table in ("topics", "papers", "news"):
             try:
                 changes[table] = upsert(cur, table)
+                if table == "papers":
+                    clear_story_titles(cur, paper_sources)
                 if table != "topics":
                     changes[table]["withdrawn"] = withdraw(cur, table)
             except Exception as exc:
@@ -699,9 +738,12 @@ def sanitize_existing(conn: Any, *, dry_run: bool = False) -> dict[str, int]:
                 "detail_html": _clean_html(row["detail_html"]) if row["detail_html"] else row["detail_html"],
             }
             if any(new_vals[k] != row[k] for k in new_vals):
+                # Cleaning a column the display title was written from clears it; cleaning only detail_html keeps it.
+                retitle = any(new_vals[k] != row[k] for k in new_vals if k in DISPLAY_TITLE_SOURCES["papers"])
                 cur.execute(
                     "update app.papers set journal = %s, n = %s, regimen = %s, endpoint = %s,"
-                    " result = %s, bottom_line = %s, detail_html = %s where id = %s",
+                    " result = %s, bottom_line = %s, detail_html = %s,"
+                    " display_title = case when %s then null else display_title end where id = %s",
                     (
                         new_vals["journal"],
                         Jsonb(new_vals["n"]) if new_vals["n"] is not None else None,
@@ -710,9 +752,12 @@ def sanitize_existing(conn: Any, *, dry_run: bool = False) -> dict[str, int]:
                         new_vals["result"],
                         new_vals["bottom_line"],
                         new_vals["detail_html"],
+                        retitle,
                         row["id"],
                     ),
                 )
+                if any(new_vals[k] != row[k] for k in PAPER_COLUMNS_IN_NEWS_TITLES):
+                    cur.execute("update app.news set display_title = null where paper_id = %s", (row["id"],))
                 updated["papers"] += 1
 
         cur.execute("select id, title, journal, summary from app.research_commentary")

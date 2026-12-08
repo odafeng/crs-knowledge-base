@@ -48,6 +48,40 @@ A shorter title written by a model is a new place where a number, a recommendati
 - Adding two required keys to `DailyPick` changes the generated web types. `npm run contract:check` in `apps/web` fails until `api.generated.ts` is regenerated, and test fixtures that build a `DailyPick` by hand (`daily.test.ts`, `lead.test.ts`) need the two keys. That is left to the web change.
 - None of the migrations has been run against a shared or production database. Locally they were applied to a separate, freshly migrated test database only.
 
+## Addendum (2026-12-08, #439): hardening after the #435 review
+Quincy's review of #435 found four low-severity gaps. Each one is closed below. Where this section disagrees with the Decision above, this section wins. No migration was needed, and `apps/web` is unchanged: the home page still renders `display_title` as plain text.
+
+### 1. Rewritten numbers, synonyms and split keywords
+Before this change, the rules compared text after NFKC only. Chinese numerals, synonyms, Simplified forms, `n:` and a space or zero-width character inside a keyword all got through. `problems()` now normalises the candidate and the source text the same way before it compares them:
+- Folding. NFKC, casefold, format characters (Unicode Cf: zero-width, bidi) removed, and controls and line breaks turned into spaces, so the lines of the source text stay apart.
+- Chinese numerals become Arabic before rules (a) and (d) run. A run of two or more numerals (四十三, 二〇二六, 兩千, read digit by digit when it has no 十/百/千/萬), 百分之… and …點… count as numbers. So do X成 and 2成, which become X×10, so 兩成 is 20. A single numeral counts only before a counting word (成, 位, 例, 人, 名, 年, 月, 倍, 次, 歲, 週, 天, 組, 項, %, 趴 and a few more). That keeps 一線, 一致, 進一步, 單一, 第一 and 三期 as words. 十二指腸, 萬一, 千萬 and 一一 are masked so they never count as numbers.
+- A number matches by value, whichever form the candidate or the source uses. 四十三% in a title is allowed when the source has 43%, and the reverse also holds. This follows the existing `spelled()` rule, which already lets "Twenty-eight" in an abstract allow 28.
+- Rule (b) also covers 推薦, 優先, 第一選擇 and 應使用, plus the Simplified forms 建议使用, 首选, 优于所有, 推荐, 优先, 第一选择 and 应使用 (最佳 and 必用 are written the same in both scripts). Chinese phrases are compared after all whitespace has been removed from both sides, so 最 佳 and 建議　使用 are caught. English phrases keep their spaces, so "lab estimate" does not contain "best". A phrase is still allowed when the source has the same phrase after the same normalisation. A Simplified phrase needs the Simplified phrase in the source: the title should be Traditional Chinese anyway.
+- Rule (c) is checked on text with all whitespace removed and also catches `n:` and `n：`. A new rule refuses a sample-size label followed by a number: 收案(人)數, 收案, 納入, 樣本數, 病例數, 個案數, 受試者 and 例數 (and their Simplified forms), as in 收案數 241 位 or 納入兩百四十一位. A count that has only a unit, such as "8 位 irAE", is still allowed when its number is in the source. It is as often a result as a sample size, and a deterministic rule cannot tell the two apart.
+
+Trade-offs. A false conversion only makes a candidate fail; the page then shows the original title. In the other direction, a false conversion in the source can allow a number. That is the same kind of looseness `numbers()` already has, where "CA19-9" in a source allows 19 and 9. The numeral and counting-word lists are hand-written and will miss some forms, such as financial numerals (壹, 貳) and 七成五, which is read as 70 followed by a lone 五. Refusing 納入 + number also refuses "納入 3 項試驗".
+
+### 2. Markup, links and hidden characters
+`problems()` refuses `<`, `>`, `://` and `www.` (after NFKC, so full-width ＜ and ｗｗｗ． are caught). It also refuses any character in Unicode categories Cc and Cf (newline, tab, zero-width characters, bidi controls such as U+202E), and the line and paragraph separators Zl and Zp, since those also break a line. A full-width space (Zs) is still allowed. The prompt now tells the model to write one plain line.
+
+### 3. Race between reading an event and writing its title
+The backfill reads `r.id as revision_id` with the event. `store()` adds `and current_revision_id = %s` for events and raises if an event is written without a revision. A revise in between moves `current_revision_id` and clears `display_title`, so the title written for the old text no longer matches the WHERE clause. The row is reported as skipped and picked up on the next run.
+
+The Newsroom hook (`write_display_title`) had the same race. Between `store_event` and the title write there is one model call, and a maintainer can revise the event in that window. The hook now pins the write to the event's revision 1, the revision `store_event` wrote from this draft, so a revise in between also leaves it null.
+
+Papers and legacy stories have no revision id. A backfill that reads a paper, then sees an import change it, can still write a title for the old text. This is left as it is: the backfill is run by hand, and Paper Watch runs `fill_new` in the same job, after its own import.
+
+### 4. Stale titles after a content update
+This replaces the Decision's "Importer" bullet. `import_content.DISPLAY_TITLE_SOURCES` lists the columns a title is written from, as read by `paper_text()` and `news_text()`:
+- papers: regimen, study_type, n, endpoint, result, bottom_line, journal, year, summary and doi (the key the abstract is fetched by);
+- news: paper_id, headline, dek, key and body.
+
+The upsert adds `display_title = case when (old source columns) is distinct from (incoming ones) then null else display_title end` to its SET list. SET reads the old row, so the comparison is between the text the title was written from and the new text. The upsert's existing `where (...) is distinct from (...)` is unchanged, so an unchanged row is not touched. A change to some other column (detail_html, review status) keeps the title. A story's title also reads its paper's bottom line and journal. When either one changes, the same transaction clears the titles of that paper's stories. `sanitize_existing()`, the plain-text cleanup, does the same: it clears a paper's title when it rewrites one of the paper's source columns (not when it only cleans detail_html), and clears its stories' titles when it rewrites bottom_line or journal.
+
+A test checks this list against `paper_text()` and `news_text()` field by field, so adding a field to either one without adding it here fails CI. The importer keeps its own copy because it runs from the repository root without `scripts/` on the path.
+
+Not covered: writers outside `import_content.py`. No other code path updates these columns of an existing paper or story today. A database trigger would cover future writers too, but it would need a migration, and this change avoids one.
+
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049
 - `scripts/display_title.py`, `scripts/paper_summary.py` (`summarize_new`), `scripts/news_writer.py` (`write_news_for_new`), `newsroom/pipeline.py` (`write_display_title`, `draft_and_gate`), `newsroom/publisher.py` (revise)

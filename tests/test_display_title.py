@@ -150,13 +150,105 @@ def test_numbers_an_abstract_spells_out_count() -> None:
     assert problems("二十八位 pMMR：8 位 irAE", "Twenty-eight patients; eight had irAEs") == []
 
 
+# --- #439 item 1: rewritten numbers, synonyms and split keywords do not get past ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "message"),
+    [
+        # Chinese numerals are compared by value.
+        ("panitumumab 轉化手術率四十三趴", "numbers not in the source: 43"),
+        ("panitumumab 轉化手術率百分之四十三", "numbers not in the source: 43"),
+        ("兩成肝轉移者可轉化手術", "numbers not in the source: 20"),
+        ("肝轉移轉化手術率高三點五倍", "numbers not in the source: 3.5"),
+        ("兩千位肝轉移：panitumumab", "numbers not in the source: 2000"),
+        ("回溯二〇二六年：panitumumab 轉化最高", "contains a year"),
+        ("回溯二 〇 二 六年：panitumumab 轉化最高", "contains a year"),
+        # n: and case counts are n=.
+        ("肝轉移 n: 241 回溯", "contains n="),
+        ("肝轉移（ｎ：２４１）回溯", "contains n="),
+        ("收案數 241 位肝轉移：panitumumab", "contains a case count"),
+        ("納入兩百四十一位肝轉移：panitumumab", "contains a case count"),
+        # Whitespace and invisible characters do not split a keyword.
+        ("最 佳一線標靶：panitumumab", "recommendation wording not in the source: 最佳"),
+        ("建議　使用 panitumumab：肝轉移", "recommendation wording not in the source: 建議使用"),
+        ("最​佳一線標靶：panitumumab", "recommendation wording not in the source: 最佳"),
+        ("肝轉移 n​= 76 回溯", "contains n="),
+    ],
+)
+def test_rewritten_numbers_counts_and_split_keywords_are_refused(title: str, message: str) -> None:
+    _, sources = paper_text(PAPER)  # has 241, 34.2, 69.7 ... but not 43, 20, 3.5 or 2000
+    assert message in problems(title, sources, "Oncol Res")
+
+
+@pytest.mark.parametrize("phrase", [p for p in RECOMMENDATION_PHRASES if not p.isascii()])
+def test_every_recommendation_synonym_and_simplified_form_needs_the_source(phrase: str) -> None:
+    assert {"推薦", "優先", "第一選擇", "應使用", "首选", "推荐", "优先", "第一选择", "应使用", "建议使用"} <= set(
+        RECOMMENDATION_PHRASES
+    )
+    title = f"肝轉移：{phrase} panitumumab"
+    assert problems(title, CONCLUSION) == [f"recommendation wording not in the source: {phrase}"]
+    # The same phrase in the source allows it, however the source spaces it.
+    spaced = " ".join(phrase)
+    assert problems(title, f"{CONCLUSION}\n作者認為 {spaced} panitumumab") == []
+
+
+def test_a_number_matches_by_value_whichever_way_it_is_written() -> None:
+    assert problems("肝轉移：轉化手術率 43%", "conversion rate 四十三%") == []
+    assert problems("肝轉移：轉化手術率四十三%", "conversion rate 43%") == []
+    assert problems("兩成肝轉移可轉化", "20% were converted") == []
+    assert problems("PFS 延長三點五個月", "PFS +3.5 months") == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "RAS 野生型：一線 panitumumab 轉化手術率最高",
+        "進一步分析：單一中心結果一致",
+        "十二指腸轉移：唯一的治療選項",
+        "萬一復發：三期試驗再確認",
+        "lab estimate：肝轉移風險",
+    ],
+)
+def test_ordinary_words_with_numerals_are_not_numbers(title: str) -> None:
+    assert problems(title, "") == []
+
+
+# --- #439 item 2: markup, links and hidden characters are never stored ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "message"),
+    [
+        ("<b>肝轉移</b> 轉化手術", "markup or a link: < >"),
+        ("肝轉移＜b＞轉化手術", "markup or a link: < >"),
+        ("肝轉移 www.evil.tw", "markup or a link: www."),
+        ("肝轉移 https://x.tw", "markup or a link: ://"),
+        ("肝轉移\n轉化手術率最高", "control or format characters: U+000A"),
+        ("肝轉移‮高最率術手化轉", "control or format characters: U+202E"),
+        ("肝轉移​轉化手術", "control or format characters: U+200B"),
+        ("肝轉移 轉化手術", "control or format characters: U+2028"),
+    ],
+)
+def test_markup_links_and_hidden_characters_are_refused(title: str, message: str) -> None:
+    assert message in problems(title, "")
+    assert generate(stub(title), "", "")[0] is None
+
+
+def test_a_full_width_space_is_still_allowed() -> None:
+    assert problems("RAS 野生型　肝轉移：轉化手術", "") == []
+
+
 # --- the Newsroom hook ------------------------------------------------------------------------------------------------
 
 
 class FakeConn:
-    def __init__(self, fail: bool = False) -> None:
+    """Records updates. The hook's select of the event's first revision returns `revision` (None: there is none)."""
+
+    def __init__(self, fail: bool = False, revision: str | None = "rev-1") -> None:
         self.updates: list[tuple[Any, ...]] = []
         self.fail = fail
+        self.revision = revision
 
     def transaction(self) -> "FakeConn":
         return self
@@ -170,6 +262,9 @@ class FakeConn:
     def execute(self, query: str, params: tuple[Any, ...]) -> Any:
         if self.fail:
             raise RuntimeError("check constraint")
+        if query.startswith("select"):
+            row = (self.revision,) if self.revision else None
+            return type("Cur", (), {"fetchone": lambda _: row})()
         self.updates.append((query, params))
         return type("Cur", (), {"rowcount": 1})()
 
@@ -196,7 +291,9 @@ def test_the_newsroom_hook_stores_a_passing_title_and_charges_its_cost() -> None
     conn = FakeConn()
     assert write_display_title(conn, caller, "e1", EVENT_DRAFT, "source text") == (True, 0.002)
     assert seen == [DISPLAY_TITLE_TOOL]
-    assert conn.updates[0][1] == ("肛門膿瘍引流後：抗生素未減少瘻管", "e1")
+    query, params = conn.updates[0]
+    assert params == ["肛門膿瘍引流後：抗生素未減少瘻管", "e1", "rev-1"]
+    assert query.endswith("and current_revision_id = %s")
 
 
 @pytest.mark.parametrize(
@@ -220,6 +317,60 @@ def test_the_newsroom_hook_never_raises() -> None:
     assert write_display_title(FakeConn(), down, "e1", EVENT_DRAFT, "") == (False, 0.0)
     ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
     assert write_display_title(FakeConn(fail=True), lambda p, s: (ok, 0.0), "e1", EVENT_DRAFT, "") == (False, 0.0)
+
+
+def test_an_event_title_is_stored_only_against_the_revision_it_was_written_from() -> None:
+    from newsroom.pipeline import write_display_title
+
+    with pytest.raises(ValueError, match="revision"):
+        display_title.store(FakeConn(), "event", "e1", "肛門膿瘍引流後：抗生素未減少瘻管")
+    # A paper or story has no revision, so its write is unchanged.
+    conn = FakeConn()
+    assert display_title.store(conn, "paper", "p1", "肝轉移：轉化手術")
+    assert "current_revision_id" not in conn.updates[0][0]
+    # No first revision to pin the title to: nothing is written.
+    ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    conn = FakeConn(revision=None)
+    assert write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
+    assert conn.updates == []
+
+
+def test_the_importer_clears_titles_on_exactly_the_columns_they_are_written_from() -> None:
+    """#439 item 4: import_content.DISPLAY_TITLE_SOURCES must list what paper_text() and news_text() read."""
+    from import_content import COLUMNS, DISPLAY_TITLE_SOURCES, PAPER_COLUMNS_IN_NEWS_TITLES
+
+    from display_title import news_text
+
+    def other(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {**value, "takeaway": "另一個"}
+        if isinstance(value, list):
+            return [{"text": "另一段"}] if value and isinstance(value[0], dict) else ["另一個"]
+        return value + 1 if isinstance(value, int) else f"{value}！"
+
+    camel = {"study_type": "studyType", "bottom_line": "bottomLine"}
+    paper = {camel.get(c, c): f"{c} 值" for c in COLUMNS["papers"]} | {
+        "year": 2026,
+        "summary": {"title": "t", "takeaway": "k", "meaning": "m"},
+    }
+    for column in COLUMNS["papers"]:
+        if column == "doi":  # the abstract is fetched by it, not read from the row
+            assert column in DISPLAY_TITLE_SOURCES["papers"]
+            continue
+        key = camel.get(column, column)
+        changed = paper_text({**paper, key: other(paper[key])}) != paper_text(paper)
+        assert changed == (column in DISPLAY_TITLE_SOURCES["papers"]), column
+
+    story = {c: f"{c} 值" for c in COLUMNS["news"]} | {"key": ["k"], "body": [{"text": "b"}], "headline": ["h"]}
+    story["bottomLine"] = "結論"
+    for column in COLUMNS["news"]:
+        if column == "paper_id":  # the paper's bottom line and journal come with it
+            assert column in DISPLAY_TITLE_SOURCES["news"]
+            continue
+        changed = news_text({**story, column: other(story[column])}) != news_text(story)
+        assert changed == (column in DISPLAY_TITLE_SOURCES["news"]), column
+    assert news_text({**story, "bottomLine": "另一個"}) != news_text(story)
+    assert set(PAPER_COLUMNS_IN_NEWS_TITLES) == {"bottom_line", "journal"}  # journal: the check's journal rule
 
 
 def test_paper_watch_hooks_do_nothing_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,3 +519,72 @@ def test_a_refused_title_leaves_the_published_event_with_null() -> None:
         assert event["published"] is True and event["display_title"] is False
         row = conn.execute("select headline, display_title from app.public_news_events where id = %s", (event["id"],))
         assert row.fetchone() == (_draft()["headline"], None)
+
+
+def _published_event(conn: Any) -> str:
+    """One event published by the Newsroom run, with no display title yet."""
+    from newsroom.pipeline import run
+    from newsroom.publisher import NewsroomFlags
+
+    from test_newsroom_pipeline import ITEMS, TODAY, _body, _caller, _draft, _fetcher
+
+    factory, _ = _caller(_draft())
+    out = run(
+        conn,
+        flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+        today=TODAY,
+        poll=lambda: [{"number": 7, "body": _body(ITEMS[:1]), "author_association": "OWNER"}],
+        repo="o/inbox",
+        fetcher=_fetcher,
+        model_caller=factory,
+    )
+    event = out["draft"]["events"][0]
+    assert event["published"] is True and event["display_title"] is False
+    return event["id"]
+
+
+def _revise(conn: Any, event_id: str, key: str) -> None:
+    from newsroom.publisher import apply_review_action
+
+    apply_review_action(
+        conn, event_id=event_id, action="revise", actor_label="test", reason="數字更正", idempotency_key=key
+    )
+
+
+@needs_db
+def test_the_backfill_does_not_write_a_title_for_a_revision_that_was_replaced_meanwhile() -> None:
+    """#439 item 3: the event is revised between the backfill's read and its write."""
+    title = "肛門膿瘍引流後：抗生素未減少瘻管"
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        event_id = _published_event(conn)
+
+        def revised_during_the_call(prompt: str) -> str:
+            _revise(conn, event_id, f"test-race:{event_id}")
+            return title
+
+        report = display_title.fill(conn, "event", revised_during_the_call, only=[event_id])
+        assert report["written"] == [] and "revised since it was read" in report["skipped"][event_id]
+        stored = conn.execute("select display_title from app.news_events where id = %s", (event_id,))
+        assert stored.fetchone() == (None,)
+
+        # Read again, the current revision gets its title.
+        assert display_title.fill(conn, "event", stub(title), only=[event_id]) == {"written": [event_id], "skipped": {}}
+
+
+@needs_db
+def test_the_newsroom_hook_does_not_title_an_event_revised_during_the_call() -> None:
+    from newsroom.pipeline import write_display_title
+
+    from test_newsroom_pipeline import _draft
+
+    reply = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        event_id = _published_event(conn)
+
+        def revised_during_the_call(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+            _revise(conn, event_id, f"test-hook-race:{event_id}")
+            return reply, 0.001
+
+        assert write_display_title(conn, revised_during_the_call, event_id, _draft(), "") == (False, 0.001)
+        stored = conn.execute("select display_title from app.news_events where id = %s", (event_id,))
+        assert stored.fetchone() == (None,)
