@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" xml:base="http://www.fda.gov/">
+  <channel>
+    <title>What's New: Drugs RSS Feed</title>
+    <link>http://www.fda.gov/</link>
+    <description/>
+    <language>en</language>
+<item>
+  <title>Drug Safety Communications</title>
+  <link>http://www.fda.gov/drugs/drug-safety-and-availability/drug-safety-communications</link>
+  <description>FDA Drug Safety Communications connect consumers and health care professionals to important drug safety information.</description>
+  <pubDate>Mon, 07 Dec 2026 14:46:39 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/drugs/drug-safety-and-availability/drug-safety-communications</guid>
+    </item>
+<item>
+  <title>Rare Disease News &amp; Events</title>
+  <link>http://www.fda.gov/about-fda/accelerating-rare-disease-cures-arc-program/rare-disease-news-events</link>
+  <description>Learn more about recent news and events related to rare diseases.</description>
+  <pubDate>Mon, 07 Dec 2026 14:25:46 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/about-fda/accelerating-rare-disease-cures-arc-program/rare-disease-news-events</guid>
+    </item>
+<item>
+  <title>Novel Drug Approvals for 2026</title>
+  <link>http://www.fda.gov/drugs/novel-drug-approvals-fda/novel-drug-approvals-2026</link>
+  <description>FDA Novel Drug Therapy Approvals for 2026</description>
+  <pubDate>Mon, 07 Dec 2026 10:27:55 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/drugs/novel-drug-approvals-fda/novel-drug-approvals-2026</guid>
+    </item>
+<item>
+  <title>Drugs@FDA Data Files</title>
+  <link>http://www.fda.gov/drugs/drug-approvals-and-databases/drugsfda-data-files</link>
+  <description>Drugs@FDA Downloadable Data File in ZIP format, Data Definitions, and Entity Relationship Diagram (ERD)</description>
+  <pubDate>Mon, 07 Dec 2026 09:00:30 EST</pubDate>
+    <dc:creator>FDA</dc:creator>
+    <guid isPermaLink="true">http://www.fda.gov/drugs/drug-approvals-and-databases/drugsfda-data-files</guid>
+    </item>
+
+  </channel>
+</rss>
