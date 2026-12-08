@@ -1,6 +1,8 @@
 """Tests for N2 #287: 6 initial direct sources, SSRF defense, deterministic dedup, and fault isolation."""
 
 import json
+import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -14,6 +16,7 @@ from newsroom.sources import (
     SourceDefinition,
     SSRFFetchError,
     _https_fda_link,
+    _parse_iso_date,
     canonicalize_url,
     collect_sources,
     deduplicate_events,
@@ -246,10 +249,105 @@ def test_real_fda_press_releases_excerpt_yields_only_the_rectal_cancer_approval(
         "fda-approves-immunotherapy-may-allow-certain-patients-rectal-cancer-avoid-chemotherapy-radiation-and"
     )
     assert (ev.event_type, ev.milestone_stage) == ("regulatory", "approval")
+    # #455: the feed's "Mon, 19 Oct 2026 12:19:38 EDT" used to parse to None.
+    assert (ev.published_at, ev.event_date) == ("2026-10-19", "2026-10-19")
 
 
 def test_real_fda_drugs_excerpt_yields_nothing_without_raising() -> None:
     assert parse_fda_oncology_feed((FDA_FIXTURES / "drugs-excerpt.xml").read_bytes()) == []
+
+
+# #455: RFC 822 pubDates keep the calendar day written in their own offset (never converted to UTC or Taipei).
+RFC822_CASES = [
+    ("Mon, 19 Oct 2026 12:19:38 EDT", "2026-10-19"),
+    ("Mon, 07 Dec 2026 14:46:39 EST", "2026-12-07"),
+    ("Mon, 19 Oct 2026 23:30:00 EDT", "2026-10-19"),  # already 10/20 11:30 in Asia/Taipei
+    ("Mon, 19 Oct 2026 22:00:00 CDT", "2026-10-19"),
+    ("Mon, 07 Dec 2026 22:00:00 CST", "2026-12-07"),
+    ("Mon, 19 Oct 2026 22:00:00 MDT", "2026-10-19"),
+    ("Mon, 07 Dec 2026 22:00:00 MST", "2026-12-07"),
+    ("Mon, 19 Oct 2026 22:00:00 PDT", "2026-10-19"),
+    ("Mon, 07 Dec 2026 22:00:00 PST", "2026-12-07"),
+    ("Thu, 26 Nov 2026 00:00:00 GMT", "2026-11-26"),
+    ("Thu, 26 Nov 2026 00:00:00 UTC", "2026-11-26"),
+    ("Thu, 26 Nov 2026 00:00:00 +0000", "2026-11-26"),
+    ("Mon, 19 Oct 2026 23:30:00 -0400", "2026-10-19"),
+    ("Tue, 20 Oct 2026 07:00:00 +0900", "2026-10-20"),  # still 10/19 in UTC
+]
+
+
+@pytest.mark.parametrize(("raw", "expected"), RFC822_CASES)
+def test_rfc822_pubdate_keeps_the_day_in_its_own_offset(raw: str, expected: str) -> None:
+    assert _parse_iso_date(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-11-20", "2026-11-20"),  # ISO date
+        ("2026-11-20T23:30:00-04:00", "2026-11-20"),  # ISO timestamp: first YYYY-MM-DD wins, as before
+        ("Posted 2026-11-20 by FDA", "2026-11-20"),  # ISO date searched anywhere in the string
+        ("2026/11/20", "2026-11-20"),  # %Y/%m/%d
+        ("Thu, 26 Nov 2026 00:00:00 -0000", "2026-11-26"),  # %z: parsedate returns naive, strptime keeps it
+        ("Thu, 26 Nov 2026 23:00:00 +00:00", "2026-11-26"),  # %z with a colon, same path
+    ],
+)
+def test_previously_parseable_dates_are_unchanged(raw: str, expected: str) -> None:
+    assert _parse_iso_date(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["Thu, 26 Nov 2026 00:00:00 XYZ", "not a date", "20261120"])
+def test_unparseable_or_naive_dates_return_none(raw: str) -> None:
+    # An unknown zone makes parsedate return a naive datetime; it must not be completed with the local zone.
+    assert _parse_iso_date(raw) is None
+
+
+def test_result_does_not_depend_on_the_machine_time_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    raws = [raw for raw, _ in RFC822_CASES]
+    baseline = [_parse_iso_date(raw) for raw in raws]
+    monkeypatch.setenv("TZ", "Asia/Taipei")
+    time.tzset()
+    try:
+        assert time.localtime(0).tm_hour == 8  # the switch to UTC+8 really took effect
+        assert [_parse_iso_date(raw) for raw in raws] == baseline == [expected for _, expected in RFC822_CASES]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def _crc_fda_item_dated(pub_date_xml: str) -> bytes:
+    return f"""<?xml version="1.0"?><rss version="2.0"><channel><item>
+<title>FDA approves a therapy for metastatic colorectal cancer</title><link>http://www.fda.gov/x</link>
+<description>mCRC approval.</description>{pub_date_xml}
+</item></channel></rss>""".encode()
+
+
+def test_fda_item_with_unparseable_pubdate_is_kept_undated_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    raw = "sometime in late October"
+    with caplog.at_level(logging.WARNING, logger="newsroom.sources"):
+        events = parse_fda_oncology_feed(_crc_fda_item_dated(f"<pubDate>{raw}</pubDate>"))
+
+    assert len(events) == 1
+    assert (events[0].published_at, events[0].event_date) == (None, None)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "fda-oncology" in message
+    assert str(len(raw)) in message
+    for leaked in (raw, "colorectal", "FDA approves", "fda.gov", "mCRC"):
+        assert leaked not in message
+
+
+@pytest.mark.parametrize("pub_date_xml", ["", "<pubDate></pubDate>"])
+def test_fda_item_without_pubdate_is_undated_without_warning(
+    pub_date_xml: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="newsroom.sources"):
+        events = parse_fda_oncology_feed(_crc_fda_item_dated(pub_date_xml))
+
+    assert len(events) == 1
+    assert (events[0].published_at, events[0].event_date) == (None, None)
+    assert caplog.records == []
 
 
 def test_deterministic_dedup_preserves_distinct_trial_milestones() -> None:
