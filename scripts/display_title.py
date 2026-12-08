@@ -54,8 +54,12 @@ _YEAR = re.compile(r"(?<![\d.])(?:19|20)\d{2}(?![\d.])")
 # Never part of a headline: markup and links. The page renders the title as plain text; this keeps it plain.
 _UNSAFE = ("<", ">", "://", "www.")
 # Characters a reader cannot see or that break the line: controls (newline, tab), format characters (zero-width,
-# bidi overrides such as U+202E) and the line and paragraph separators.
-_HIDDEN = frozenset({"Cc", "Cf", "Zl", "Zp"})
+# bidi overrides such as U+202E), the line and paragraph separators, private-use and unassigned code points.
+_HIDDEN = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cn"})
+# Letters and symbols that render as blank space: Hangul fillers, the braille blank, the object replacement character.
+_BLANK = frozenset("ㅤ⠀ᅟᅠﾠ￼")
+# More combining marks in a row than this pile up over the line ("Zalgo" text); a title needs none.
+_MAX_MARKS = 2
 
 # Chinese numerals. A run of two or more ("四十三", "二〇二六", "兩千"), "百分之…" and "…點…" is a number; a single
 # numeral is one only before a counting word ("兩成", "八位", "三倍"), so "一線", "一致", "進一步" and "三期" stay words.
@@ -70,11 +74,16 @@ _ZH_NUMBER = re.compile(
     rf"(?:[點点]([{''.join(_ZH_DIGITS)}]{{1,{_ZH_RUN}}})(?![{''.join(_ZH_DIGITS)}]))?"
 )
 _ZH_OVERLONG = re.compile(rf"[{_ZH_NUMERAL}]{{{_ZH_RUN + 1},}}")
-_COUNTING = ("成", "位", "例", "人", "名", "年", "個月", "个月", "月", "倍", "次", "歲", "岁", "週", "周", "天", "日", "小時", "小时", "%", "趴", "組", "组", "項", "项")  # fmt: skip
+# Not 只 (Simplified 隻): it is also "only".
+_COUNTING = ("成", "位", "例", "人", "名", "年", "個月", "个月", "月", "倍", "次", "歲", "岁", "週", "周", "天", "日", "小時", "小时", "%", "趴", "組", "组", "項", "项", "種", "种", "級", "级", "隻", "家", "所", "條", "条", "顆", "颗", "件")  # fmt: skip
 # Words made of numerals that are not numbers: the duodenum, "in case", "by all means", "one by one".
 _NOT_NUMBERS = re.compile(rf"(?<![{_ZH_NUMERAL}])(?:十二指[腸肠]|萬一|万一|千萬|千万|一一)(?![{_ZH_NUMERAL}])")
 _ZH_SPACED = re.compile(rf"(?<=[{_ZH_NUMERAL}])\s+(?=[{_ZH_NUMERAL}點点成])")
 _TENTHS = re.compile(r"(?<![\d.])([1-9])成")  # "2成" is 20%
+_ARABIC_LARGE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*([萬万億亿])")  # "3萬" is 30000, "1.2億" 120000000
+# A share with no number in it. Allowed only when the source has the same wording; a lone 半 ("半年") is not one.
+_VAGUE = ("一半", "過半", "过半", "近半")
+_FRACTION = re.compile(rf"[\d{_ZH_NUMERAL}]+分之[\d{_ZH_NUMERAL}]+")  # 三分之一; 百分之… is already a percentage
 
 SCHEMA = {
     "type": "object",
@@ -139,10 +148,20 @@ def _zh_value(run: str) -> int:
     return total + section + digit
 
 
+def _large(m: re.Match[str]) -> str:
+    """1.2萬 -> 12000: the decimal point moved by 4 (萬) or 8 (億) places, as text so any length is exact."""
+    whole, _, fraction = m.group(1).partition(".")
+    places = 8 if m.group(2) in "億亿" else 4
+    fraction = fraction.ljust(places, "0")
+    rest = fraction[places:].rstrip("0")
+    return ((whole + fraction[:places]).lstrip("0") or "0") + ("." + rest if rest else "")
+
+
 def _arabic(text: str) -> str:
-    """Chinese numerals as Arabic ones (四十三 -> 43, 百分之四十三 -> 43%, 三點五 -> 3.5), and "兩成"/"2成" as 20, so
-    a number is compared by value whichever way the candidate or the source writes it."""
-    text = _NOT_NUMBERS.sub(lambda m: "#" * len(m.group()), _ZH_SPACED.sub("", text))
+    """Chinese numerals as Arabic ones (四十三 -> 43, 百分之四十三 -> 43%, 三點五 -> 3.5), "兩成"/"2成" as 20 and
+    "3萬" as 30000, so a number is compared by value whichever way the candidate or the source writes it."""
+    text = _ARABIC_LARGE.sub(_large, _ZH_SPACED.sub("", text))  # before 萬 alone can be read as 10000
+    text = _NOT_NUMBERS.sub(lambda m: "#" * len(m.group()), text)
 
     def number(m: re.Match[str]) -> str:
         percent, run, decimals = m.groups()
@@ -152,6 +171,24 @@ def _arabic(text: str) -> str:
         return value + ("%" if percent else "")
 
     return _TENTHS.sub(r"\g<1>0", _ZH_NUMBER.sub(number, text))
+
+
+def _numeral_chars(text: str) -> set[str]:
+    """Numeral characters _arabic() does not read (廿, 卅, 壹, 參, 億 ...: any with a Unicode numeric value). Digits
+    are left to numbers(), and the numerals it does read are either numbers by now or words (一線, 三期)."""
+    return {
+        c
+        for c in text
+        if c not in _ZH_NUMERAL and unicodedata.category(c) != "Nd" and unicodedata.numeric(c, None) is not None
+    }
+
+
+def _longest_mark_run(text: str) -> int:
+    longest = run = 0
+    for c in text:
+        run = run + 1 if unicodedata.category(c) == "Mn" else 0
+        longest = max(longest, run)
+    return longest
 
 
 def problems(title: str | None, sources: str, journal: str | None = None) -> list[str]:
@@ -166,6 +203,10 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         found.append(f"{len(text)} characters, more than {MAX_CHARS}")
     if hidden := sorted({f"U+{ord(c):04X}" for c in text if unicodedata.category(c) in _HIDDEN}):
         found.append(f"control or format characters: {', '.join(hidden)}")
+    if blank := sorted({f"U+{ord(c):04X}" for c in text if c in _BLANK}):
+        found.append(f"blank characters: {', '.join(blank)}")
+    if (marks := _longest_mark_run(text)) > _MAX_MARKS:
+        found.append(f"{marks} combining marks in a row, more than {_MAX_MARKS}")
     folded, source_folded = _fold(text), _fold(sources)
     if unsafe := [mark for mark in _UNSAFE if mark in folded]:
         found.append(f"markup or a link: {' '.join(unsafe)}")
@@ -186,9 +227,16 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         here, there = (folded, source_folded) if wording.isascii() else (tight, source_tight)
         if wording in here and wording not in there:
             found.append(f"recommendation wording not in the source: {phrase}")
+    counted_tight, source_counted_tight = _tight(counted), _tight(source_counted)
+    vague = [p for p in _VAGUE if p in tight and p not in source_tight]
+    vague += [f for f in dict.fromkeys(_FRACTION.findall(counted_tight)) if f not in source_counted_tight]
+    if vague:
+        found.append(f"a share not in the source: {', '.join(vague)}")
     allowed = numbers(source_counted) | spelled(source_counted)
     if missing := sorted(numbers(counted) - allowed):
         found.append(f"numbers not in the source: {', '.join(missing)}")
+    if unsourced := sorted(_numeral_chars(counted) - set(source_folded)):
+        found.append(f"numeral characters not in the source: {' '.join(unsourced)}")
     return found
 
 

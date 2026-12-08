@@ -310,6 +310,165 @@ def test_a_full_width_space_is_still_allowed() -> None:
     assert problems("RAS 野生型　肝轉移：轉化手術", "") == []
 
 
+# --- #447 review item 2: numeral characters the conversion does not read --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "chars"),
+    [
+        ("回溯貳零貳陸年：panitumumab", "貳 陸"),  # the year rule cannot read it; the characters are refused
+        ("轉化手術率壹拾參趴", "參 壹 拾"),
+        ("共參位肝轉移：panitumumab", "參"),
+        ("轉化手術率肆拾參%", "參 拾 肆"),
+        ("廿位肝轉移：panitumumab", "廿"),
+        ("卅天內再手術：肝轉移", "卅"),
+        ("卌例肝轉移：panitumumab", "卌"),
+        ("三億元：肝轉移手術成本", "億"),
+        ("贰零贰陆年：肝转移", "贰 陆"),
+        ("佰位肝轉移：仟例回溯", "仟 佰"),
+    ],
+)
+def test_numeral_characters_not_in_the_source_are_refused(title: str, chars: str) -> None:
+    _, sources = paper_text(PAPER)
+    assert f"numeral characters not in the source: {chars}" in problems(title, sources, "Oncol Res")
+    assert generate(stub(title), "", sources, "Oncol Res")[0] is None
+
+
+def test_a_numeral_character_in_the_source_is_allowed() -> None:
+    assert problems("廿位肝轉移：panitumumab", "廿位肝轉移") == []
+    assert problems("共參位肝轉移", "共參位肝轉移") == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "第一期肝轉移：轉化手術",
+        "一線治療：panitumumab 轉化手術率最高",
+        "二期試驗：肝轉移轉化手術",
+        "第三型肝轉移：轉化手術",
+        "三期大腸癌：輔助化療",
+        "十二指腸轉移：唯一的治療選項",
+        "進一步分析：單一中心結果一致",
+        "萬一復發：三期試驗再確認",
+        "千萬別忽略：肝轉移追蹤",
+        "MSI-H 大腸癌：免疫治療",
+        "RAS 野生型　肝轉移：轉化手術",
+        "半年內肝轉移復發",
+    ],
+)
+def test_words_made_of_numerals_still_pass_with_an_empty_source(title: str) -> None:
+    assert problems(title, "") == []
+
+
+@pytest.mark.parametrize(
+    ("title", "sources", "found"),
+    [
+        ("肝轉移 3萬人：轉化手術", "3 patients", ["numbers not in the source: 30000"]),
+        ("肝轉移 3 萬人：轉化手術", "3 patients", ["numbers not in the source: 30000"]),
+        ("肝轉移 1.2萬人：轉化手術", "1.2 and 12 patients", ["numbers not in the source: 12000"]),
+        ("肝轉移 3億元：轉化手術", "3 dollars", ["numbers not in the source: 300000000"]),
+        ("肝轉移 3萬人：轉化手術", "30000 patients", []),
+        ("肝轉移 3萬人：轉化手術", "共 3萬人", []),
+        ("肝轉移 30000 人：轉化手術", "共 3 萬人", []),
+        ("肝轉移 1.2萬人：轉化手術", "12000 patients", []),
+        ("肝轉移 1.25萬人：轉化手術", "12500 patients", []),
+        ("肝轉移 0.5億元：轉化手術", "50000000", []),
+    ],
+)
+def test_arabic_numbers_with_wan_or_yi_compare_by_value(title: str, sources: str, found: list[str]) -> None:
+    assert problems(title, sources) == found
+
+
+# --- #447 review item 5: shares and counts with no number in them ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "message"),
+    [
+        ("一半肝轉移可轉化手術", "a share not in the source: 一半"),
+        ("過半肝轉移可轉化手術", "a share not in the source: 過半"),
+        ("超過半數肝轉移可轉化", "a share not in the source: 過半"),
+        ("近半肝轉移可轉化手術", "a share not in the source: 近半"),
+        ("二分之一肝轉移可轉化", "a share not in the source: 二分之一"),
+        ("三分之一肝轉移可轉化", "a share not in the source: 三分之一"),
+        ("三 分之 一肝轉移可轉化", "a share not in the source: 三分之一"),
+        ("十二分之一肝轉移可轉化", "a share not in the source: 12分之一"),
+        ("七種化療：肝轉移", "numbers not in the source: 7"),
+        ("五級併發症：肝轉移", "numbers not in the source: 5"),
+        ("七家醫院：肝轉移回溯", "numbers not in the source: 7"),
+        ("六所醫院：肝轉移回溯", "numbers not in the source: 6"),  # not 三: the source has 三組
+        ("兩條路徑：肝轉移", "numbers not in the source: 2"),
+        ("六顆腫瘤：肝轉移", "numbers not in the source: 6"),
+        ("四件不良事件：肝轉移", "numbers not in the source: 4"),
+        ("九隻小鼠：肝轉移", "numbers not in the source: 9"),
+        ("五级并发症：肝转移", "numbers not in the source: 5"),
+    ],
+)
+def test_shares_and_counts_without_a_source_are_refused(title: str, message: str) -> None:
+    assert message in problems(title, CONCLUSION)
+
+
+@pytest.mark.parametrize(
+    ("title", "sources"),
+    [
+        ("一半肝轉移可轉化手術", "約一半可轉化"),
+        ("過半肝轉移可轉化手術", "過 半數可轉化"),
+        ("三分之一肝轉移可轉化", "三 分之 一的病人"),
+        ("七種化療：肝轉移", "7 種化療"),
+        ("七種化療：肝轉移", "七種化療"),
+        ("五級併發症：肝轉移", "grade 5"),
+        ("七家醫院：肝轉移回溯", "seven hospitals"),
+        ("半年內肝轉移復發", ""),
+        ("肝轉移：百分之四十三轉化", "43%"),  # 百分之 is a percentage, not a share
+        ("唯一只用 FOLFOX：肝轉移", ""),  # 只 is "only", not a counting word
+    ],
+)
+def test_shares_and_counts_in_the_source_pass(title: str, sources: str) -> None:
+    assert problems(title, sources) == []
+
+
+# --- #447 review item 6: private-use, unassigned and blank characters, piled-up marks --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("char", "message"),
+    [
+        ("", "control or format characters: U+E000"),  # private use
+        ("͸", "control or format characters: U+0378"),  # unassigned
+        ("ㅤ", "blank characters: U+3164"),  # Hangul filler
+        ("⠀", "blank characters: U+2800"),  # braille blank
+        ("ᅟ", "blank characters: U+115F"),
+        ("ᅠ", "blank characters: U+1160"),
+        ("ﾠ", "blank characters: U+FFA0"),
+        ("￼", "blank characters: U+FFFC"),  # object replacement
+    ],
+)
+def test_private_use_unassigned_and_blank_characters_are_refused(char: str, message: str) -> None:
+    title = f"肝轉移{char}轉化手術"
+    assert message in problems(title, "")
+    assert generate(stub(title), "", "")[0] is None
+
+
+def test_piled_up_combining_marks_are_refused() -> None:
+    title = "肝轉移：a" + "́" * 20
+    assert len(title) <= MAX_CHARS
+    assert problems(title, "") == ["20 combining marks in a row, more than 2"]
+    assert problems("肝轉移：á̂̃", "") == ["3 combining marks in a row, more than 2"]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "肝轉移：é 轉化手術",  # a decomposed accent
+        "肝轉移：é̂ 轉化手術",
+        "RAS 野生型　肝轉移：轉化手術",
+        "RAS 野生型肝轉移：panitumumab 轉化手術率最高",
+    ],
+)
+def test_ordinary_titles_and_up_to_two_marks_pass(title: str) -> None:
+    assert problems(title, paper_text(PAPER)[1]) == []
+
+
 # --- the Newsroom hook ------------------------------------------------------------------------------------------------
 
 

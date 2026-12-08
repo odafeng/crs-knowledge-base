@@ -82,6 +82,28 @@ A test checks this list against `paper_text()` and `news_text()` field by field,
 
 Not covered: writers outside `import_content.py`. No other code path updates these columns of an existing paper or story today. A database trigger would cover future writers too, but it would need a migration, and this change avoids one.
 
+## Addendum (2026-12-08, #447 review items 2, 5 and 6): numeral characters, shares and odd characters
+Quincy's review of #447 listed eight low-severity items, and Paul decided to handle all of them in one follow-up PR. This section covers items 2, 5 and 6. Where it disagrees with the sections above, this section wins. There is no migration, and `apps/web` is unchanged.
+
+### Numeral characters the conversion does not read (item 2)
+廿, 卅, 卌, the financial numerals (壹 貳 參 叁 肆 伍 陸 柒 捌 玖 拾 佰 仟), 億 and their Simplified forms got past both the numbers rule and the year rule: 貳零貳陸年, 壹拾參趴 and 共參位 were all accepted. The conversion table is not extended to cover them. Instead, a title is refused when it contains a numeral character that the source text does not contain. A numeral character is any character with a Unicode numeric value, with two exceptions. Digits are left to rule (a), which compares them by value. The characters the conversion already reads (〇 零 一 二 兩 两 三 四 五 六 七 八 九 十 百 千 萬 万) are also left out: after conversion they are either numbers or words such as 一線, 第一, 三期, 進一步 and 十二指腸, and those words still pass.
+
+An Arabic number followed by 萬 or 億 is multiplied out before the comparison, so 3萬 is 30000 and 1.2萬 is 12000. When the source has only 3, a title with 3萬 is refused. When the source has 30000 or 3萬, it passes.
+
+Trade-offs. The check looks at single characters, not numbers. A source that contains 參 anywhere, for example in 參與, therefore allows 共參位. Unicode also gives a numeric value to some characters that are usually ordinary words, among them 京, 什, 兆, 拐, 洞, 漆, 參 and 陸. A title that uses one of them as a word (北京, 陸續) is refused when the source does not have that character, and the page shows the original title.
+
+### Shares and counts with no number in them (item 5)
+一半, 過半 (过半), 近半 and any X分之Y such as 二分之一 or 三分之一 are refused unless the source has the same wording. They are compared with whitespace removed, and X分之Y after numeral conversion, so 十二分之一 in a title matches 十二分之一 in the source. 百分之… is still a percentage and is compared by value. A lone 半, as in 半年, is not refused.
+
+The counting words now also include 種, 級, 隻, 家, 所, 條, 顆 and 件, plus the Simplified 种, 级, 条 and 颗, so 七種, 五級 and 七家 count as numbers. 只 (Simplified 隻) is left out because it also means "only".
+
+Trade-offs. A single numeral before one of these words is now a number. 一種 ("a kind of"), 二級預防 (secondary prevention) and 三級醫院 (tertiary hospital) are refused when the source has neither that number nor the same Chinese wording, for example when the source is an English abstract that says "secondary prevention". Roman numerals (IV, XII after NFKC) are still not checked, since IV 期 is a normal stage.
+
+### Private-use, unassigned and blank characters, and stacked marks (item 6)
+The hidden-character rule now also covers Unicode categories Co (private use, such as U+E000) and Cn (unassigned, such as U+0378). They are reported under the same finding as control and format characters. A separate finding refuses characters that render as blank space: the Hangul fillers U+3164, U+FFA0, U+115F and U+1160, the braille blank U+2800 and the object replacement character U+FFFC. A run of more than two combining marks (category Mn) is refused as well. Twenty marks stacked on one letter fit in 30 code points but spill over the lines around them. The full-width space U+3000 is still allowed.
+
+Trade-off. What counts as unassigned depends on the Unicode version of the Python that runs the check (CI uses Python 3.12). A character assigned in a later Unicode version is treated as unassigned and refused.
+
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049
 - `scripts/display_title.py`, `scripts/paper_summary.py` (`summarize_new`), `scripts/news_writer.py` (`write_news_for_new`), `newsroom/pipeline.py` (`write_display_title`, `draft_and_gate`), `newsroom/publisher.py` (revise)
