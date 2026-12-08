@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2329  # cleanup runs via trap
+# shellcheck disable=SC2016  # single-quoted bash -c bodies are expanded by the child bash, not here
 # Tests for scripts/revalidate-after-deploy.sh: a fake gcloud on PATH and local python http.server stubs, no network.
 # The 7 status cases run as production with an https origin, against local TLS stubs that use a self-signed
 # certificate; curl trusts it through CURL_CA_BUNDLE, which only this test sets. Because those stubs are on
-# https://127.0.0.1:<port>, which the origin allowlist (https://guthub.tw https://www.guthub.tw) rejects, the status cases
-# pass REVALIDATE_ALLOWED_ORIGINS="https://127.0.0.1:<port>" (a test-only override that deploy.yml never passes).
+# https://127.0.0.1:<port>, which the built-in origin allowlist (https://guthub.tw https://www.guthub.tw) rejects, the
+# status cases source the script and call revalidate_main with the stub origin as the allowlist (function parameter).
+# The guard and allowlist cases execute the script as deploy.yml does (bash <script>, no arguments), so they exercise
+# the built-in allowlist; sourcing does not run anything by itself (source guard at the bottom of the script).
 # Guard cases: staging and an unset environment are skipped with exit 0; production with an empty origin, or an origin
 # not on the built-in allowlist (http, another host, userinfo, port, path, look-alike hosts), fails with exit 1. None of
 # them reads the secret, calls gcloud or sends a request. Allowlist accept cases use a failing fake gcloud to stop
@@ -106,13 +109,21 @@ FAILS=0
 pass() { echo "ok   - $1"; }
 fail() { echo "FAIL - $1"; FAILS=$((FAILS + 1)); }
 
-run_case() { # name expected_exit port [extra env...]
-  local name="$1" expected="$2" port="$3"; shift 3
+run_case() { # name expected_exit port mode [extra env...]
+  # mode: stub = source the script and call revalidate_main with the stub origin as the allowlist;
+  #       exec = run the script as deploy.yml does (bash <script>, no arguments, built-in allowlist).
+  local name="$1" expected="$2" port="$3" mode="$4"; shift 4
   OUT="$WORK/out.$name"
-  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" CURL_CA_BUNDLE="$WORK/cert.pem" \
-    DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://127.0.0.1:$port" FAKE_SECRET="$SECRET" \
-    REVALIDATE_ALLOWED_ORIGINS="https://127.0.0.1:$port" "$@" \
-    bash --noprofile --norc -eo pipefail "$SCRIPT" > "$OUT" 2>&1
+  if [ "$mode" = stub ]; then
+    env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" CURL_CA_BUNDLE="$WORK/cert.pem" \
+      DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://127.0.0.1:$port" FAKE_SECRET="$SECRET" "$@" \
+      bash --noprofile --norc -eo pipefail -c 'source "$1"; revalidate_main "https://127.0.0.1:$2"' _ "$SCRIPT" "$port" \
+      > "$OUT" 2>&1
+  else
+    env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" CURL_CA_BUNDLE="$WORK/cert.pem" \
+      DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://127.0.0.1:$port" FAKE_SECRET="$SECRET" "$@" \
+      bash --noprofile --norc -eo pipefail "$SCRIPT" > "$OUT" 2>&1
+  fi
   local rc=$?
   if [ "$rc" = "$expected" ]; then pass "$name: exit $rc"; else fail "$name: exit $rc, expected $expected"; sed 's/^/       /' "$OUT"; fi
   # The secret may only appear in the ::add-mask:: line.
@@ -141,22 +152,22 @@ sys.exit(0 if ok else 1)
 PY
 }
 
-run_case http-200 0 "$P200"
+run_case http-200 0 "$P200" stub
 if grep -q "HTTP 200" "$OUT"; then pass "http-200: logged HTTP 200"; else fail "http-200: no HTTP 200 in output"; fi
 if check_request "$WORK/log200.jsonl" >/dev/null; then pass "http-200: path /api/revalidate/, Bearer header and body correct"; else fail "http-200: request path/header/body wrong"; fi
 if grep -qx "::add-mask::$SECRET" "$OUT"; then pass "http-200: add-mask emitted"; else fail "http-200: add-mask missing"; fi
 
-run_case http-401 1 "$P401"
-run_case http-503 1 "$P503"
-run_case http-308 1 "$P308"
+run_case http-401 1 "$P401" stub
+run_case http-503 1 "$P503" stub
+run_case http-308 1 "$P308" stub
 if grep -q "HTTP 308" "$OUT"; then pass "http-308: reported as failure"; else fail "http-308: not reported"; fi
 
-run_case conn-refused 1 "$PCLOSED"
+run_case conn-refused 1 "$PCLOSED" stub
 if grep -q "HTTP 000" "$OUT"; then pass "conn-refused: HTTP 000"; else fail "conn-refused: no HTTP 000"; fi
 
-run_case gcloud-denied 1 "$P200" GCLOUD_FAIL=1
+run_case gcloud-denied 1 "$P200" stub GCLOUD_FAIL=1
 
-run_case empty-secret 1 "$P200" FAKE_SECRET=
+run_case empty-secret 1 "$P200" stub FAKE_SECRET=
 if grep -q '::add-mask::' "$OUT"; then fail "empty-secret: add-mask emitted for empty secret"; else pass "empty-secret: no add-mask for empty secret"; fi
 
 # No request should have reached the 200 server from the gcloud-denied / empty-secret cases.
@@ -167,7 +178,7 @@ BASE_200="$(count_200)"
 
 # Guard: staging is skipped (exit 0), even if DEPLOY_REVALIDATE_ENABLED=true let the step run.
 : > "$WORK/gcloud.calls"
-run_case guard-staging 0 "$P200" DEPLOY_ENVIRONMENT=staging
+run_case guard-staging 0 "$P200" exec DEPLOY_ENVIRONMENT=staging
 if grep -q '^::notice::.*skipped' "$OUT"; then pass "guard-staging: notice printed"; else fail "guard-staging: no skip notice"; fi
 if [ "$(count_200)" = "$BASE_200" ]; then pass "guard-staging: no request received"; else fail "guard-staging: request received"; fi
 if [ ! -s "$WORK/gcloud.calls" ]; then pass "guard-staging: gcloud not called"; else fail "guard-staging: gcloud was called"; fi
@@ -175,29 +186,29 @@ if grep -q '::add-mask::' "$OUT"; then fail "guard-staging: secret was read"; el
 
 # Guard: unset DEPLOY_ENVIRONMENT is skipped.
 : > "$WORK/gcloud.calls"
-run_case guard-unset-env 0 "$P200" DEPLOY_ENVIRONMENT=
+run_case guard-unset-env 0 "$P200" exec DEPLOY_ENVIRONMENT=
 if grep -q '^::notice::.*skipped' "$OUT"; then pass "guard-unset-env: notice printed"; else fail "guard-unset-env: no skip notice"; fi
 if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "guard-unset-env: no gcloud call, no request"; else fail "guard-unset-env: side effect"; fi
 
 # Guard: production with an empty DEPLOY_REVALIDATE_ORIGIN fails (exit 1).
 : > "$WORK/gcloud.calls"
-run_case guard-prod-empty-origin 1 "$P200" DEPLOY_REVALIDATE_ORIGIN=
+run_case guard-prod-empty-origin 1 "$P200" exec DEPLOY_REVALIDATE_ORIGIN=
 if grep -q '^::error::DEPLOY_REVALIDATE_ORIGIN is not set' "$OUT"; then pass "guard-prod-empty-origin: error printed"; else fail "guard-prod-empty-origin: no error"; fi
 if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "guard-prod-empty-origin: no gcloud call, no request"; else fail "guard-prod-empty-origin: side effect"; fi
 
 # Guard: production with an http:// origin fails (exit 1) before reading the secret.
 : > "$WORK/gcloud.calls"
-run_case guard-prod-http-origin 1 "$P200" DEPLOY_REVALIDATE_ORIGIN="http://127.0.0.1:$P200"
+run_case guard-prod-http-origin 1 "$P200" exec DEPLOY_REVALIDATE_ORIGIN="http://127.0.0.1:$P200"
 if grep -q '^::error::DEPLOY_REVALIDATE_ORIGIN is not an allowed origin' "$OUT"; then pass "guard-prod-http-origin: error printed"; else fail "guard-prod-http-origin: no error"; fi
 if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "guard-prod-http-origin: no gcloud call, no request"; else fail "guard-prod-http-origin: side effect"; fi
 if grep -q '::add-mask::' "$OUT"; then fail "guard-prod-http-origin: secret was read"; else pass "guard-prod-http-origin: secret not read"; fi
 
-# Allowlist guard cases. These do NOT pass the test-only override, so the script uses its built-in allowlist
+# Allowlist guard cases. The script is executed (not sourced), so it uses its built-in allowlist
 # (https://guthub.tw https://www.guthub.tw). The stub is only there to catch an unexpected request.
 allowlist_reject() { # name origin
   local name="$1" origin="$2"
   : > "$WORK/gcloud.calls"
-  run_case "$name" 1 "$P200" REVALIDATE_ALLOWED_ORIGINS= DEPLOY_REVALIDATE_ORIGIN="$origin"
+  run_case "$name" 1 "$P200" exec DEPLOY_REVALIDATE_ORIGIN="$origin"
   if grep -q '^::error::DEPLOY_REVALIDATE_ORIGIN is not an allowed origin' "$OUT"; then pass "$name: error printed"; else fail "$name: no error"; fi
   if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "$name: no gcloud call, no request"; else fail "$name: side effect"; fi
   if grep -q '::add-mask::' "$OUT"; then fail "$name: secret was read"; else pass "$name: secret not read"; fi
@@ -221,7 +232,7 @@ allowlist_reject allowlist-double-slash "https://guthub.tw//"
 allowlist_accept() { # name origin
   local name="$1" origin="$2"
   : > "$WORK/gcloud.calls"
-  run_case "$name" 1 "$P200" REVALIDATE_ALLOWED_ORIGINS= GCLOUD_FAIL=1 DEPLOY_REVALIDATE_ORIGIN="$origin"
+  run_case "$name" 1 "$P200" exec GCLOUD_FAIL=1 DEPLOY_REVALIDATE_ORIGIN="$origin"
   if grep -q '^::error::Could not read revalidate-secret' "$OUT" && [ -s "$WORK/gcloud.calls" ]; then pass "$name: passed the allowlist (reached gcloud)"; else fail "$name: did not pass the allowlist"; fi
   if [ "$(count_200)" = "$BASE_200" ]; then pass "$name: no request to the stub"; else fail "$name: request to the stub"; fi
 }
@@ -230,11 +241,13 @@ allowlist_accept allowlist-apex-trailing-slash "https://guthub.tw/"
 allowlist_accept allowlist-www "https://www.guthub.tw"
 allowlist_accept allowlist-www-trailing-slash "https://www.guthub.tw/"
 
-# The test-only override must not be reachable from the workflow: the revalidate step's env only passes
-# DEPLOY_ENVIRONMENT and DEPLOY_REVALIDATE_ORIGIN, and deploy.yml never mentions REVALIDATE_ALLOWED_ORIGINS.
+# The allowlist must not be changeable from the workflow: the revalidate step's env only passes DEPLOY_ENVIRONMENT and
+# DEPLOY_REVALIDATE_ORIGIN, its run line invokes the script with no arguments, and nothing under .github/ mentions an
+# allowlist override variable or argument.
 DEPLOY="$HERE/../.github/workflows/deploy.yml"
+GH_DIR="$HERE/../.github"
 if [ -f "$DEPLOY" ]; then
-  if grep -q "REVALIDATE_ALLOWED_ORIGINS" "$DEPLOY"; then fail "deploy.yml mentions REVALIDATE_ALLOWED_ORIGINS"; else pass "deploy.yml does not mention REVALIDATE_ALLOWED_ORIGINS"; fi
+  if grep -rqi "REVALIDATE_ALLOWED\|ALLOWED_ORIGINS" "$GH_DIR"; then fail ".github/ mentions an allowlist override"; else pass ".github/ does not mention an allowlist override"; fi
   STEP_ENV="$(awk '
     /- name: Revalidate the site after migrations/ {in_step=1; next}
     in_step && /^      - name:/ {exit}
@@ -243,9 +256,56 @@ if [ -f "$DEPLOY" ]; then
     in_step && in_env && /^          [A-Za-z_]+:/ {sub(/^ +/, ""); sub(/:.*/, ""); print}
   ' "$DEPLOY" | tr '\n' ' ')"
   if [ "$STEP_ENV" = "DEPLOY_ENVIRONMENT DEPLOY_REVALIDATE_ORIGIN " ]; then pass "revalidate step env only has DEPLOY_ENVIRONMENT and DEPLOY_REVALIDATE_ORIGIN"; else fail "revalidate step env is: $STEP_ENV"; fi
+  STEP_RUN="$(awk '
+    /- name: Revalidate the site after migrations/ {in_step=1; next}
+    in_step && /^      - name:/ {exit}
+    in_step && /^        run:/ {sub(/^ +run: */, ""); print}
+  ' "$DEPLOY")"
+  if [ "$STEP_RUN" = "bash scripts/revalidate-after-deploy.sh" ]; then pass "revalidate step runs the script with no arguments"; else fail "revalidate step run is: $STEP_RUN"; fi
 else
   fail "deploy.yml not found at $DEPLOY"
 fi
+
+# Executed with command-line arguments, the script refuses to run (exit 1) before gcloud or any request.
+: > "$WORK/gcloud.calls"
+OUT="$WORK/out.cli-args"
+env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" DEPLOY_ENVIRONMENT=production \
+  DEPLOY_REVALIDATE_ORIGIN="https://127.0.0.1:$P200" FAKE_SECRET="$SECRET" \
+  bash --noprofile --norc -eo pipefail "$SCRIPT" "https://127.0.0.1:$P200" > "$OUT" 2>&1
+rc=$?
+if [ "$rc" = 1 ]; then pass "cli-args: exit 1"; else fail "cli-args: exit $rc, expected 1"; fi
+if grep -q '^::error::revalidate-after-deploy.sh takes no arguments' "$OUT"; then pass "cli-args: error printed"; else fail "cli-args: no error"; fi
+if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "cli-args: no gcloud call, no request"; else fail "cli-args: side effect"; fi
+if grep -qF -- "$SECRET" "$OUT"; then fail "cli-args: secret leaked"; else pass "cli-args: secret not printed"; fi
+
+# An environment variable that looks like an allowlist override has no effect: executed, the stub origin is still rejected.
+: > "$WORK/gcloud.calls"
+run_case env-override-ignored 1 "$P200" exec REVALIDATE_TEST_ALLOWLIST="https://127.0.0.1:$P200"
+if [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ]; then pass "env-override-ignored: no gcloud call, no request"; else fail "env-override-ignored: side effect"; fi
+
+# Sourcing the script does not run it (source guard).
+OUT="$WORK/out.source-only"
+env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" DEPLOY_ENVIRONMENT=production \
+  DEPLOY_REVALIDATE_ORIGIN="https://127.0.0.1:$P200" FAKE_SECRET="$SECRET" \
+  bash --noprofile --norc -eo pipefail -c 'source "$1"; echo "sourced"' _ "$SCRIPT" > "$OUT" 2>&1
+rc=$?
+if [ "$rc" = 0 ] && [ "$(cat "$OUT")" = "sourced" ] && [ ! -s "$WORK/gcloud.calls" ]; then pass "source-only: sourcing runs nothing"; else fail "source-only: unexpected output or side effect"; sed 's/^/       /' "$OUT"; fi
+
+# Unit checks of revalidate_origin_allowed with an explicit allowlist (function parameter).
+unit_allowed() { # expected(0|1) origin allowed...
+  local expected="$1" origin="$2"; shift 2
+  local rc
+  bash --noprofile --norc -eo pipefail -c 'source "$1"; shift; revalidate_origin_allowed "$@"' _ "$SCRIPT" "$origin" "$@" \
+    > /dev/null 2>&1
+  rc=$?
+  if [ "$rc" = "$expected" ]; then pass "unit: origin '$origin' vs [$*]: $rc"; else fail "unit: origin '$origin' vs [$*]: $rc, expected $expected"; fi
+}
+unit_allowed 0 "https://guthub.tw" https://guthub.tw https://www.guthub.tw
+unit_allowed 0 "https://guthub.tw/" https://guthub.tw https://www.guthub.tw
+unit_allowed 0 "https://www.guthub.tw" https://guthub.tw https://www.guthub.tw
+unit_allowed 1 "https://www.guthub.tw" https://guthub.tw
+unit_allowed 1 "https://127.0.0.1:1" https://guthub.tw https://www.guthub.tw
+unit_allowed 0 "https://127.0.0.1:1" "https://127.0.0.1:1"
 
 if [ "$FAILS" = 0 ]; then echo "all checks passed"; exit 0; fi
 echo "$FAILS check(s) failed"
