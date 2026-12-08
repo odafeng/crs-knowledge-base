@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { chooseLead, type Lead, type PickWithDisplayTitle } from "@/lib/lead";
+import { chooseLead, type Lead, type Pick } from "@/lib/lead";
 import type { News } from "@/lib/site";
 import { HomeLead } from "./home-lead";
 
@@ -38,7 +38,7 @@ const render = (lead: Lead) =>
     }),
   );
 
-const plain = (overrides: Partial<PickWithDisplayTitle>) =>
+const plain = (overrides: Partial<Pick>) =>
   render(
     chooseLead([pressRelease], {
       kind: "news",
@@ -86,7 +86,7 @@ describe("HomeLead", () => {
   it.each([
     [
       "the conclusion's first sentence",
-      undefined,
+      null,
       "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
     ],
     [

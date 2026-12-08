@@ -4,8 +4,6 @@ import { safeSitePath } from "./safe-href";
 import { newsPath, type News } from "./site";
 
 export type Pick = NonNullable<DailyPick["pick"]>;
-/** The pick with Newsroom's short Chinese headline, which newer APIs add and older ones leave out. */
-export type PickWithDisplayTitle = Pick & { display_title?: string | null };
 export type LeadLabel = "消息" | "給付·安全性" | "文獻";
 
 /** A press release keeps the figures card; anything else is a plain text lead. */
@@ -48,13 +46,8 @@ export async function loadPick(
  * the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only when that is empty.
  * Length is left to the CSS line clamp, never cut here.
  */
-export function leadHeadline(pick: {
-  title: string;
-  conclusion: string;
-  display_title?: unknown;
-}): string {
-  const display =
-    typeof pick.display_title === "string" ? pick.display_title.trim() : "";
+export function leadHeadline(pick: Pick): string {
+  const display = pick.display_title?.trim();
   if (display) return display;
   const sentence = (pick.conclusion.split(/[；。！？]/)[0] ?? "").trim();
   return sentence || pick.title;
@@ -72,7 +65,7 @@ function labelOf(pick: Pick): LeadLabel {
  */
 export function chooseLead(
   news: readonly News[],
-  pick: PickWithDisplayTitle | null | undefined,
+  pick: Pick | null | undefined,
 ): Lead | null {
   const url = pick ? safeSitePath(pick.url) : null;
   if (pick && url) {

@@ -6,7 +6,6 @@ import {
   loadPick,
   moreNews,
   type Pick,
-  type PickWithDisplayTitle,
 } from "./lead";
 import type { News } from "./site";
 
@@ -24,9 +23,7 @@ const story = (id: string, publishedAt = "2026-12-01"): News => ({
 
 const news = [story("verdict"), story("older", "2026-11-20")];
 
-const pick = (
-  overrides: Partial<PickWithDisplayTitle>,
-): PickWithDisplayTitle => ({
+const pick = (overrides: Partial<Pick>): Pick => ({
   kind: "news",
   title: "今日頭條",
   conclusion: "一兩句的重點。",
@@ -127,7 +124,7 @@ const PANITUMUMAB = {
 
 describe("leadHeadline", () => {
   it("uses the conclusion's first sentence, uncut, when there is no display_title", () => {
-    const headline = leadHeadline(PANITUMUMAB);
+    const headline = leadHeadline(pick(PANITUMUMAB));
     expect(headline).toBe(
       "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
     );
@@ -138,18 +135,20 @@ describe("leadHeadline", () => {
 
   it("uses display_title when there is one", () => {
     expect(
-      leadHeadline({
-        ...PANITUMUMAB,
-        display_title: "  一線 panitumumab 轉化手術率最高  ",
-      }),
+      leadHeadline(
+        pick({
+          ...PANITUMUMAB,
+          display_title: "  一線 panitumumab 轉化手術率最高  ",
+        }),
+      ),
     ).toBe("一線 panitumumab 轉化手術率最高");
   });
 
-  it.each(["", "   ", null, undefined, 42])(
+  it.each(["", "   ", null])(
     "falls back to the conclusion when display_title is %j",
     (display_title) => {
-      expect(leadHeadline({ ...PANITUMUMAB, display_title })).toBe(
-        leadHeadline(PANITUMUMAB),
+      expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
+        "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
       );
     },
   );
@@ -157,15 +156,10 @@ describe("leadHeadline", () => {
   it.each(["", "   ", "；後面才有字"])(
     "falls back to the title without display_title, when the conclusion is %j",
     (conclusion) => {
-      expect(leadHeadline({ title: PANITUMUMAB.title, conclusion })).toBe(
-        PANITUMUMAB.title,
-      );
       expect(
-        leadHeadline({
-          title: PANITUMUMAB.title,
-          conclusion,
-          display_title: null,
-        }),
+        leadHeadline(
+          pick({ title: PANITUMUMAB.title, conclusion, display_title: null }),
+        ),
       ).toBe(PANITUMUMAB.title);
     },
   );
@@ -186,7 +180,7 @@ describe("leadHeadline", () => {
   ])(
     "cuts the conclusion at its first sentence end (%s) and nowhere else",
     (_, conclusion, expected) => {
-      expect(leadHeadline({ title: "t", conclusion })).toBe(expected);
+      expect(leadHeadline(pick({ title: "t", conclusion }))).toBe(expected);
     },
   );
 
@@ -201,7 +195,7 @@ describe("leadHeadline", () => {
     );
     expect(withoutDisplay).toMatchObject({
       type: "plain",
-      headline: leadHeadline(PANITUMUMAB),
+      headline: leadHeadline(pick(PANITUMUMAB)),
       title: PANITUMUMAB.title,
     });
     const withDisplay = chooseLead(
