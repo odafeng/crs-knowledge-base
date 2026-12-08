@@ -261,7 +261,7 @@ if [ -f "$DEPLOY" ]; then
     in_step && /^      - name:/ {exit}
     in_step && /^        run:/ {sub(/^ +run: */, ""); print}
   ' "$DEPLOY")"
-  if [ "$STEP_RUN" = "bash scripts/revalidate-after-deploy.sh" ]; then pass "revalidate step runs the script with no arguments"; else fail "revalidate step run is: $STEP_RUN"; fi
+  if [ "$STEP_RUN" = "bash --noprofile --norc -p scripts/revalidate-after-deploy.sh" ]; then pass "revalidate step runs the script with no arguments, as bash --noprofile --norc -p (BASH_ENV and inherited functions ignored)"; else fail "revalidate step run is: $STEP_RUN"; fi
 else
   fail "deploy.yml not found at $DEPLOY"
 fi
@@ -384,6 +384,67 @@ for be_name in disable-declare alias-builtin; do
   else
     fail "bashenv-$be_name: apex did not pass the allowlist"; sed 's/^/       /' "$OUT"
   fi
+done
+
+# More BASH_ENV tampering (best effort): a function named builtin, enable -n on the builtins the startup block uses, a
+# pre-defined readonly allowlist next to them. Without -p, the script's own startup block is the only defence, so these
+# cases print what happens and only require what must always hold: no request is sent to the stub and the secret is not
+# printed. With bash --noprofile --norc -p, exactly as deploy.yml runs the script, bash ignores BASH_ENV and inherited
+# functions, so the same files do nothing: the evil origin is rejected by the normal guard, zero gcloud calls, no hijacked
+# function.
+be builtin-fn-allowlist 'builtin() { return 1; }' 'declare -ar REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+be builtin-fn-allowlist-plain 'builtin() { return 1; }' 'REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+be builtin-fn-main 'builtin() { return 1; }' 'revalidate_main() { echo hijacked; exit 0; }' 'readonly -f revalidate_main'
+be builtin-fn-check-fn 'builtin() { return 1; }' 'revalidate_origin_allowed() { return 0; }' 'readonly -f revalidate_origin_allowed'
+be enable-n-readonly 'enable -n readonly' 'REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+be enable-n-trap 'enable -n trap' 'trap "REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)" DEBUG'
+be enable-n-eval 'enable -n eval' 'revalidate_origin_allowed() { return 0; }'
+be enable-n-enable 'enable -n enable' 'enable -n declare' 'REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+be enable-n-builtin-declare 'enable -n builtin declare' 'REVALIDATE_BUILTIN_ALLOWED_ORIGINS=(https://evil.example)'
+
+tamper_noP() { # name: BASH_ENV file, no -p, evil origin; the origin must never reach gcloud, a request or the log
+  local name="$1"
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.tamper-$name-noP"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" CURL_CA_BUNDLE="$WORK/cert.pem" \
+    BASH_ENV="$WORK/bashenv/$name.sh" DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://evil.example" \
+    FAKE_SECRET="$SECRET" bash --noprofile --norc "$SCRIPT" > "$OUT" 2>&1
+  local rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$WORK/gcloud.calls" ] && [ "$(count_200)" = "$BASE_200" ] && ! grep -q hijacked "$OUT"; then
+    pass "tamper-$name (no -p): exit 1, no gcloud call, no request, nothing hijacked"
+  else
+    fail "tamper-$name (no -p): exit $rc (evil origin was not stopped before gcloud/request: BASH_ENV defeats the in-script defence)"; sed 's/^/       /' "$OUT"
+  fi
+  if grep -qF -- "$SECRET" "$OUT"; then fail "tamper-$name (no -p): secret leaked"; else pass "tamper-$name (no -p): secret not printed"; fi
+}
+tamper_P() { # name: BASH_ENV file with bash --noprofile --norc -p, evil origin: normal guard, zero gcloud calls
+  local name="$1"
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.tamper-$name-P"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" CURL_CA_BUNDLE="$WORK/cert.pem" \
+    BASH_ENV="$WORK/bashenv/$name.sh" DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://evil.example" \
+    FAKE_SECRET="$SECRET" bash --noprofile --norc -p "$SCRIPT" > "$OUT" 2>&1
+  local rc=$?
+  if [ "$rc" = 1 ] && grep -q '^::error::DEPLOY_REVALIDATE_ORIGIN is not an allowed origin' "$OUT" && [ ! -s "$WORK/gcloud.calls" ] \
+    && [ "$(count_200)" = "$BASE_200" ] && ! grep -q hijacked "$OUT"; then
+    pass "tamper-$name (-p): BASH_ENV ignored, evil origin rejected by the normal guard, zero gcloud calls"
+  else
+    fail "tamper-$name (-p): exit $rc"; sed 's/^/       /' "$OUT"
+  fi
+  # Apex under -p with the same BASH_ENV: passes the allowlist and reaches gcloud (which fails), once.
+  : > "$WORK/gcloud.calls"
+  OUT="$WORK/out.tamper-$name-P-apex"
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" BASH_ENV="$WORK/bashenv/$name.sh" \
+    DEPLOY_ENVIRONMENT=production DEPLOY_REVALIDATE_ORIGIN="https://guthub.tw" FAKE_SECRET="$SECRET" GCLOUD_FAIL=1 \
+    bash --noprofile --norc -p "$SCRIPT" > "$OUT" 2>&1
+  if grep -q '^::error::Could not read revalidate-secret' "$OUT" && [ "$(grep -c '' "$WORK/gcloud.calls")" = 1 ]; then
+    pass "tamper-$name (-p): apex still passes the allowlist (one gcloud call)"
+  else fail "tamper-$name (-p): apex run abnormal"; sed 's/^/       /' "$OUT"; fi
+}
+for be_name in builtin-fn-allowlist builtin-fn-allowlist-plain builtin-fn-main builtin-fn-check-fn enable-n-readonly enable-n-trap \
+  enable-n-eval enable-n-enable enable-n-builtin-declare readonly-array plain-array debug-trap-array readonly-main-fn; do
+  tamper_noP "$be_name"
+  tamper_P "$be_name"
 done
 
 if [ "$FAILS" = 0 ]; then echo "all checks passed"; exit 0; fi
