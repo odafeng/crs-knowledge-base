@@ -104,6 +104,25 @@ The hidden-character rule now also covers Unicode categories Co (private use, su
 
 Trade-off. What counts as unassigned depends on the Unicode version of the Python that runs the check (CI uses Python 3.12). A character assigned in a later Unicode version is treated as unassigned and refused.
 
+## Addendum (2026-12-08, #447 review items 3 and 4, Codex P2 on #447): split wording and sample-size labels
+This section covers items 3 and 4 of Quincy's review of #447, plus a regression that Codex found in #447. Where it disagrees with the sections above, this section wins. There is no migration, and `apps/web` is unchanged.
+
+### Recommendation wording split by punctuation or combining marks (item 3)
+Rule (b) used to remove only whitespace from Chinese phrases. 推·薦, 推-薦, 推。薦 and 推_薦 got through, and so did 推 followed by U+FE0F (a variation selector) or U+0301 (a combining accent) and then 薦. The title and the source text are now prepared the same way. Each is folded and decomposed (NFD), combining marks (Unicode Mn and Me) are dropped, and every other run of non-alphanumeric characters becomes one space. Chinese phrases are then compared with those spaces removed, as `_compact()` does for journal names. English phrases keep the spaces, so lab-estimate and lab.estimate are still two words and do not contain "best". Because of the decomposition, b + e + U+0301 + st, which NFKC turns into "bést", is read as "best".
+
+The list now also has 最優, 首要, 標準治療 and "preferred", plus the Simplified forms 最优 and 标准治疗 (首要 is written the same in both scripts).
+
+Trade-offs. Removing punctuation can join the end of one clause to the start of the next. 安全性優，先前研究… reads as 優先 and is refused, and the same join in a source can allow a phrase. 首要 is also part of 首要終點 (primary endpoint), and 標準治療 is part of 對比標準治療 (versus standard of care). When the source is an English abstract, a title with either phrase is refused and the page shows the original title. Not covered: the other synonyms the review listed (最好, 最理想, 宜使用, 應該使用, 建議採用, 金標準, optimal, superior), and Cyrillic or Greek look-alike letters such as the е in bеst.
+
+### Sample-size labels (item 4) and the boundary before n (Codex P2)
+#439 checked rule (c) on text with all whitespace removed. That also removed the boundary in front of n. mCRC n=241 was read as mcrcn=241, the `(?<![a-z])` lookbehind saw the c, and the title passed, although it had been refused before #439. Rule (c) now runs on folded text with its whitespace kept, and the pattern allows whitespace inside the label: `(?<![a-z])n\s*[=:為为是]`. n = 241, n ＝ 241 and ｎ：241 are still caught (via NFKC), and n 為 241 and n 是 241 are now caught too. A word that ends in n, such as "regimen 為主" or "Conversion 是", is not the label.
+
+The case-count rule also refuses 樣本 (样本) followed by a number, as in 樣本 241. 樣本 without a number, as in 樣本外驗證, is allowed.
+
+The review also suggested adding n為 to the case-count list; it is not there. That list is matched with whitespace removed and has no boundary, so it would refuse "regimen 為 3". Rule (c) already refuses n 為 241, and it keeps the boundary.
+
+Trade-off. Folding removes a zero-width character between a word and n, so mCRC + U+200B + n=241 becomes mcrcn=241, which rule (c) misses. The title is still refused, because the hidden-character rule catches the U+200B.
+
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049
 - `scripts/display_title.py`, `scripts/paper_summary.py` (`summarize_new`), `scripts/news_writer.py` (`write_news_for_new`), `newsroom/pipeline.py` (`write_display_title`, `draft_and_gate`), `newsroom/publisher.py` (revise)

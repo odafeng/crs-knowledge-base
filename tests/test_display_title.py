@@ -469,6 +469,86 @@ def test_ordinary_titles_and_up_to_two_marks_pass(title: str) -> None:
     assert problems(title, paper_text(PAPER)[1]) == []
 
 
+# --- #447 review items 3 and 4, and the Codex P2 on #447 ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "phrase"),
+    [
+        ("肝轉移：推·薦 panitumumab", "推薦"),
+        ("肝轉移：推-薦 panitumumab", "推薦"),
+        ("肝轉移：推。薦 panitumumab", "推薦"),
+        ("肝轉移：推_薦 panitumumab", "推薦"),
+        ("肝轉移：推️薦 panitumumab", "推薦"),  # a variation selector (Mn)
+        ("肝轉移：推́薦 panitumumab", "推薦"),  # a combining acute accent (Mn)
+        ("肝轉移：推⃝薦 panitumumab", "推薦"),  # a combining enclosing circle (Me)
+        ("肝轉移：首、選 panitumumab", "首選"),
+        ("肝轉移：標準·治療 panitumumab", "標準治療"),
+        ("肝轉移：bést panitumumab", "best"),  # NFKC makes it bést; the accent is still dropped
+        ("肝轉移：PREFERRED panitumumab", "preferred"),
+    ],
+)
+def test_punctuation_and_combining_marks_do_not_split_recommendation_wording(title: str, phrase: str) -> None:
+    assert problems(title, CONCLUSION) == [f"recommendation wording not in the source: {phrase}"]
+
+
+def test_recommendation_wording_in_the_source_counts_however_either_side_punctuates_it() -> None:
+    assert {"最優", "首要", "標準治療", "preferred", "最优", "标准治疗"} <= set(RECOMMENDATION_PHRASES)
+    assert problems("肝轉移：推薦 panitumumab", CONCLUSION + "\n作者推·薦 panitumumab") == []
+    assert problems("肝轉移：推-薦 panitumumab", CONCLUSION + "\n作者推薦 panitumumab") == []
+    assert problems("肝轉移：preferred panitumumab", CONCLUSION + "\npanitumumab was preferred") == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["lab-estimate：肝轉移風險", "lab.estimate：肝轉移風險", "lab_estimate：肝轉移風險", "Lab/Estimate：肝轉移風險"],
+)
+def test_punctuation_between_english_words_does_not_join_them(title: str) -> None:
+    assert problems(title, "") == []  # "labestimate" would contain "best"
+
+
+SAMPLE_SOURCE = "241 patients with mCRC"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        # The Codex P2: removing all whitespace made "mCRC n=241" read "mcrcn=241", past the boundary before n.
+        "mCRC n=241：肝轉移治療",
+        "mCRC n 為 241：肝轉移治療",
+        "mCRC n = 241：肝轉移治療",
+        "mCRC n ＝ 241：肝轉移治療",
+        "mCRC Ｎ：２４１：肝轉移治療",
+        "mCRC n 是 241：肝轉移治療",
+        "mCRC n为241：肝转移治疗",
+        "mCRC n 為兩百四十一：肝轉移治療",
+        "肝轉移 n 為 241 回溯",
+    ],
+)
+def test_an_n_label_after_an_english_word_is_refused(title: str) -> None:
+    assert "contains n=" in problems(title, SAMPLE_SOURCE)
+
+
+@pytest.mark.parametrize(
+    "title", ["樣本 241 位 mCRC：肝轉移治療", "样本 241 mCRC：肝转移治疗", "樣本數 241：肝轉移治療"]
+)
+def test_a_sample_label_with_a_number_is_a_case_count(title: str) -> None:
+    assert "contains a case count" in problems(title, SAMPLE_SOURCE)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "mCRC regimen 為主：肝轉移治療",  # a word that ends in n is not the label n
+        "Conversion 是主要終點：肝轉移",
+        "樣本外驗證：肝轉移模型穩定",  # 樣本 without a number
+        "RAS 野生型肝轉移：panitumumab 轉化手術率最高",
+    ],
+)
+def test_words_ending_in_n_and_sample_without_a_number_pass(title: str) -> None:
+    assert problems(title, paper_text(PAPER)[1]) == []
+
+
 # --- the Newsroom hook ------------------------------------------------------------------------------------------------
 
 

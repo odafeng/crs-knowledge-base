@@ -29,24 +29,26 @@ from usage import USAGE
 
 MAX_CHARS = 30
 # Wording that tells a reader what to do or ranks a treatment absolutely, its synonyms, and the Simplified forms of
-# each. Allowed only when the item's own source text uses the same phrase. Chinese phrases are matched with all
-# whitespace removed on both sides ("最 佳"); English ones case-insensitively with spaces kept, so "lab estimate" is
-# not "best".
+# each. Allowed only when the item's own source text uses the same phrase. Both sides are compared without combining
+# marks (U+0301, the variation selector U+FE0F): Chinese phrases with every other non-alphanumeric character removed
+# too ("最 佳", "推·薦", "推_薦"); English ones case-insensitively with each run of them a single space, so
+# "lab estimate" and "lab-estimate" are not "best".
 RECOMMENDATION_PHRASES = (
     "最佳", "建議使用", "首選", "優於所有", "必用", "recommended", "best",
-    "推薦", "優先", "第一選擇", "應使用",
-    "建议使用", "首选", "优于所有", "推荐", "优先", "第一选择", "应使用",
+    "推薦", "優先", "第一選擇", "應使用", "最優", "首要", "標準治療", "preferred",
+    "建议使用", "首选", "优于所有", "推荐", "优先", "第一选择", "应使用", "最优", "标准治疗",
 )  # fmt: skip
 TABLES: dict[str, LiteralString] = {"paper": "papers", "news": "news", "event": "news_events"}
 
 _CJK = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
-# On folded text with whitespace removed, so "N＝76", "n = 76", "n: 241" and "ｎ：241" are all caught.
-_N_EQUALS = re.compile(r"(?<![a-z])n[=:]")
+# On folded text with its whitespace kept, so the n stands on its own ("mCRC n=241", not "regimen 為 3"), and any
+# whitespace inside the label is allowed: "N＝76", "n = 76", "n: 241", "ｎ：241" and "n 為 241" are all caught.
+_N_EQUALS = re.compile(r"(?<![a-z])n\s*[=:為为是]")
 # A sample size written as a label and a number ("收案數 241 位", "納入 241 位"), on the same text after Chinese
 # numerals became Arabic. A count with only a unit ("8 位 irAE") is not refused: it is as often a result as a sample
 # size, and its number must be in the source anyway.
 _CASE_COUNT = re.compile(
-    r"(?:收案人數|收案人数|收案數|收案数|收案|納入|纳入|樣本數|样本数|病例數|病例数|個案數|个案数|受試者|受试者|例數|例数)"
+    r"(?:收案人數|收案人数|收案數|收案数|收案|納入|纳入|樣本數|样本数|樣本|样本|病例數|病例数|個案數|个案数|受試者|受试者|例數|例数)"
     r"[:=為为共約约達达計计]*\d"
 )
 # A 19xx/20xx year, alone or as either end of a range ("2016-2024"). A count such as "2000 位" is refused as well.
@@ -132,6 +134,14 @@ def _compact(text: str) -> str:
     return re.sub(r"[\W_]+", "", _fold(text))
 
 
+def _bare(text: str) -> str:
+    """Folded and decomposed, combining marks (Mn, Me) dropped and each run of other non-alphanumeric characters made
+    one space: "推·薦", "推。薦" and "推" + U+FE0F + "薦" are all "推 薦", "bést" is "best", "lab-estimate" is
+    "lab estimate"."""
+    kept = (c for c in unicodedata.normalize("NFD", _fold(text)) if unicodedata.category(c) not in ("Mn", "Me"))
+    return re.sub(r"[\W_]+", " ", "".join(kept))
+
+
 def _zh_value(run: str) -> int:
     if all(c in _ZH_DIGITS for c in run):  # read digit by digit: 二〇二六 is 2026
         return int("".join(str(_ZH_DIGITS[c]) for c in run))
@@ -211,7 +221,7 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
     if unsafe := [mark for mark in _UNSAFE if mark in folded]:
         found.append(f"markup or a link: {' '.join(unsafe)}")
     counted, source_counted = _arabic(folded), _arabic(source_folded)
-    if _N_EQUALS.search(_tight(counted)):
+    if _N_EQUALS.search(counted):
         found.append("contains n=")
     if _CASE_COUNT.search(_tight(counted)):
         found.append("contains a case count")
@@ -221,12 +231,14 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         found.append(f"a Chinese numeral run longer than {_ZH_RUN} characters")
     if journal and (name := _compact(journal)) and name in _compact(text):
         found.append(f"contains the journal {journal}")
-    tight, source_tight = _tight(folded), _tight(source_folded)
+    words, source_words = _bare(text), _bare(sources)
+    joined, source_joined = words.replace(" ", ""), source_words.replace(" ", "")
     for phrase in RECOMMENDATION_PHRASES:
         wording = phrase.casefold()
-        here, there = (folded, source_folded) if wording.isascii() else (tight, source_tight)
+        here, there = (words, source_words) if wording.isascii() else (joined, source_joined)
         if wording in here and wording not in there:
             found.append(f"recommendation wording not in the source: {phrase}")
+    tight, source_tight = _tight(folded), _tight(source_folded)
     counted_tight, source_counted_tight = _tight(counted), _tight(source_counted)
     vague = [p for p in _VAGUE if p in tight and p not in source_tight]
     vague += [f for f in dict.fromkeys(_FRACTION.findall(counted_tight)) if f not in source_counted_tight]
