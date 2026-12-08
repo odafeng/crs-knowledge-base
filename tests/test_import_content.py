@@ -384,3 +384,70 @@ def test_sanitize_existing_scrubs_legacy_xss_and_entities(conn, rows):
     assert soc[0]["body_html"] == "<p>safe</p>"
     # Idempotent on a second pass.
     assert import_content.sanitize_existing(conn) == {"papers": 0, "research_commentary": 0, "topics": 0}
+
+
+def _titles(conn) -> tuple[dict[str, str | None], dict[str, tuple[str, str | None]]]:
+    with conn.cursor() as cur:
+        cur.execute("select id, display_title from app.papers")
+        papers = dict(cur.fetchall())
+        cur.execute("select id, paper_id, display_title from app.news")
+        news = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    return papers, news
+
+
+def _title_everything(conn) -> None:
+    conn.execute("update app.papers set display_title = '舊標題'")
+    conn.execute("update app.news set display_title = '舊標題'")
+
+
+@needs_db
+def test_the_import_clears_a_display_title_only_when_its_source_text_changed(conn, rows):
+    """#439 item 4: a stale title is cleared in the same upsert; an unrelated change keeps it."""
+    apply(conn, rows)
+    _title_everything(conn)
+    paper_id = rows.tables["news"][0]["paper_id"]
+    changed = copy.deepcopy(rows)
+    paper = next(p for p in changed.tables["papers"] if p["id"] == paper_id)
+
+    # Nothing changed, then only the detail document changed: every title stays.
+    apply(conn, rows)
+    paper["detail_html"] = (paper["detail_html"] or "") + "<p>補充</p>"
+    assert apply(conn, changed)["papers"]["updated"] == 1
+    papers, news = _titles(conn)
+    assert set(papers.values()) == {"舊標題"} and {t for _, t in news.values()} == {"舊標題"}
+
+    # The bottom line changed: the paper's title and its stories' titles are cleared, nothing else.
+    paper["bottom_line"] += "（更正）"
+    apply(conn, changed)
+    papers, news = _titles(conn)
+    assert {pid for pid, title in papers.items() if title is None} == {paper_id}
+    assert {sid for sid, (pid, title) in news.items() if title is None} == {
+        sid for sid, (pid, _) in news.items() if pid == paper_id
+    }
+
+    # A story's own text changed: only that story's title is cleared.
+    _title_everything(conn)
+    story = changed.tables["news"][-1]
+    story["dek"] = f"{story['dek']}（更正）"
+    apply(conn, changed)
+    papers, news = _titles(conn)
+    assert set(papers.values()) == {"舊標題"}
+    assert {sid for sid, (_, title) in news.items() if title is None} == {story["id"]}
+
+
+@needs_db
+def test_the_plain_text_cleanup_clears_the_display_title_of_what_it_rewrote(conn, rows):
+    apply(conn, rows)
+    paper_id = rows.tables["news"][0]["paper_id"]
+    html_only = next(p["id"] for p in rows.tables["papers"] if p["id"] != paper_id)
+    conn.execute("update app.papers set bottom_line = bottom_line || ' &amp; OS' where id = %s", (paper_id,))
+    conn.execute("update app.papers set detail_html = '<p style=\"x\">a</p>' where id = %s", (html_only,))
+    _title_everything(conn)
+
+    assert import_content.sanitize_existing(conn)["papers"] == 2
+    papers, news = _titles(conn)
+    assert papers[paper_id] is None  # its bottom line was rewritten
+    assert papers[html_only] == "舊標題"  # only its detail document was
+    assert {sid for sid, (_, title) in news.items() if title is None} == {
+        sid for sid, (pid, _) in news.items() if pid == paper_id
+    }

@@ -28,15 +28,46 @@ from paper_summary import entry_text, numbers, spelled
 from usage import USAGE
 
 MAX_CHARS = 30
-# Wording that tells a reader what to do or ranks a treatment absolutely. Allowed only when the item's own source
-# text uses the same phrase; matched case-insensitively.
-RECOMMENDATION_PHRASES = ("最佳", "建議使用", "首選", "優於所有", "必用", "recommended", "best")
+# Wording that tells a reader what to do or ranks a treatment absolutely, its synonyms, and the Simplified forms of
+# each. Allowed only when the item's own source text uses the same phrase. Chinese phrases are matched with all
+# whitespace removed on both sides ("最 佳"); English ones case-insensitively with spaces kept, so "lab estimate" is
+# not "best".
+RECOMMENDATION_PHRASES = (
+    "最佳", "建議使用", "首選", "優於所有", "必用", "recommended", "best",
+    "推薦", "優先", "第一選擇", "應使用",
+    "建议使用", "首选", "优于所有", "推荐", "优先", "第一选择", "应使用",
+)  # fmt: skip
 TABLES: dict[str, LiteralString] = {"paper": "papers", "news": "news", "event": "news_events"}
 
 _CJK = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
-_N_EQUALS = re.compile(r"(?<![a-z])n\s*=")  # on NFKC-folded text, so full-width ＝ and Ｎ are caught too
+# On folded text with whitespace removed, so "N＝76", "n = 76", "n: 241" and "ｎ：241" are all caught.
+_N_EQUALS = re.compile(r"(?<![a-z])n[=:]")
+# A sample size written as a label and a number ("收案數 241 位", "納入 241 位"), on the same text after Chinese
+# numerals became Arabic. A count with only a unit ("8 位 irAE") is not refused: it is as often a result as a sample
+# size, and its number must be in the source anyway.
+_CASE_COUNT = re.compile(
+    r"(?:收案人數|收案人数|收案數|收案数|收案|納入|纳入|樣本數|样本数|病例數|病例数|個案數|个案数|受試者|受试者|例數|例数)"
+    r"[:=為为共約约達达計计]*\d"
+)
 # A 19xx/20xx year, alone or as either end of a range ("2016-2024"). A count such as "2000 位" is refused as well.
 _YEAR = re.compile(r"(?<![\d.])(?:19|20)\d{2}(?![\d.])")
+# Never part of a headline: markup and links. The page renders the title as plain text; this keeps it plain.
+_UNSAFE = ("<", ">", "://", "www.")
+# Characters a reader cannot see or that break the line: controls (newline, tab), format characters (zero-width,
+# bidi overrides such as U+202E) and the line and paragraph separators.
+_HIDDEN = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+# Chinese numerals. A run of two or more ("四十三", "二〇二六", "兩千"), "百分之…" and "…點…" is a number; a single
+# numeral is one only before a counting word ("兩成", "八位", "三倍"), so "一線", "一致", "進一步" and "三期" stay words.
+_ZH_DIGITS = {"〇": 0, "零": 0, "一": 1, "二": 2, "兩": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}  # fmt: skip
+_ZH_UNITS = {"十": 10, "百": 100, "千": 1000, "萬": 10000, "万": 10000}
+_ZH_NUMERAL = "".join(_ZH_DIGITS) + "".join(_ZH_UNITS)
+_ZH_NUMBER = re.compile(rf"(百分之)?([{_ZH_NUMERAL}]+)(?:[點点]([{''.join(_ZH_DIGITS)}]+))?")
+_COUNTING = ("成", "位", "例", "人", "名", "年", "個月", "个月", "月", "倍", "次", "歲", "岁", "週", "周", "天", "日", "小時", "小时", "%", "趴", "組", "组", "項", "项")  # fmt: skip
+# Words made of numerals that are not numbers: the duodenum, "in case", "by all means", "one by one".
+_NOT_NUMBERS = re.compile(rf"(?<![{_ZH_NUMERAL}])(?:十二指[腸肠]|萬一|万一|千萬|千万|一一)(?![{_ZH_NUMERAL}])")
+_ZH_SPACED = re.compile(rf"(?<=[{_ZH_NUMERAL}])\s+(?=[{_ZH_NUMERAL}點点成])")
+_TENTHS = re.compile(r"(?<![\d.])([1-9])成")  # "2成" is 20%
 
 SCHEMA = {
     "type": "object",
@@ -52,7 +83,8 @@ PROMPT = """你替一個給台灣大腸直腸外科醫師看的實證網站，�
 - 寫出族群與最重要的發現，格式像「族群：治療與最重要的結果」。
 - 不寫收案數（n=）、年份或年份區間、期刊名稱或縮寫。
 - 數字盡量不寫；要寫就只能照抄下面原文出現過的寫法。
-- 不寫推薦或絕對排名的字眼（例如「最佳」「首選」「建議使用」），除非原文就這樣寫。
+- 不寫推薦或絕對排名的字眼（例如「最佳」「首選」「建議使用」「推薦」「優先」），除非原文就這樣寫。
+- 純文字一行：不放 HTML、網址或 < > 符號，不換行。
 - 只用下面提供的內容，不加入其他知識。藥名、試驗名、指標縮寫保留英文。
 
 <item>
@@ -65,12 +97,54 @@ type Caller = Callable[[str], str]
 
 
 def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
+    """NFKC and casefolded, format characters (zero-width, bidi) removed, controls and line breaks made spaces: what
+    the reader sees, so "最​佳" is "最佳" and the lines of the sources stay apart."""
+    kept = []
+    for c in unicodedata.normalize("NFKC", text):
+        category = unicodedata.category(c)
+        if category != "Cf":
+            kept.append(" " if category in _HIDDEN else c)
+    return "".join(kept).casefold()
+
+
+def _tight(text: str) -> str:
+    return re.sub(r"\s+", "", text)
 
 
 def _compact(text: str) -> str:
     """Letters and digits only, so "Oncol. Res." and "oncol res" are the same journal."""
     return re.sub(r"[\W_]+", "", _fold(text))
+
+
+def _zh_value(run: str) -> int:
+    if all(c in _ZH_DIGITS for c in run):  # read digit by digit: 二〇二六 is 2026
+        return int("".join(str(_ZH_DIGITS[c]) for c in run))
+    total = section = digit = 0
+    for c in run:
+        if c in _ZH_DIGITS:
+            digit = _ZH_DIGITS[c]
+        elif _ZH_UNITS[c] == 10000:
+            total += ((section + digit) or 1) * 10000
+            section = digit = 0
+        else:
+            section += (digit or 1) * _ZH_UNITS[c]
+            digit = 0
+    return total + section + digit
+
+
+def _arabic(text: str) -> str:
+    """Chinese numerals as Arabic ones (四十三 -> 43, 百分之四十三 -> 43%, 三點五 -> 3.5), and "兩成"/"2成" as 20, so
+    a number is compared by value whichever way the candidate or the source writes it."""
+    text = _NOT_NUMBERS.sub(lambda m: "#" * len(m.group()), _ZH_SPACED.sub("", text))
+
+    def number(m: re.Match[str]) -> str:
+        percent, run, decimals = m.groups()
+        if not (percent or decimals or len(run) > 1 or text.startswith(_COUNTING, m.end())):
+            return m.group()
+        value = str(_zh_value(run)) + ("." + "".join(str(_ZH_DIGITS[c]) for c in decimals) if decimals else "")
+        return value + ("%" if percent else "")
+
+    return _TENTHS.sub(r"\g<1>0", _ZH_NUMBER.sub(number, text))
 
 
 def problems(title: str | None, sources: str, journal: str | None = None) -> list[str]:
@@ -83,19 +157,28 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
         found.append("no Chinese characters")
     if len(text) > MAX_CHARS:
         found.append(f"{len(text)} characters, more than {MAX_CHARS}")
+    if hidden := sorted({f"U+{ord(c):04X}" for c in text if unicodedata.category(c) in _HIDDEN}):
+        found.append(f"control or format characters: {', '.join(hidden)}")
     folded, source_folded = _fold(text), _fold(sources)
-    if _N_EQUALS.search(folded):
+    if unsafe := [mark for mark in _UNSAFE if mark in folded]:
+        found.append(f"markup or a link: {' '.join(unsafe)}")
+    counted, source_counted = _arabic(folded), _arabic(source_folded)
+    if _N_EQUALS.search(_tight(counted)):
         found.append("contains n=")
-    if _YEAR.search(folded):
+    if _CASE_COUNT.search(_tight(counted)):
+        found.append("contains a case count")
+    if _YEAR.search(counted):
         found.append("contains a year")
     if journal and (name := _compact(journal)) and name in _compact(text):
         found.append(f"contains the journal {journal}")
+    tight, source_tight = _tight(folded), _tight(source_folded)
     for phrase in RECOMMENDATION_PHRASES:
-        if phrase.casefold() in folded and phrase.casefold() not in source_folded:
+        wording = phrase.casefold()
+        here, there = (folded, source_folded) if wording.isascii() else (tight, source_tight)
+        if wording in here and wording not in there:
             found.append(f"recommendation wording not in the source: {phrase}")
-    plain_sources = unicodedata.normalize("NFKC", sources)
-    allowed = numbers(plain_sources) | spelled(plain_sources)
-    if missing := sorted(numbers(unicodedata.normalize("NFKC", text)) - allowed):
+    allowed = numbers(source_counted) | spelled(source_counted)
+    if missing := sorted(numbers(counted) - allowed):
         found.append(f"numbers not in the source: {', '.join(missing)}")
     return found
 
@@ -174,14 +257,20 @@ def event_text(event: dict[str, Any], verified: str = "") -> tuple[str, str]:
     )
 
 
-def store(conn: Any, kind: str, ident: str, title: str) -> bool:
-    """Write a checked title where none is stored yet. The column's own check is the last guard (1-30 characters)."""
+def store(conn: Any, kind: str, ident: str, title: str, revision_id: Any = None) -> bool:
+    """Write a checked title where none is stored yet. The column's own check is the last guard (1-30 characters).
+
+    An event's title is written only while the event still points at the revision it was written from: a revise in
+    between moves current_revision_id (and clears display_title), so a title for the old text is not written back."""
     table = TABLES[kind]
-    cur = conn.execute(
-        f"update app.{table} set display_title = %s where id = %s and display_title is null",
-        (title, ident),
-    )
-    return cur.rowcount == 1
+    query: LiteralString = f"update app.{table} set display_title = %s where id = %s and display_title is null"
+    params: list[Any] = [title, ident]
+    if kind == "event":
+        if revision_id is None:
+            raise ValueError("an event's display title needs the revision it was written from")
+        query += " and current_revision_id = %s"
+        params.append(revision_id)
+    return conn.execute(query, params).rowcount == 1
 
 
 # --- filling rows that have none ---------------------------------------------------------------------------------------
@@ -196,7 +285,7 @@ def _rows(conn: Any, kind: str, only: list[str] | None) -> list[dict[str, Any]]:
         "news": "select n.id, n.headline, n.dek, n.key, n.body, p.bottom_line, p.journal"
         " from app.news n join app.papers p on p.id = n.paper_id"
         " where n.withdrawn_at is null and n.display_title is null",
-        "event": "select e.id, r.headline, r.what_happened, r.why_it_matters, r.clinical_relevance,"
+        "event": "select e.id, r.id as revision_id, r.headline, r.what_happened, r.why_it_matters, r.clinical_relevance,"
         " r.evidence_limitations,"
         " (select string_agg(c.evidence_quote, E'\\n') from app.news_claims c where c.revision_id = r.id) as quotes"
         " from app.news_events e join app.news_revisions r on r.id = e.current_revision_id"
@@ -234,8 +323,8 @@ def fill(
         if title is None:
             report["skipped"][row["id"]] = "; ".join(found)
             continue
-        if not dry_run and not store(conn, kind, row["id"], title):
-            report["skipped"][row["id"]] = "already has a display title"
+        if not dry_run and not store(conn, kind, row["id"], title, row.get("revision_id")):
+            report["skipped"][row["id"]] = "already has a display title, or was revised since it was read"
             continue
         report["written"].append(row["id"])
     return report

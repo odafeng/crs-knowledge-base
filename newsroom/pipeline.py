@@ -443,7 +443,11 @@ def write_display_title(
         return False, spent["usd"]
     try:
         with conn.transaction():  # a savepoint when the caller holds a transaction, so a refusal cannot abort it
-            stored = store_display_title(conn, "event", event_id, title)
+            # The draft is revision 1 (store_event); if the event was revised meanwhile, its title is not written.
+            revision = conn.execute(
+                "select id from app.news_revisions where event_id = %s and revision_number = 1", (event_id,)
+            ).fetchone()
+            stored = revision is not None and store_display_title(conn, "event", event_id, title, revision[0])
     except Exception:
         stored = False
     return stored, spent["usd"]
