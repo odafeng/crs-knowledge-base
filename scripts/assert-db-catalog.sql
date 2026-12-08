@@ -1,6 +1,6 @@
 -- Read-only catalog assertions for the deploy (scripts/assert-db-catalog.sh runs this inside BEGIN READ ONLY ... ROLLBACK).
 -- It reads only pg_catalog (pg_class, pg_namespace, pg_attribute, pg_depend, pg_rewrite, pg_constraint, pg_roles and the
--- pg_get_*def() / has_table_privilege() / to_regrole() / to_regclass() functions; has_table_privilege reads the ACL stored
+-- pg_get_*def() / has_any_column_privilege() / to_regrole() / to_regclass() functions; has_any_column_privilege reads the table and column ACLs stored
 -- in pg_class, it does not read table rows). It never selects from an application table or view. This file has no
 -- transaction control on purpose: the script wraps it, and scripts/assert-db-catalog.test.sh runs it after a rolled-back
 -- mutation to prove each failure mode.
@@ -25,7 +25,8 @@
 --   "WHERE true OR hidden_at IS NULL", "WHERE NOT (hidden_at IS NULL)" or a "hidden_at IS NULL" in an unrelated subquery
 --   would pass. The behavioural check (insert a hidden row in the CI database and query each public view) is deferred.
 -- allowlist_view_exists: every allowlist entry names a view that exists (otherwise the allowlist is stale).
--- allowlist_no_public_select: the roles anon and authenticated have no SELECT on any allowlisted view. A role that does
+-- allowlist_no_public_select: the roles anon and authenticated have no SELECT on any allowlisted view, neither on the
+--   view as a whole nor on any single column of it (has_any_column_privilege covers table-level and column-level grants). A role that does
 --   not exist in the database is skipped (to_regrole() is null).
 -- display_title_check: app.papers, app.news and app.news_events each have a validated CHECK constraint on the
 --   display_title column only (conkey) whose whole definition, after removing "::text" casts (PostgreSQL prints
@@ -140,7 +141,7 @@ public_roles(role_name) as (
 ),
 allowlist_privilege_checks as (
   select 'allowlist_no_public_select'::text as check_name,
-         (to_regclass(al.view_name) is null or not has_table_privilege(pr.role_name, to_regclass(al.view_name), 'SELECT')) as ok,
+         (to_regclass(al.view_name) is null or not has_any_column_privilege(pr.role_name, to_regclass(al.view_name), 'SELECT')) as ok,
          pr.role_name || ' on ' || al.view_name as name
   from unfiltered_view_allowlist al
   cross join public_roles pr

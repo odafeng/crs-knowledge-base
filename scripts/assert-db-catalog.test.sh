@@ -227,6 +227,9 @@ parse_case local-no-query "postgresql://postgres:postgres@127.0.0.1:54322/postgr
 parse_case percent-encoded-password "postgresql://u:p%40ss%2Fw@h:1/d" 'h|1|u|p@ss/w|d|require'
 parse_case backslash-and-at-in-password 'postgresql://u:a\\b@c@h:1/d' 'h|1|u|a\\b@c|d|require'
 parse_case default-port "postgresql://u:p@h/d" 'h|5432|u|p|d|require'
+parse_case no-sslmode-defaults-to-require "postgresql://postgres:postgres@127.0.0.1:54322/postgres" '127.0.0.1|54322|postgres|postgres|postgres|require'
+parse_case other-query-param-still-require "postgresql://u:p@h:5432/d?application_name=x" 'h|5432|u|p|d|require'
+parse_case explicit-disable-kept "postgresql://u:p@h:5432/d?sslmode=disable" 'h|5432|u|p|d|disable'
 parse_case other-scheme "mysql://u:p@h:1/d" REJECT
 parse_case no-password "postgresql://u@h:1/d" REJECT
 parse_case no-database "postgresql://u:p@h:1" REJECT
@@ -393,6 +396,14 @@ done
 
 # ---------------------------------------------------------------------------------------------------------------- Part B
 DB_URL="${GUTHUB_TEST_DATABASE_URL:-}"
+# The URL from `supabase status` in CI has no sslmode, and the local Supabase database does not support SSL, while the
+# script defaults a URL without sslmode to require (deploy side). For the TEST database only, add sslmode=disable.
+# shellcheck disable=SC2249  # a URL that already has sslmode=, or is empty, is left as it is
+case "$DB_URL" in
+  *sslmode=*) ;;
+  *\?*) DB_URL="$DB_URL&sslmode=disable" ;;
+  ?*) DB_URL="$DB_URL?sslmode=disable" ;;
+esac
 ADMIN_URL="$DB_URL"
 if [ -z "$DB_URL" ]; then
   if [ "${GUTHUB_REQUIRE_DB:-}" = 1 ]; then
@@ -524,6 +535,10 @@ SQLFIX
   # still fails.
   fixture_case m1-anon-select-on-allowlisted 1 'grant select on app.admin_news_review_queue to anon' '^::error::anon/authenticated have no SELECT on allowlisted views: false; failing: anon on app.admin_news_review_queue$'
   fixture_case m1-authenticated-select-on-allowlisted 1 'grant select on app.admin_news_review_queue to authenticated' 'failing: authenticated on app.admin_news_review_queue$'
+  # N2 (Quincy re-review of a455196): a column-level GRANT SELECT is not seen by has_table_privilege; has_any_column_privilege sees it.
+  fixture_case n2-anon-column-select-on-allowlisted 1 'grant select (id) on app.admin_news_review_queue to anon' '^::error::anon/authenticated have no SELECT on allowlisted views: false; failing: anon on app.admin_news_review_queue$'
+  fixture_case n2-authenticated-column-select-on-allowlisted 1 'grant select (id) on app.admin_news_review_queue to authenticated' 'failing: authenticated on app.admin_news_review_queue$'
+  fixture_case n2-anon-all-columns-select-on-allowlisted 1 'grant select (id, hidden_at) on app.admin_news_review_queue to anon' 'failing: anon on app.admin_news_review_queue$'
   fixture_case m1-anon-select-on-public-view 0 'grant select on app.public_news_events to anon' '^hidden_at filter on public views: true$'
   fixture_case m1-allowlisted-view-replaced-by-table 1 'drop view app.admin_news_review_queue; create table app.admin_news_review_queue (id int)' 'allowlisted views exist: false'
   # L1: views over views. A non-allowlisted view that reads the allowlisted (unfiltered) view, directly or through
