@@ -166,7 +166,7 @@ def run(url: str, only: list[str] | None = None, dry_run: bool = False, redo: bo
     report: dict[str, Any] = {"written": [], "skipped": {}}
     # Reads use dict rows; the content writer gets its own plain connection, as Paper Watch's does.
     with (
-        psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn,
+        psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn,  # pyright: ignore[reportArgumentType]
         psycopg.connect(url, autocommit=True) as writer,
     ):
         # Refuse before paying for any summary that could not be saved (the database must be the content writer).
