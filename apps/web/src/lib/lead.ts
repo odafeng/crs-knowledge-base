@@ -42,15 +42,33 @@ export async function loadPick(
 }
 
 /**
- * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when there is one, else
- * the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only when that is empty.
- * Length is left to the CSS line clamp, never cut here.
+ * Zero-width and bidi control characters (U+200B–U+200F, U+202A–U+202E, U+2060, U+2066–U+2069, U+061C, U+FEFF).
+ * Invisible, so a title made only of them would render a blank headline. #439 has no merged rule for these yet, so
+ * this is the set #446 names; every one of them is a Unicode format character (Cf).
+ */
+const INVISIBLE =
+  /[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\u061c\ufeff]/g;
+
+/** `text` without zero-width or bidi control characters, trimmed. */
+export function cleanText(text: string): string {
+  return text.replace(INVISIBLE, "").trim();
+}
+
+/** The most characters (code points, after `cleanText`) a `display_title` may have to be used as the headline. */
+const DISPLAY_TITLE_MAX = 30;
+
+/**
+ * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when it has 1 to 30
+ * characters, else the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only
+ * when that is empty. All three go through `cleanText` first. Length only decides whether `display_title` is used;
+ * nothing is cut here, the CSS line clamp handles the rest.
  */
 export function leadHeadline(pick: Pick): string {
-  const display = pick.display_title?.trim();
-  if (display) return display;
-  const sentence = (pick.conclusion.split(/[；。！？]/)[0] ?? "").trim();
-  return sentence || pick.title;
+  const display = cleanText(pick.display_title ?? "");
+  const length = [...display].length;
+  if (length >= 1 && length <= DISPLAY_TITLE_MAX) return display;
+  const sentence = cleanText(pick.conclusion.split(/[；。！？]/)[0] ?? "");
+  return sentence || cleanText(pick.title);
 }
 
 function labelOf(pick: Pick): LeadLabel {

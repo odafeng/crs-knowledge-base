@@ -146,6 +146,40 @@ describe("HomeLead", () => {
     expect(source).not.toContain("dangerouslySetInnerHTML");
   });
 
+  // The headline link: what a reader sees as the big title.
+  const headlineOf = (html: string) =>
+    html.match(/class="lead__headline"[^>]*><a [^>]*>([^<]*)<\/a>/)?.[1];
+
+  it("renders a display_title with <script> as escaped text, not an element", () => {
+    const html = plain({ display_title: "<script>alert(1)</script>" });
+    expect(headlineOf(html)).toBe("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toMatch(/<script/i);
+  });
+
+  it("headlines with the conclusion, not an over-long display_title, as escaped text", () => {
+    const display_title = `<b>${"長".repeat(28)}</b>`;
+    const html = plain({ display_title, conclusion: "<em>重點</em>。其餘" });
+    expect(headlineOf(html)).toBe("&lt;em&gt;重點&lt;/em&gt;");
+    expect(html).not.toContain("長".repeat(28));
+    expect(html).not.toMatch(/<(b|em)>/);
+  });
+
+  it("renders a display_title with zero-width and bidi characters without them", () => {
+    const html = plain({
+      display_title: "\u200b短\u200c標\u200d題\u2060\u202e\u2066\ufeff",
+    });
+    expect(headlineOf(html)).toBe("短標題");
+    expect(html).not.toMatch(
+      /[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\u061c\ufeff]/,
+    );
+  });
+
+  it("never renders a blank headline for a display_title of only invisible characters", () => {
+    const html = plain({ display_title: "\u200b\u200d\u2060\u202e" });
+    expect(headlineOf(html)).toBe("一兩句的重點");
+  });
+
   it("clamps the text lead's headline to two lines and dek to three, never the small title", () => {
     const css = readFileSync(
       new URL("../styles/layout.css", import.meta.url),

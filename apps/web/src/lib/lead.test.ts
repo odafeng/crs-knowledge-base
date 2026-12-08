@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DailyPick } from "./daily";
 import {
   chooseLead,
+  cleanText,
   leadHeadline,
   loadPick,
   moreNews,
@@ -153,6 +154,62 @@ describe("leadHeadline", () => {
     },
   );
 
+  const FALLBACK =
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高";
+
+  it("uses a display_title of exactly 30 characters, counted by code point after cleaning", () => {
+    // 29 BMP characters plus 𩸽 (outside the BMP, two UTF-16 units): 30 code points, .length 31.
+    const thirty = `${"一".repeat(29)}𩸽`;
+    expect([...thirty]).toHaveLength(30);
+    expect(thirty.length).toBe(31);
+    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: thirty }))).toBe(
+      thirty,
+    );
+    // Zero-width and bidi characters do not count toward the 30.
+    const padded = `\u200b${thirty.slice(0, 10)}\u200d\u202e${thirty.slice(10)}\ufeff`;
+    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: padded }))).toBe(
+      thirty,
+    );
+  });
+
+  it("falls back to the conclusion, uncut, when display_title has 31 characters", () => {
+    const display_title = "一".repeat(31);
+    const headline = leadHeadline(pick({ ...PANITUMUMAB, display_title }));
+    expect(headline).toBe(FALLBACK);
+    expect(headline).not.toContain("一一");
+  });
+
+  it.each([
+    "\u200b",
+    "\u200b\u200c\u200d\u2060\ufeff",
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e",
+    " \u2066\u2067\u2068\u2069\u061c　",
+  ])(
+    "falls back to the conclusion when display_title is only zero-width or bidi characters (%j)",
+    (display_title) => {
+      expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
+        FALLBACK,
+      );
+    },
+  );
+
+  it("cleans the conclusion sentence and the title the same way", () => {
+    expect(
+      leadHeadline(
+        pick({
+          title: "t",
+          conclusion: "\u200b新增\u202e KRAS\u2060 用藥。其餘",
+        }),
+      ),
+    ).toBe("新增 KRAS 用藥");
+    // A conclusion sentence that is only invisible characters falls through to the title, cleaned.
+    expect(
+      leadHeadline(
+        pick({ title: "\ufeff 原題\u200d ", conclusion: "\u200b\u200f；其餘" }),
+      ),
+    ).toBe("原題");
+  });
+
   it.each(["", "   ", "；後面才有字"])(
     "falls back to the title without display_title, when the conclusion is %j",
     (conclusion) => {
@@ -203,6 +260,20 @@ describe("leadHeadline", () => {
       pick({ kind, url, ...PANITUMUMAB, display_title: "短標題" }),
     );
     expect(withDisplay).toMatchObject({ headline: "短標題" });
+  });
+});
+
+describe("cleanText", () => {
+  it("removes zero-width and bidi control characters, then trims", () => {
+    expect(
+      cleanText(
+        " \u200b短\u200c標\u200d題\u2060\ufeff\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u061c ",
+      ),
+    ).toBe("短標題");
+  });
+
+  it("keeps ordinary text, inner spaces and markup characters as they are", () => {
+    expect(cleanText("KRAS G12C <b>用藥</b>")).toBe("KRAS G12C <b>用藥</b>");
   });
 });
 
