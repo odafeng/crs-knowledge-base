@@ -122,11 +122,14 @@ BUMP = (
     " returning recent, failures"
 )
 # At the cap: a bounded batch of rows untouched for a day, oldest first, through the updated_at index. Rows another
-# recording has locked are skipped, never waited for.
+# recording has locked are skipped, never waited for. The victims are picked once, in a materialized CTE: as an
+# `in (subquery)`, the planner may run the subquery again for every row of a nested-loop semi join, and each run skips
+# the rows this delete already removed and locks the next batch, so far more than the limit would go.
 EVICT = (
-    "delete from app.reviewer_auth_failures where source_hash in ("
+    "with stale as materialized ("
     " select source_hash from app.reviewer_auth_failures where updated_at < %(cutoff)s"
     " order by updated_at limit %(limit)s for update skip locked)"
+    " delete from app.reviewer_auth_failures as f using stale where f.source_hash = stale.source_hash"
 )
 # Whether MAX_SOURCES are tracked: reads at most that many rows, never the whole table.
 TRACKED = "select count(*) as n from (select 1 from app.reviewer_auth_failures limit %(cap)s) as t"
