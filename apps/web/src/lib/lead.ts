@@ -42,15 +42,52 @@ export async function loadPick(
 }
 
 /**
- * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when there is one, else
- * the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only when that is empty.
- * Length is left to the CSS line clamp, never cut here.
+ * Aligned with `_fold` and `_HIDDEN` in scripts/display_title.py (#447): format characters (Unicode Cf: zero-width,
+ * bidi controls, soft hyphen and the like) are removed; controls (Cc: newline, tab), line separators (Zl) and
+ * paragraph separators (Zp) become spaces. A title made only of these would otherwise render a blank headline.
+ * Unlike `_fold`, no NFKC or casefolding: that is for the backend's matching, not for display.
+ *
+ * Ahead of the backend: private-use (Co) and unassigned (Cn) code points are removed too, and a run of nonspacing
+ * marks (Mn) is cut to `MAX_MARKS`, so a "Zalgo" title cannot spill over the lines above and below. Ben's next PR adds
+ * Co, Cn and an Mn limit to `_HIDDEN`; `MAX_MARKS` = 2 is provisional, to be aligned with Ben's
+ * display-title-coverage PR. Which code points count as Cn follows the JS engine's Unicode version, which may lag or
+ * lead Python's.
+ */
+const INVISIBLE = /[\p{Cf}\p{Co}\p{Cn}]/gu;
+const BREAKS = /[\p{Cc}\p{Zl}\p{Zp}]/gu;
+const MAX_MARKS = 2;
+const EXTRA_MARKS = new RegExp(`(\\p{Mn}{${MAX_MARKS}})\\p{Mn}+`, "gu");
+
+/**
+ * `text` as a reader sees it: format, private-use and unassigned characters removed, runs of combining marks cut to
+ * `MAX_MARKS`, controls and line breaks made spaces, trimmed.
+ */
+export function cleanText(text: string): string {
+  return text
+    .replace(INVISIBLE, "")
+    .replace(EXTRA_MARKS, "$1")
+    .replace(BREAKS, " ")
+    .trim();
+}
+
+/**
+ * The most characters (code points, after `cleanText`) a `display_title` may have to be used as the headline; the
+ * same limit as `MAX_CHARS` in scripts/display_title.py (#447), which also counts code points.
+ */
+const DISPLAY_TITLE_MAX = 30;
+
+/**
+ * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when it has 1 to 30
+ * characters, else the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only
+ * when that is empty. All three go through `cleanText` first. Length only decides whether `display_title` is used;
+ * nothing is cut here, the CSS line clamp handles the rest.
  */
 export function leadHeadline(pick: Pick): string {
-  const display = pick.display_title?.trim();
-  if (display) return display;
-  const sentence = (pick.conclusion.split(/[；。！？]/)[0] ?? "").trim();
-  return sentence || pick.title;
+  const display = cleanText(pick.display_title ?? "");
+  const length = [...display].length;
+  if (length >= 1 && length <= DISPLAY_TITLE_MAX) return display;
+  const sentence = cleanText(pick.conclusion.split(/[；。！？]/)[0] ?? "");
+  return sentence || cleanText(pick.title);
 }
 
 function labelOf(pick: Pick): LeadLabel {

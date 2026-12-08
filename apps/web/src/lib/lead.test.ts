@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DailyPick } from "./daily";
 import {
   chooseLead,
+  cleanText,
   leadHeadline,
   loadPick,
   moreNews,
@@ -153,6 +154,65 @@ describe("leadHeadline", () => {
     },
   );
 
+  const FALLBACK =
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高";
+
+  it("uses a display_title of exactly 30 characters, counted by code point after cleaning", () => {
+    // 29 BMP characters plus 𩸽 (outside the BMP, two UTF-16 units): 30 code points, .length 31.
+    const thirty = `${"一".repeat(29)}𩸽`;
+    expect([...thirty]).toHaveLength(30);
+    expect(thirty.length).toBe(31);
+    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: thirty }))).toBe(
+      thirty,
+    );
+    // Zero-width and bidi characters do not count toward the 30.
+    const padded = `\u200b${thirty.slice(0, 10)}\u200d\u202e${thirty.slice(10)}\ufeff`;
+    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: padded }))).toBe(
+      thirty,
+    );
+  });
+
+  it("falls back to the conclusion, uncut, when display_title has 31 characters", () => {
+    const display_title = "一".repeat(31);
+    const headline = leadHeadline(pick({ ...PANITUMUMAB, display_title }));
+    expect(headline).toBe(FALLBACK);
+    expect(headline).not.toContain("一一");
+  });
+
+  it.each([
+    "\u200b",
+    "\u200b\u200c\u200d\u2060\ufeff",
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e",
+    " \u2066\u2067\u2068\u2069\u061c　",
+    "\u00ad\u{e0001}\u{e0041}",
+    "\n\t\r\u2028\u2029\u0085",
+    "\ue000\uf8ff\u{f0000}\u0378\uffff",
+  ])(
+    "falls back to the conclusion when display_title is only format, control, line-break, private-use or unassigned characters (%j)",
+    (display_title) => {
+      expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
+        FALLBACK,
+      );
+    },
+  );
+
+  it("cleans the conclusion sentence and the title the same way", () => {
+    expect(
+      leadHeadline(
+        pick({
+          title: "t",
+          conclusion: "\u200b新增\u202e KRAS\u2060 用藥。其餘",
+        }),
+      ),
+    ).toBe("新增 KRAS 用藥");
+    // A conclusion sentence that is only invisible characters falls through to the title, cleaned.
+    expect(
+      leadHeadline(
+        pick({ title: "\ufeff 原題\u200d ", conclusion: "\u200b\u200f；其餘" }),
+      ),
+    ).toBe("原題");
+  });
+
   it.each(["", "   ", "；後面才有字"])(
     "falls back to the title without display_title, when the conclusion is %j",
     (conclusion) => {
@@ -203,6 +263,65 @@ describe("leadHeadline", () => {
       pick({ kind, url, ...PANITUMUMAB, display_title: "短標題" }),
     );
     expect(withDisplay).toMatchObject({ headline: "短標題" });
+  });
+});
+
+describe("cleanText", () => {
+  it("removes zero-width and bidi control characters (Unicode Cf), then trims", () => {
+    expect(
+      cleanText(
+        " \u200b短\u200c標\u200d題\u2060\ufeff\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u061c ",
+      ),
+    ).toBe("短標題");
+  });
+
+  it("removes every other Cf character too, as scripts/display_title.py does", () => {
+    // Soft hyphen, Arabic number sign, interlinear annotation anchor, and two tag characters outside the BMP.
+    expect(cleanText("直\u00ad腸\u0600癌\ufff9\u{e0001}\u{e0041}")).toBe(
+      "直腸癌",
+    );
+  });
+
+  it("turns controls (Cc) and line or paragraph separators (Zl, Zp) into spaces, as scripts/display_title.py does", () => {
+    expect(cleanText("上\n下\t左\r右\u2028前\u2029後\u0085中\u0007")).toBe(
+      "上 下 左 右 前 後 中",
+    );
+    expect(cleanText("\n\t 標題 \u2028")).toBe("標題");
+  });
+
+  it("removes private-use characters (Co)", () => {
+    // U+E000 and U+F8FF in the BMP, U+F0000 in plane 15.
+    expect(cleanText("\ue000直腸\uf8ff癌\u{f0000}")).toBe("直腸癌");
+  });
+
+  it("removes unassigned code points (Cn)", () => {
+    // U+0378 (a gap in the Greek block), U+FFFF and U+10FFFF (noncharacters).
+    expect(cleanText("直\u0378腸\uffff癌\u{10ffff}")).toBe("直腸癌");
+  });
+
+  it("cuts a Zalgo run of 10 combining marks down to 2 per base character", () => {
+    const marks =
+      "\u0301\u0300\u0302\u0303\u0308\u0304\u0306\u0307\u030a\u030b";
+    expect([...marks]).toHaveLength(10);
+    expect(cleanText(`Z${marks}a${marks}`)).toBe("Z\u0301\u0300a\u0301\u0300");
+    // A format character between the marks does not reset the count.
+    expect(cleanText(`o\u0301\u200d\u0300\u0302`)).toBe("o\u0301\u0300");
+  });
+
+  it("leaves Chinese text, é (precomposed or with one combining accent) and two stacked marks alone", () => {
+    expect(cleanText("一線 panitumumab 轉化手術率最高")).toBe(
+      "一線 panitumumab 轉化手術率最高",
+    );
+    expect(cleanText("caf\u00e9")).toBe("caf\u00e9");
+    expect(cleanText("cafe\u0301")).toBe("cafe\u0301");
+    // Vietnamese ệ written as e + dot below + circumflex.
+    expect(cleanText("Vi\u0065\u0323\u0302t")).toBe("Vi\u0065\u0323\u0302t");
+  });
+
+  it("keeps ordinary text, inner spaces and markup characters as they are", () => {
+    expect(cleanText("KRAS G12C <b>用藥</b>")).toBe("KRAS G12C <b>用藥</b>");
+    // Full-width forms stay full-width: no NFKC for display.
+    expect(cleanText("ＲＡＳ（野生型）")).toBe("ＲＡＳ（野生型）");
   });
 });
 
