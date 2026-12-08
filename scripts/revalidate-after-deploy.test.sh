@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2329  # cleanup runs via trap
 # Tests for scripts/revalidate-after-deploy.sh: a fake gcloud on PATH and local python http.server stubs, no network.
+# The 7 status cases run as production with an explicit origin. Guard cases: staging, and production
+# without an explicit origin, are skipped with exit 0, no secret read, no gcloud call, no request.
 # Cases: HTTP 200 -> exit 0; 401, 503, 308, connection refused (000), gcloud denied, empty secret -> exit 1.
 # Also checks that the secret only appears in the ::add-mask:: line, and that the request path, Bearer header and
 # body are right.
@@ -20,6 +22,7 @@ trap cleanup EXIT
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/gcloud" <<'FAKE'
 #!/usr/bin/env bash
+echo "called" >> "${GCLOUD_CALLS:-/dev/null}"
 if [ "${GCLOUD_FAIL:-0}" = 1 ]; then
   echo "ERROR: (gcloud.secrets.versions.access) PERMISSION_DENIED" >&2
   exit 1
@@ -90,7 +93,8 @@ fail() { echo "FAIL - $1"; FAILS=$((FAILS + 1)); }
 run_case() { # name expected_exit port [extra env...]
   local name="$1" expected="$2" port="$3"; shift 3
   OUT="$WORK/out.$name"
-  env PATH="$WORK/bin:$PATH" PROJECT=test-project SITE_ORIGIN="http://127.0.0.1:$port" FAKE_SECRET="$SECRET" "$@" \
+  env PATH="$WORK/bin:$PATH" PROJECT=test-project GCLOUD_CALLS="$WORK/gcloud.calls" \
+    DEPLOY_ENVIRONMENT=production SITE_ORIGIN_EXPLICIT="http://127.0.0.1:$port" FAKE_SECRET="$SECRET" "$@" \
     bash --noprofile --norc -eo pipefail "$SCRIPT" > "$OUT" 2>&1
   local rc=$?
   if [ "$rc" = "$expected" ]; then pass "$name: exit $rc"; else fail "$name: exit $rc, expected $expected"; sed 's/^/       /' "$OUT"; fi
@@ -140,6 +144,26 @@ if grep -q '::add-mask::' "$OUT"; then fail "empty-secret: add-mask emitted for 
 
 # No request should have reached the 200 server from the gcloud-denied / empty-secret cases.
 if [ "$(wc -l < "$WORK/log200.jsonl")" = 1 ]; then pass "no request when the secret is unavailable"; else fail "unexpected extra requests to the 200 server"; fi
+
+# Guard: staging (even with DEPLOY_REVALIDATE_ENABLED=true, which only controls whether the step runs) is skipped.
+: > "$WORK/gcloud.calls"
+run_case guard-staging 0 "$P200" DEPLOY_ENVIRONMENT=staging
+if grep -q '^::notice::.*skipped' "$OUT"; then pass "guard-staging: notice printed"; else fail "guard-staging: no skip notice"; fi
+if [ ! -s "$WORK/log200.jsonl" ] || [ "$(wc -l < "$WORK/log200.jsonl")" = 1 ]; then pass "guard-staging: no request received"; else fail "guard-staging: request received"; fi
+if [ ! -s "$WORK/gcloud.calls" ]; then pass "guard-staging: gcloud not called"; else fail "guard-staging: gcloud was called"; fi
+if grep -q '::add-mask::' "$OUT"; then fail "guard-staging: secret was read"; else pass "guard-staging: secret not read"; fi
+
+# Guard: production without an explicitly configured origin (fallback only) is skipped.
+: > "$WORK/gcloud.calls"
+run_case guard-prod-no-origin 0 "$P200" SITE_ORIGIN_EXPLICIT=
+if grep -q '^::notice::.*skipped' "$OUT"; then pass "guard-prod-no-origin: notice printed"; else fail "guard-prod-no-origin: no skip notice"; fi
+if [ "$(wc -l < "$WORK/log200.jsonl")" = 1 ]; then pass "guard-prod-no-origin: no request received"; else fail "guard-prod-no-origin: request received"; fi
+if [ ! -s "$WORK/gcloud.calls" ]; then pass "guard-prod-no-origin: gcloud not called"; else fail "guard-prod-no-origin: gcloud was called"; fi
+
+# Guard: unset DEPLOY_ENVIRONMENT is skipped.
+: > "$WORK/gcloud.calls"
+run_case guard-unset-env 0 "$P200" DEPLOY_ENVIRONMENT=
+if [ ! -s "$WORK/gcloud.calls" ] && [ "$(wc -l < "$WORK/log200.jsonl")" = 1 ]; then pass "guard-unset-env: no gcloud call, no request"; else fail "guard-unset-env: side effect"; fi
 
 if [ "$FAILS" = 0 ]; then echo "all checks passed"; exit 0; fi
 echo "$FAILS check(s) failed"

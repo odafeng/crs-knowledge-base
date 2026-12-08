@@ -479,5 +479,7 @@ jobs:
           ${{ !cancelled() && steps.migrations.outcome == 'success' && steps.api.outcome == 'success'
           && vars.DEPLOY_REVALIDATE_ENABLED == 'true' && github.event_name != 'pull_request' }}
         env:
-          SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
+          # The script only sends the request for production with an explicitly configured origin (no fallback).
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          SITE_ORIGIN_EXPLICIT: ${{ vars.LINE_SITE_ORIGIN }}
         run: bash scripts/revalidate-after-deploy.sh
