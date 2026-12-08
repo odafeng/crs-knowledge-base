@@ -215,9 +215,21 @@ def test_open_writes_have_no_maintenance_answer() -> None:
     assert "retry-after" not in response.headers
 
 
+# Every key DailyPick requires (display_title and journal are required but nullable, ADR-0051); the tests vary url.
+PICK = {
+    "kind": "news",
+    "title": "t",
+    "conclusion": "c",
+    "url": "/news/x/",
+    "date": "2026-12-08",
+    "display_title": None,
+    "journal": None,
+}
+
+
 @pytest.mark.parametrize("url", ["/news/x/", "/papers/concur/", "/news/events/2026-12-05-abc/"])
 def test_daily_pick_url_accepts_the_site_paths_daily_builds(url: str) -> None:
-    pick = {"kind": "news", "title": "t", "conclusion": "c", "url": url, "date": "2026-12-08"}
+    pick = {**PICK, "url": url}
     schema("DailyPick").validate({"date": "2026-12-08", "pick": pick})
 
 
@@ -226,5 +238,7 @@ def test_daily_pick_url_accepts_the_site_paths_daily_builds(url: str) -> None:
     ["//evil.example/", "/\\evil", "/%2F%2Fevil/", "javascript:alert(1)", "https://evil.example/", " /news/x/", ""],
 )
 def test_daily_pick_url_rejects_anything_but_a_site_path(url: str) -> None:
-    pick = {"kind": "news", "title": "t", "conclusion": "c", "url": url, "date": "2026-12-08"}
+    # The same pick with a site path is valid, so only the url makes it fail.
+    assert schema("DailyPick").is_valid({"date": "2026-12-08", "pick": {**PICK, "url": "/news/x/"}})
+    pick = {**PICK, "url": url}
     assert not schema("DailyPick").is_valid({"date": "2026-12-08", "pick": pick})
