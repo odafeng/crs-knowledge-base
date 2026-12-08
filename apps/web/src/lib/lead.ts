@@ -46,13 +46,28 @@ export async function loadPick(
  * bidi controls, soft hyphen and the like) are removed; controls (Cc: newline, tab), line separators (Zl) and
  * paragraph separators (Zp) become spaces. A title made only of these would otherwise render a blank headline.
  * Unlike `_fold`, no NFKC or casefolding: that is for the backend's matching, not for display.
+ *
+ * Ahead of the backend: private-use (Co) and unassigned (Cn) code points are removed too, and a run of nonspacing
+ * marks (Mn) is cut to `MAX_MARKS`, so a "Zalgo" title cannot spill over the lines above and below. Ben's next PR adds
+ * Co, Cn and an Mn limit to `_HIDDEN`; `MAX_MARKS` = 2 is provisional, to be aligned with Ben's
+ * display-title-coverage PR. Which code points count as Cn follows the JS engine's Unicode version, which may lag or
+ * lead Python's.
  */
-const FORMAT = /\p{Cf}/gu;
+const INVISIBLE = /[\p{Cf}\p{Co}\p{Cn}]/gu;
 const BREAKS = /[\p{Cc}\p{Zl}\p{Zp}]/gu;
+const MAX_MARKS = 2;
+const EXTRA_MARKS = new RegExp(`(\\p{Mn}{${MAX_MARKS}})\\p{Mn}+`, "gu");
 
-/** `text` as a reader sees it: format characters removed, controls and line breaks made spaces, trimmed. */
+/**
+ * `text` as a reader sees it: format, private-use and unassigned characters removed, runs of combining marks cut to
+ * `MAX_MARKS`, controls and line breaks made spaces, trimmed.
+ */
 export function cleanText(text: string): string {
-  return text.replace(FORMAT, "").replace(BREAKS, " ").trim();
+  return text
+    .replace(INVISIBLE, "")
+    .replace(EXTRA_MARKS, "$1")
+    .replace(BREAKS, " ")
+    .trim();
 }
 
 /**

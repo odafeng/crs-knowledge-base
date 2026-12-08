@@ -186,8 +186,9 @@ describe("leadHeadline", () => {
     " \u2066\u2067\u2068\u2069\u061c　",
     "\u00ad\u{e0001}\u{e0041}",
     "\n\t\r\u2028\u2029\u0085",
+    "\ue000\uf8ff\u{f0000}\u0378\uffff",
   ])(
-    "falls back to the conclusion when display_title is only format, control or line-break characters (%j)",
+    "falls back to the conclusion when display_title is only format, control, line-break, private-use or unassigned characters (%j)",
     (display_title) => {
       expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
         FALLBACK,
@@ -286,6 +287,35 @@ describe("cleanText", () => {
       "上 下 左 右 前 後 中",
     );
     expect(cleanText("\n\t 標題 \u2028")).toBe("標題");
+  });
+
+  it("removes private-use characters (Co)", () => {
+    // U+E000 and U+F8FF in the BMP, U+F0000 in plane 15.
+    expect(cleanText("\ue000直腸\uf8ff癌\u{f0000}")).toBe("直腸癌");
+  });
+
+  it("removes unassigned code points (Cn)", () => {
+    // U+0378 (a gap in the Greek block), U+FFFF and U+10FFFF (noncharacters).
+    expect(cleanText("直\u0378腸\uffff癌\u{10ffff}")).toBe("直腸癌");
+  });
+
+  it("cuts a Zalgo run of 10 combining marks down to 2 per base character", () => {
+    const marks =
+      "\u0301\u0300\u0302\u0303\u0308\u0304\u0306\u0307\u030a\u030b";
+    expect([...marks]).toHaveLength(10);
+    expect(cleanText(`Z${marks}a${marks}`)).toBe("Z\u0301\u0300a\u0301\u0300");
+    // A format character between the marks does not reset the count.
+    expect(cleanText(`o\u0301\u200d\u0300\u0302`)).toBe("o\u0301\u0300");
+  });
+
+  it("leaves Chinese text, é (precomposed or with one combining accent) and two stacked marks alone", () => {
+    expect(cleanText("一線 panitumumab 轉化手術率最高")).toBe(
+      "一線 panitumumab 轉化手術率最高",
+    );
+    expect(cleanText("caf\u00e9")).toBe("caf\u00e9");
+    expect(cleanText("cafe\u0301")).toBe("cafe\u0301");
+    // Vietnamese ệ written as e + dot below + circumflex.
+    expect(cleanText("Vi\u0065\u0323\u0302t")).toBe("Vi\u0065\u0323\u0302t");
   });
 
   it("keeps ordinary text, inner spaces and markup characters as they are", () => {

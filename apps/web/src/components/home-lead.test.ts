@@ -178,6 +178,15 @@ describe("HomeLead", () => {
     expect(headlineOf(html)).toBe("短 標 題");
   });
 
+  it("renders a Zalgo display_title with at most 2 combining marks per character", () => {
+    const marks =
+      "\u0301\u0300\u0302\u0303\u0308\u0304\u0306\u0307\u030a\u030b";
+    const html = plain({ display_title: `短${marks}標題\ue000\u0378` });
+    expect(headlineOf(html)).toBe("短\u0301\u0300標題");
+    expect(html).not.toMatch(/\p{Mn}{3}/u);
+    expect(html).not.toMatch(/[\p{Co}\p{Cn}]/u);
+  });
+
   it("never renders a blank headline for a display_title of only invisible characters", () => {
     const html = plain({ display_title: "\u200b\u200d\u2060\u202e" });
     expect(headlineOf(html)).toBe("一兩句的重點");
