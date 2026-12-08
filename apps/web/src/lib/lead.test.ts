@@ -23,6 +23,8 @@ const pick = (overrides: Partial<Pick>): Pick => ({
   conclusion: "一兩句的重點。",
   url: "/news/events/nccn-update/",
   date: "2026-12-08",
+  display_title: null,
+  journal: null,
   ...overrides,
 });
 

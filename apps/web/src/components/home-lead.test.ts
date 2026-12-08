@@ -45,6 +45,8 @@ const plain = (overrides: Partial<Pick>) =>
       conclusion: "一兩句的重點。",
       url: "/news/events/nccn-update/",
       date: "2026-12-08",
+      display_title: null,
+      journal: null,
       ...overrides,
     })!,
   );
@@ -82,6 +84,8 @@ describe("HomeLead", () => {
       conclusion: "VERDICT 摘要",
       url: "/news/verdict/",
       date: "2026-12-01",
+      display_title: null,
+      journal: null,
     })!;
     const html = render(lead);
     expect(html).toContain('data-figure-kind="numbers"');
