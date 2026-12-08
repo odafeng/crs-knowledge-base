@@ -6,7 +6,8 @@ The headline on the home page is the daily pick. A journal article's own title i
 and the journal; display_title is a reader-facing Chinese title of at most 30 characters instead. Claude writes a
 candidate from the item's public text only (abstract and entry fields, a story's text, a Newsroom event's revision and
 the quotes its claims rest on); never patient data. A candidate is stored only if the deterministic check below
-passes; otherwise display_title stays null and the page shows the original title, which keeps its own column.
+passes. A refused one is written once more, the model told which rules refused it; if that fails too, display_title
+stays null, the page shows the original title (which keeps its own column) and no_valid_short_title counts it.
 
 Paper Watch fills it for new papers (paper_summary.summarize_new) and new stories (news_writer.write_news_for_new),
 the Newsroom pipeline for the events it stores. This command fills rows that are still null, e.g. older ones.
@@ -293,17 +294,35 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
     return found
 
 
+RETRY = "\n\n上一個標題沒有通過檢查，沒通過的規則：\n{rules}\n請依上面的規則重寫一個新的標題。"
+
+
+def _rule(finding: str) -> str:
+    """A refusal as the retry prompt names it: the rule only, never the numbers, words or journal it quoted."""
+    rule = finding.split(":", 1)[0]
+    return "contains the journal" if rule.startswith("contains the journal") else rule
+
+
 def generate(call: Caller, item: str, sources: str, journal: str | None = None) -> tuple[str | None, list[str]]:
-    """One candidate, kept only if it passes the check. A failed call or check is a refusal, never an exception."""
-    try:
-        candidate = call(PROMPT.format(item=item)).strip()
-    except Exception as exc:  # a display title is optional; the item is published either way
-        return None, [f"generation failed: {type(exc).__name__}"]
-    try:
-        found = problems(candidate, sources, journal)
-    except Exception as exc:  # the type only: the message may quote the item's text
-        return None, [f"check failed: {type(exc).__name__}"]
-    return (None if found else candidate), found
+    """A candidate, kept only if it passes the check. A refused candidate is written once more, the second prompt
+    told which rules refused it (ADR-0051); the check is the same both times. A failed call is not retried. A failed
+    call or check is a refusal, never an exception; what is returned with None is why the last candidate failed."""
+    prompt = PROMPT.format(item=item)
+    found: list[str] = []
+    for _ in range(2):
+        try:
+            candidate = call(prompt).strip()
+        except Exception as exc:  # a display title is optional; the item is published either way
+            return None, [f"generation failed: {type(exc).__name__}"]
+        try:
+            found = problems(candidate, sources, journal)
+        except Exception as exc:  # the type only: the message may quote the item's text
+            found = [f"check failed: {type(exc).__name__}"]
+        if not found:
+            return candidate, []
+        rules = dict.fromkeys(_rule(f) for f in found)
+        prompt = PROMPT.format(item=item) + RETRY.format(rules="\n".join(f"- {r}" for r in rules))
+    return None, found
 
 
 def claude(client: Any) -> Caller:
@@ -420,8 +439,9 @@ def fill(
     dry_run: bool = False,
     abstract: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Generate, check and store titles for `kind` rows that have none; returns what was written and why not."""
-    report: dict[str, Any] = {"written": [], "skipped": {}}
+    """Generate, check and store titles for `kind` rows that have none; returns what was written and why not.
+    no_valid_short_title counts the rows whose candidate was refused after its retry (or whose call failed)."""
+    report: dict[str, Any] = {"written": [], "skipped": {}, "no_valid_short_title": 0}
     for row in _rows(conn, kind, only):
         if kind == "paper":
             text = (abstract(row["doi"]) if abstract and row.get("doi") else "") or ""
@@ -435,6 +455,7 @@ def fill(
             print(json.dumps({"kind": kind, "id": row["id"], "title": title, "problems": found}, ensure_ascii=False))
         if title is None:
             report["skipped"][row["id"]] = "; ".join(found)
+            report["no_valid_short_title"] += 1
             continue
         if not dry_run and not store(conn, kind, row["id"], title, row.get("revision_id")):
             report["skipped"][row["id"]] = "already has a display title, or was revised since it was read"
@@ -484,6 +505,9 @@ def main(argv: list[str] | None = None) -> int:
             report[kind] = fill(conn, kind, call, only=args.only or None, dry_run=args.dry_run, abstract=abstract_for)
     at = datetime.now(UTC).isoformat(timespec="seconds")
     print(json.dumps({"job": "display-title", **report, "at": at, "dryRun": args.dry_run}, ensure_ascii=False))
+    # The same count as the Newsroom run summary's, alone on the last line: a number only, no title or reason.
+    missing = sum(r["no_valid_short_title"] for r in report.values())
+    print(json.dumps({"job": "display-title", "no_valid_short_title": missing}))
     return 0
 
 

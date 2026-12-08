@@ -427,7 +427,7 @@ def write_display_title(
     conn: Any, title_caller: ModelCaller, event_id: str, draft: dict[str, Any], verified_text: str
 ) -> tuple[bool, float]:
     """A short headline title for a stored event (ADR-0051), checked against the draft and the re-fetched source text
-    before it is stored. Returns (stored, cost). Never raises: the event is stored and published either way, and the
+    before it is stored. Returns (stored, cost), the cost of every call including generate()'s one retry. Never raises: the event is stored and published either way, and the
     page falls back to the headline."""
     spent = {"usd": 0.0}
 
@@ -574,6 +574,10 @@ def draft_and_gate(
             # Before publishing, so the page the publish revalidates already has it.
             titled, title_cost = write_display_title(conn, title_caller, event_id, result.draft, verified_text)
             cost += title_cost
+            if not titled:
+                # The event goes on without one and the page shows its headline. Once per event, however many calls
+                # it took; the run summary carries the count for the daily check (ADR-0051).
+                counts["no_valid_short_title"] = counts.get("no_valid_short_title", 0) + 1
         published = False
         if gate.route == "allow_auto_candidate":
             apply_review_action(
@@ -724,6 +728,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "rejected": _count(counts.get("rejected")) + _count(counts.get("gate_reject")),
             "budget_stopped": _count(counts.get("budget_stopped")),
             "not_selected": _count(counts.get("not_selected")),
+            "no_valid_short_title": _count(counts.get("no_valid_short_title")),
             "budget_cap": cap if cap in BUDGET_CAPS else "none",
             "drafts_today": _count(draft.get("drafts_today")),
         },

@@ -7,6 +7,7 @@ rolled-back transaction.
 
 import os
 from datetime import date
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -257,8 +258,8 @@ def test_the_newsroom_hook_survives_an_overlong_numeral_run() -> None:
     draft = {**EVENT_DRAFT, "what_happened": HUGE}
     ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
     assert write_display_title(FakeConn(), lambda p, s: (ok, 0.001), "e1", draft, HUGE_SPACED) == (True, 0.001)
-    bad = {"display_title": "肛門膿瘍：" + "二" * 21}
-    assert write_display_title(FakeConn(), lambda p, s: (bad, 0.001), "e1", draft, HUGE) == (False, 0.001)
+    bad = {"display_title": "肛門膿瘍：" + "二" * 21}  # refused twice: the retry is charged too
+    assert write_display_title(FakeConn(), lambda p, s: (bad, 0.001), "e1", draft, HUGE) == (False, 0.002)
 
 
 def _check_breaks(title: str | None, sources: str, journal: str | None = None) -> list[str]:
@@ -276,12 +277,13 @@ def test_a_check_that_raises_is_a_refusal_never_an_exception(monkeypatch: pytest
     assert display_title.fill(conn, "paper", stub(GOOD)) == {
         "written": [],
         "skipped": {"p1": "check failed: RuntimeError"},
+        "no_valid_short_title": 1,
     }
     assert conn.updates == []
 
     ok = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
-    conn = FakeConn()
-    assert write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
+    conn = FakeConn()  # the check fails on the retry as well, and both calls are charged
+    assert write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.002)
     assert conn.updates == []
 
 
@@ -726,8 +728,8 @@ def test_the_newsroom_hook_stores_a_passing_title_and_charges_its_cost() -> None
 def test_the_newsroom_hook_stores_nothing_when_the_check_fails(reply: dict[str, Any]) -> None:
     from newsroom.pipeline import write_display_title
 
-    conn = FakeConn()
-    assert write_display_title(conn, lambda p, s: (reply, 0.001), "e1", EVENT_DRAFT, "source") == (False, 0.001)
+    conn = FakeConn()  # refused, retried once, refused again: two calls charged
+    assert write_display_title(conn, lambda p, s: (reply, 0.001), "e1", EVENT_DRAFT, "source") == (False, 0.002)
     assert conn.updates == []
 
 
@@ -791,6 +793,208 @@ def test_an_event_with_no_first_revision_is_not_written_and_not_logged_as_a_fail
     assert pipeline.write_display_title(conn, lambda p, s: (ok, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.001)
     assert calls == [] and conn.updates == []
     assert capsys.readouterr().out == ""
+
+
+# --- one retry told the rules, and a count of items left without a short title -----------------------------------------
+
+# Refused for n=, the journal and 43.2, which the source does not have. The item text has none of the three either.
+REFUSED = "Oncol Res n=76：轉化率 43.2%"
+
+
+def scripted(*replies: str, calls: list[str]) -> display_title.Caller:
+    """A model that answers `replies` in order and records every prompt."""
+    queue = list(replies)
+
+    def call(prompt: str) -> str:
+        calls.append(prompt)
+        return queue.pop(0)
+
+    return call
+
+
+def test_a_valid_first_title_is_stored_after_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1"}])
+    conn, calls = FakeConn(), []
+    report = display_title.fill(conn, "paper", scripted(GOOD, calls=calls))
+    assert report == {"written": ["p1"], "skipped": {}, "no_valid_short_title": 0}
+    assert [params for _, params in conn.updates] == [[GOOD, "p1"]]
+    assert len(calls) == 1 and "上一個標題沒有通過檢查" not in calls[0]
+
+
+def test_a_refused_title_is_retried_once_told_the_rules_but_not_the_title() -> None:
+    item, sources = paper_text(PAPER)
+    calls: list[str] = []
+    assert generate(scripted(REFUSED, GOOD, calls=calls), item, sources, "Oncol Res") == (GOOD, [])
+    first, retry = calls
+    assert retry.startswith(first)  # the same item and rules, then why the first one failed
+    for rule in ("- contains n=", "- contains the journal\n", "- numbers not in the source"):
+        assert rule in retry
+    # Rule names only: nothing the refused title said, not even the number or the journal it was refused for.
+    for leaked in (REFUSED, "43.2", "Oncol Res"):
+        assert leaked not in retry
+
+
+def test_both_paths_store_the_retried_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    from newsroom.pipeline import write_display_title
+
+    # The backfill (fill, and fill_new through it).
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1"}])
+    conn, calls = FakeConn(), []
+    report = display_title.fill(conn, "paper", scripted(REFUSED, GOOD, calls=calls))
+    assert report == {"written": ["p1"], "skipped": {}, "no_valid_short_title": 0}
+    assert [params for _, params in conn.updates] == [[GOOD, "p1"]] and len(calls) == 2
+
+    # The Newsroom hook: both calls are charged.
+    ok = "肛門膿瘍引流後：抗生素未減少瘻管"
+    replies, prompts = [{"display_title": "最佳抗生素：膿瘍引流後"}, {"display_title": ok}], []
+
+    def caller(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        prompts.append(prompt)
+        return replies.pop(0), 0.001
+
+    conn = FakeConn()
+    assert write_display_title(conn, caller, "e1", EVENT_DRAFT, "source") == (True, 0.002)
+    assert [params for _, params in conn.updates] == [[ok, "e1", "rev-1"]]
+    assert "- recommendation wording not in the source" in prompts[1] and "最佳抗生素" not in prompts[1]
+
+
+def test_a_title_refused_twice_is_not_tried_a_third_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    item, sources = paper_text(PAPER)
+    calls: list[str] = []
+    title, found = generate(scripted(REFUSED, RAW_TITLE, GOOD, calls=calls), item, sources, "Oncol Res")
+    assert title is None and len(calls) == 2  # a third call would have returned GOOD
+    assert "no Chinese characters" in found  # why the retry, the last candidate, failed
+
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: [{**PAPER, "id": "p1"}])
+    conn, calls = FakeConn(), []
+    report = display_title.fill(conn, "paper", scripted(REFUSED, REFUSED, GOOD, calls=calls))
+    assert report["written"] == [] and report["no_valid_short_title"] == 1 and "p1" in report["skipped"]
+    assert conn.updates == [] and len(calls) == 2
+
+
+def test_a_failed_call_is_not_retried() -> None:
+    calls: list[str] = []
+
+    def down(prompt: str) -> str:
+        calls.append(prompt)
+        raise TimeoutError("api down")
+
+    assert generate(down, "item", "sources") == (None, ["generation failed: TimeoutError"])
+    assert len(calls) == 1
+    # A retry whose call fails ends there too.
+    calls = []
+
+    def then_down(prompt: str) -> str:
+        calls.append(prompt)
+        if len(calls) == 2:
+            raise TimeoutError("api down")
+        return REFUSED
+
+    assert generate(then_down, "item", "sources") == (None, ["generation failed: TimeoutError"])
+    assert len(calls) == 2
+
+
+def _draft_one_event(
+    monkeypatch: pytest.MonkeyPatch, route: str, titles: list[dict[str, Any]], conn: "FakeConn"
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """draft_and_gate on one candidate that passes the gate, every database step stubbed except the title write."""
+    import newsroom.pipeline as pipeline
+    from newsroom.editorial import BatchRunReport, BudgetGuard, DraftResult
+    from newsroom.publisher import NewsroomFlags
+
+    from test_newsroom_pipeline import TODAY, TRIAL_URL, _draft, _fetcher
+
+    cand = {"dedup_key": "k1", "canonical_url": TRIAL_URL, "title": "PERIQxA", "event_type": "trial"}
+
+    def batch(candidates: list[dict[str, Any]], **kwargs: Any) -> BatchRunReport:
+        kwargs["fetcher"](TRIAL_URL)
+        result = DraftResult(ok=True, candidate_key="k1", status="drafted", draft=_draft(), estimated_cost_usd=0.01)
+        return BatchRunReport(status="ok", selected_count=1, drafts=[result])
+
+    gate = SimpleNamespace(passed=True, route=route, risk_tier="low", violations=[])
+    published: list[str] = []
+    monkeypatch.setattr(pipeline, "budget_for_today", lambda conn, today: BudgetGuard())
+    monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit: [dict(cand)])
+    monkeypatch.setattr(pipeline, "run_editorial_batch", batch)
+    monkeypatch.setattr(pipeline, "evaluate_event_gate", lambda draft, ctx, auto_publish_enabled: gate)
+    monkeypatch.setattr(pipeline, "check_before_publish", lambda conn, cand, category, today: None)
+    monkeypatch.setattr(pipeline, "store_event", lambda *args, **kwargs: "e1")
+    monkeypatch.setattr(pipeline, "apply_review_action", lambda conn, **kwargs: published.append(kwargs["event_id"]))
+    prompts: list[str] = []
+
+    def title_caller(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        prompts.append(prompt)
+        return titles.pop(0), 0.001
+
+    registry: Any = None
+    out = pipeline.draft_and_gate(
+        conn,
+        today=TODAY,
+        fetcher=_fetcher,
+        model_caller=lambda prompt, schema: ({}, 0.0),
+        model_name="test-model",
+        flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+        registry=registry,
+        title_caller=title_caller,
+    )
+    return out, prompts, published
+
+
+@pytest.mark.parametrize(("route", "kept_as"), [("allow_auto_candidate", "published"), ("draft", "stored_draft")])
+def test_an_event_refused_twice_goes_on_without_a_title_and_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], route: str, kept_as: str
+) -> None:
+    import newsroom.pipeline as pipeline
+
+    bad = {"display_title": "瘻管發生率 21% 與 14%"}  # 21 is not in the source
+    good = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    conn = FakeConn()
+    out, prompts, published = _draft_one_event(monkeypatch, route, [bad, dict(bad), good], conn)
+
+    assert out["counts"] == {kept_as: 1, "no_valid_short_title": 1}  # once per event, not once per call
+    assert out["events"] == [
+        {"id": "e1", "risk_tier": "low", "published": kept_as == "published", "display_title": False}
+    ]
+    assert published == (["e1"] if kept_as == "published" else [])
+    assert conn.updates == [] and len(prompts) == 2  # nothing stored, and no third call
+    assert out["estimated_cost_usd"] == pytest.approx(0.012)  # the draft and both title calls
+    summary = pipeline.run_summary({"draft": out}, "ok")["draft"]
+    assert summary["no_valid_short_title"] == 1 and summary[kept_as] == 1
+    assert capsys.readouterr().out == ""  # nothing logged here, least of all a title
+
+
+def test_an_event_with_a_title_is_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import newsroom.pipeline as pipeline
+
+    good = {"display_title": "肛門膿瘍引流後：抗生素未減少瘻管"}
+    conn = FakeConn()
+    out, prompts, _ = _draft_one_event(monkeypatch, "allow_auto_candidate", [good], conn)
+    assert out["counts"] == {"published": 1} and out["events"][0]["display_title"] is True
+    assert [params for _, params in conn.updates] == [[good["display_title"], "e1", "rev-1"]] and len(prompts) == 1
+    assert pipeline.run_summary({"draft": out}, "ok")["draft"]["no_valid_short_title"] == 0
+
+
+def test_the_backfill_command_ends_with_the_count_alone(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import contextlib
+    import json
+
+    import anthropic
+    import psycopg
+
+    rows = {"paper": [{**PAPER, "id": "p1"}, {**PAPER, "id": "p2"}], "news": [], "event": []}
+    replies = [REFUSED, REFUSED, GOOD]  # p1 is refused twice, p2 passes at once
+    monkeypatch.setattr(display_title, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kwargs: object())
+    monkeypatch.setattr(display_title, "claude", lambda client: lambda prompt: replies.pop(0))
+    monkeypatch.setattr(display_title, "_rows", lambda conn, kind, only: rows[kind])
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: contextlib.nullcontext(FakeConn()))
+
+    assert display_title.main(["--database-url", "postgresql://unused"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert json.loads(lines[-1]) == {"job": "display-title", "no_valid_short_title": 1}
+    assert json.loads(lines[0])["paper"]["no_valid_short_title"] == 1
 
 
 def test_the_importer_clears_titles_on_exactly_the_columns_they_are_written_from() -> None:
@@ -865,15 +1069,24 @@ def test_fill_stores_a_checked_title_and_leaves_null_when_refused() -> None:
         for pid in ids:
             _insert_paper(conn, pid)
 
-        assert display_title.fill(conn, "paper", stub(GOOD), only=ids[:1]) == {"written": ids[:1], "skipped": {}}
+        assert display_title.fill(conn, "paper", stub(GOOD), only=ids[:1]) == {
+            "written": ids[:1],
+            "skipped": {},
+            "no_valid_short_title": 0,
+        }
         refused = display_title.fill(conn, "paper", stub(RAW_TITLE), only=ids[1:])
         assert refused["written"] == [] and "contains n=" in refused["skipped"]["display-title-raw"]
+        assert refused["no_valid_short_title"] == 1
         stored = conn.execute("select id, display_title from app.papers where id = any(%s) order by id", (ids,))
         assert stored.fetchall() == [("display-title-good", GOOD), ("display-title-raw", None)]
 
         # A stored title is never overwritten, and a filled row is not asked again.
         assert display_title.store(conn, "paper", "display-title-good", "另一個標題") is False
-        assert display_title.fill(conn, "paper", stub(GOOD), only=ids[:1]) == {"written": [], "skipped": {}}
+        assert display_title.fill(conn, "paper", stub(GOOD), only=ids[:1]) == {
+            "written": [],
+            "skipped": {},
+            "no_valid_short_title": 0,
+        }
         # The public view exposes it as its last column.
         cols = conn.execute(
             "select column_name from information_schema.columns where table_schema = 'app'"
@@ -975,6 +1188,8 @@ def test_a_refused_title_leaves_the_published_event_with_null() -> None:
         )
         event = out["draft"]["events"][0]
         assert event["published"] is True and event["display_title"] is False
+        assert out["draft"]["counts"]["no_valid_short_title"] == 1
+        assert out["summary"]["draft"]["no_valid_short_title"] == 1
         row = conn.execute("select headline, display_title from app.public_news_events where id = %s", (event["id"],))
         assert row.fetchone() == (_draft()["headline"], None)
 
@@ -1026,7 +1241,11 @@ def test_the_backfill_does_not_write_a_title_for_a_revision_that_was_replaced_me
         assert stored.fetchone() == (None,)
 
         # Read again, the current revision gets its title.
-        assert display_title.fill(conn, "event", stub(title), only=[event_id]) == {"written": [event_id], "skipped": {}}
+        assert display_title.fill(conn, "event", stub(title), only=[event_id]) == {
+            "written": [event_id],
+            "skipped": {},
+            "no_valid_short_title": 0,
+        }
 
 
 @needs_db

@@ -153,6 +153,31 @@ The case-count rule no longer refuses a number after a label when the number cou
 
 Trade-offs. The exception applies to every label in the list, not only 納入, so 收案 3 項研究 passes too. A count of studies with a word the list lacks, such as 納入 3 個資料庫, is still refused.
 
+## Addendum (2026-12-08, display title coverage): one retry, and a count of items left without a title
+On a 390px-wide phone the headline fits in two lines only when it has a `display_title`. Without one, the page falls back to the original title. Paul decided to raise how many items get a title without loosening the check. This section replaces "Each item gets one attempt" in the Decision's "Null on failure" bullet and the "One attempt" sentence in Consequences. There is no migration, and `apps/web` and the workflows are unchanged.
+
+### One retry, told the rules
+`generate()` now works like `paper_summary.draft()`. When `problems()` refuses the first candidate, or the check itself raises, the model is asked once more. The second prompt is the first prompt plus a list of the rules that refused it. The list carries rule names only, each finding cut at its first colon: `contains n=`, `numbers not in the source`, `control or format characters`. The journal finding becomes `contains the journal`. Neither the refused title nor the numbers, words, code points or journal name a finding quotes is sent back. The second candidate goes through the same `problems()` with the same sources. A third call never happens. A call that raises is not retried, because a model or network failure is not something the rule list can fix. When both candidates are refused, `generate()` returns None with the second candidate's findings.
+
+Both paths get the retry, because both go through `generate()`: the backfill (`fill`, and `fill_new` through it, so Paper Watch too) and the Newsroom hook (`write_display_title`).
+
+### Null and a counter on failure
+When the retry is refused too, nothing changes for the item. The paper or story stays published, and the Newsroom event is stored and published or kept as a draft exactly as before. Its `display_title` stays null. A refused candidate is never stored.
+
+The count is called `no_valid_short_title`:
+- Newsroom: `draft_and_gate` adds 1 to `counts["no_valid_short_title"]` for each stored event that ends without a title, once per event however many calls it took. `run_summary()` writes it into the `draft` block, wrapped in `_count()`, so it reaches the log line and the `app.news_runs` summary row like the other ADR-0048 counts. It also counts the rare event whose title passed but was not written (a store failure, which is logged by type, or a revise during the call). So the number is how many events from this run have no short title, which is what matters for the headline.
+- Backfill: `fill()` returns `no_valid_short_title` with its report, counting the rows whose candidate was refused after the retry or whose call failed. `fill_new` prints it with the report. `scripts/display_title.py` ends with one line holding only the total, `{"job": "display-title", "no_valid_short_title": N}`.
+
+Neither path logs the title or the findings for this count. The backfill's `skipped` map keeps the findings per id, as it did before.
+
+### How the daily check reads it
+The daily check is the comment-digest job. `apps/api/src/guthub_api/newsroom_admin.py` reads `app.admin_news_run_summaries`, and that view (migration `20261208030000_newsroom_run_summary_alerts.sql`) names its columns one by one. The new key is in `app.news_runs.summary`, at `summary -> 'draft' ->> 'no_valid_short_title'`, but the view does not expose it yet and no alert uses it. Exposing it means replacing the view in a migration and adding a field to `Run`. That is left to a follow-up. Until then, the number is in the run's log line and can be read from the summary row directly.
+
+### Cost
+At most one more call per item, and only when the first candidate is refused. The retry prompt is the first prompt plus a few short rule names. In the Newsroom both calls go through the charged title caller, so both count toward the run's cost and the monthly budget, and neither counts as a draft. `write_display_title` returns the cost of both. In Paper Watch both are recorded by `USAGE`.
+
+Trade-offs. A refused first try now costs a second call, and some items still end up with no title. The retry prompt does not show the model what it wrote, only which rules it broke. A model that does not see its own mistake may repeat it, but nothing from the refused title goes back out. The count does not tell a refused candidate from a failed call or write. For that, the backfill's `skipped` map and the Newsroom's store-failure log line are still there.
+
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049
 - `scripts/display_title.py`, `scripts/paper_summary.py` (`summarize_new`), `scripts/news_writer.py` (`write_news_for_new`), `newsroom/pipeline.py` (`write_display_title`, `draft_and_gate`), `newsroom/publisher.py` (revise)
