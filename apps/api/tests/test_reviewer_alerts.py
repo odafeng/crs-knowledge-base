@@ -809,6 +809,7 @@ def test_the_morning_job_mails_reviewer_alerts_and_fails_when_they_fail(
     monkeypatch.setattr(maintenance, "send_digests", lambda *a: {"status": "sent"})
     monkeypatch.setattr(maintenance, "send_feedback_digest", lambda *a: {"status": "nothing"})
     monkeypatch.setattr(maintenance, "send_newsroom_alerts", lambda *a: {"status": "nothing"})
+    monkeypatch.setattr(maintenance, "send_source_health_alerts", lambda *a: {"status": "nothing"})
     monkeypatch.setattr(
         maintenance, "send_reviewer_alerts", lambda url, key: calls.append((url, key)) or {"status": reviewer}
     )

@@ -87,6 +87,7 @@ VIEWS = [
     "corrections_public",
     "admin_news_gate_queue",
     "admin_news_run_summaries",
+    "admin_news_source_runs",
 ]
 CLIENT_ROLES = ["anon", "authenticated", "service_role"]
 
