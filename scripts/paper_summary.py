@@ -208,6 +208,10 @@ def summarize_new(paper_ids: list[str]) -> None:
         print(f"  [Summary] {json.dumps(report, ensure_ascii=False)}")
     except Exception as exc:  # a summary is optional; the papers are already published
         print(f"  [Summary] not written: {exc}")
+    # After the summary, so its Chinese title and takeaway are part of what the display title is written from.
+    from display_title import fill_new  # imports this module, so not at the top
+
+    fill_new("paper", paper_ids)
 
 
 def main(argv: list[str] | None = None) -> int:

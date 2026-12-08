@@ -522,6 +522,8 @@ def test_daily_pick_takes_the_days_story_with_its_papers_bottom_line(client: Tes
     pick = body["pick"]
     assert pick["kind"] == "news" and pick["date"] == day.isoformat()
     assert pick["url"].startswith("/news/") and pick["conclusion"] == expected_conclusion
+    # A legacy story carries its paper's journal; no display title is stored by the importer.
+    assert pick["display_title"] is None and pick["journal"] == RAW_PAPERS[paper_id]["journal"]
 
 
 def test_daily_pick_is_empty_on_a_day_without_new_content(client: TestClient) -> None:
@@ -587,6 +589,81 @@ def test_daily_views_list_a_newsroom_event_on_the_day_guthub_first_published_it(
             schema("DailyPick").validate(recent)
             assert recent["date"] == later
             assert recent["pick"]["url"] == f"/news/events/{eid}/" and recent["pick"]["date"] == first_day
+        finally:
+            conn.execute("delete from app.news_events where id = %s", (eid,))
+
+
+# The headline of 2026-12-08 (ADR-0051): a journal article whose own title takes seven lines on a phone.
+HEADLINE_REGIMEN = (
+    "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024"
+)
+HEADLINE_CONCLUSION = (
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；"
+    "僅肝轉移者轉化手術率 50.0% vs bevacizumab 19.4%，但 PFS、OS 三組相近"
+)
+HEADLINE_DISPLAY = "RAS 野生型肝轉移：panitumumab 轉化手術率最高"
+
+
+def test_daily_pick_keeps_the_title_and_adds_the_stored_display_title_and_journal(client: TestClient) -> None:
+    assert DB_URL
+    pid, day = "display-title-headline", "2034-02-08"
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            topic = conn.execute("select key from app.topics order by key limit 1").fetchone()
+            assert topic is not None
+            conn.execute(
+                "insert into app.papers (id, slug, topic_key, year, journal, study_type, regimen, endpoint, result,"
+                " bottom_line, source, reviewed_at, added_at, detail_html) values (%s, %s, %s, 2026, 'Oncol Res',"
+                " 'Retrospective', %s, 'ORR', 'ORR 69.7%%', %s, 'abstract', %s, %s, '')",
+                (pid, pid, topic[0], HEADLINE_REGIMEN, HEADLINE_CONCLUSION, day, day),
+            )
+            # Nothing stored: display_title is null and the original title is unchanged, so the page is never blank.
+            body = get(client, "/daily-pick", date=day)
+            schema("DailyPick").validate(body)
+            pick = body["pick"]
+            assert pick["title"] == f"{HEADLINE_REGIMEN}（Oncol Res 2026）"
+            assert pick["display_title"] is None and pick["journal"] == "Oncol Res"
+            assert pick["conclusion"] == HEADLINE_CONCLUSION and pick["kind"] == "paper"
+
+            conn.execute("update app.papers set display_title = %s where id = %s", (HEADLINE_DISPLAY, pid))
+            stored = get(client, "/daily-pick", date=day)
+            schema("DailyPick").validate(stored)
+            assert stored["pick"]["display_title"] == HEADLINE_DISPLAY
+            assert stored["pick"]["title"] == pick["title"] and stored["pick"]["journal"] == "Oncol Res"
+        finally:
+            conn.execute("delete from app.papers where id = %s", (pid,))
+
+
+def test_daily_pick_gives_a_newsroom_event_its_display_title_and_first_source_publisher(client: TestClient) -> None:
+    assert DB_URL
+    eid, day = "display-title-event", "2034-02-09"
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            conn.execute(
+                "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
+                " published_at, first_published_at, display_title) values (%s, %s, 'regulatory', 'taiwan',"
+                " 'approved', 'low', 'published', %s, %s, '健保：新藥給付擴及一線')",
+                (eid, f"dedup-{eid}", day, f"{day}T02:00:00+00:00"),
+            )
+            rev = conn.execute(
+                "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
+                " clinical_relevance, evidence_limitations, created_by)"
+                " values (%s, 1, '健保署公告新藥給付擴大', '給付範圍擴及一線', '影響用藥', '依公告', '單一公告', 'test')"
+                " returning id",
+                (eid,),
+            ).fetchone()
+            assert rev is not None
+            conn.execute("update app.news_events set current_revision_id = %s where id = %s", (rev[0], eid))
+            conn.execute(
+                "insert into app.news_event_sources (event_id, url, title, publisher, source_kind, published_at)"
+                " values (%s, 'https://www.nhi.gov.tw/x', '公告', 'www.nhi.gov.tw', 'primary', %s)",
+                (eid, day),
+            )
+            body = get(client, "/daily-pick", date=day)
+            schema("DailyPick").validate(body)
+            assert body["pick"]["kind"] == "regulatory" and body["pick"]["title"] == "健保署公告新藥給付擴大"
+            assert body["pick"]["display_title"] == "健保：新藥給付擴及一線"
+            assert body["pick"]["journal"] == "www.nhi.gov.tw"
         finally:
             conn.execute("delete from app.news_events where id = %s", (eid,))
 

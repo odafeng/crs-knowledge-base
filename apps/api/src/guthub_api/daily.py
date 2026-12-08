@@ -5,6 +5,8 @@ status plays no part in the order or the copy.
 A day with nothing new has no pick, so nobody is sent an empty message. Plain-language copy is preferred when present
 (news `dek` + clinical significance section, or a paper's `summary` title/takeaway/meaning), falling back to the
 entry's bottom line so every number shown can still be traced directly to a published entry.
+The pick also carries the entry's stored display title (ADR-0051), a short Chinese title the pipelines wrote and
+checked, or null; it is read as stored, never generated here. The original title is always kept beside it.
 """
 
 from collections.abc import Callable
@@ -43,6 +45,8 @@ class Candidate:
     path: str
     date: date
     meaning: str = ""
+    display_title: str | None = None
+    journal: str | None = None
 
 
 def _rank(c: Candidate) -> tuple[int, str]:
@@ -148,18 +152,19 @@ def _collect(
 ) -> list[Candidate]:
     cur = conn.cursor(row_factory=dict_row)  # the API pool and the job may hand over connections with any row factory
     events = cur.execute(
-        "select e.id, e.category, e.headline, e.what_happened, e.why_it_matters,"
+        "select e.id, e.category, e.headline, e.what_happened, e.why_it_matters, e.display_title,"
+        " e.sources->0->>'publisher' as journal,"
         " coalesce((e.first_published_at at time zone 'Asia/Taipei')::date, e.published_at) as day"
         f" from app.public_news_events e where {event_where} order by e.id",
         params,
     ).fetchall()
     news = cur.execute(
-        "select n.id, n.headline, n.dek, n.body, p.bottom_line, n.published_at as day"
+        "select n.id, n.headline, n.dek, n.body, p.bottom_line, n.display_title, p.journal, n.published_at as day"
         f" from app.public_news n join app.public_papers p on p.id = n.paper_id where {news_where}",
         params,
     ).fetchall()
     papers = cur.execute(
-        "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.summary,"
+        "select p.id, p.slug, p.regimen, p.journal, p.year, p.bottom_line, p.summary, p.display_title,"
         " coalesce(p.review_published_at, p.added_at, p.reviewed_at) as day"
         " from app.public_papers p"
         # A backfilled paper (K19) is listed today but is not new: never the pick or the LINE broadcast.
@@ -175,6 +180,8 @@ def _collect(
             f"/news/events/{r['id']}/",
             day_of(r),
             r["why_it_matters"],
+            r["display_title"],
+            r["journal"],
         )
         for r in events
     ]
@@ -190,6 +197,8 @@ def _collect(
                 f"/papers/{r['slug']}/",
                 day_of(r),
                 meaning,
+                r["display_title"],
+                r["journal"],
             )
         )
     return [
@@ -203,6 +212,8 @@ def _collect(
                 f"/news/{r['id']}/",
                 day_of(r),
                 _news_meaning(r.get("body")),
+                r["display_title"],
+                r["journal"],
             )
             for r in news
         ),
@@ -290,5 +301,7 @@ def daily_pick(
             "conclusion": pick.conclusion,
             "url": pick.path,
             "date": pick.date.isoformat(),
+            "display_title": pick.display_title,
+            "journal": pick.journal,
         },
     }
