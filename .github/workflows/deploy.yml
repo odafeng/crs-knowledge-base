@@ -69,6 +69,7 @@ jobs:
 
       # Before the new code: the API reads the tables these migrations create.
       - name: Apply database migrations
+        id: migrations
         run: |
           PASSWORD=$(gcloud secrets versions access latest --secret=supabase-db-password --project="$PROJECT")
           echo "::add-mask::$PASSWORD"
@@ -107,6 +108,7 @@ jobs:
 
       # Public read API; writes need a Supabase session. Small instance limits keep each project inside its budget.
       - name: Deploy the API
+        id: api
         env:
           # Each environment names its own sites; production never falls back to the staging list.
           CORS_ORIGINS: ${{ inputs.environment == 'staging' && vars.STAGING_WEB_ORIGINS || vars.WEB_ORIGINS || '[]' }}
@@ -464,3 +466,21 @@ jobs:
           else
             gcloud scheduler jobs create http newsroom-pipeline-3x-daily "${ARGS[@]}"
           fi
+
+      # Data migrations that change public visibility (hiding or unpublishing news) do not reach the site until the
+      # web's 1-hour fetch cache expires. Purge it after every deploy: the call is cheap and idempotent, so it runs on
+      # each run instead of trying to detect visibility migrations. Last in the job, and gated on the migration and API
+      # steps by outcome, so it runs after both succeeded even if a later job step failed. A failure here fails the
+      # deploy run but never rolls back the migrations, which have already been applied. DEPLOY_REVALIDATE_ENABLED is
+      # separate from REVALIDATE_ENABLED (which wires revalidation into the services) and is off until set to true.
+      - name: Revalidate the site after migrations
+        id: revalidate
+        if: >-
+          ${{ !cancelled() && steps.migrations.outcome == 'success' && steps.api.outcome == 'success'
+          && vars.DEPLOY_REVALIDATE_ENABLED == 'true' && inputs.environment == 'production'
+          && github.event_name != 'pull_request' }}
+        env:
+          # Production only, with the dedicated origin var (no fallback). The script checks both again.
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          DEPLOY_REVALIDATE_ORIGIN: ${{ vars.DEPLOY_REVALIDATE_ORIGIN }}
+        run: bash scripts/revalidate-after-deploy.sh
