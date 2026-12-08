@@ -223,7 +223,16 @@ def test_daily_pick_url_accepts_the_site_paths_daily_builds(url: str) -> None:
 
 @pytest.mark.parametrize(
     "url",
-    ["//evil.example/", "/\\evil", "/%2F%2Fevil/", "javascript:alert(1)", "https://evil.example/", " /news/x/", ""],
+    [
+        "//evil.example/",
+        "/\\evil",
+        "/%2F%2Fevil/",
+        "javascript:alert(1)",
+        "https://evil.example/",
+        " /news/x/",
+        "/news/x/\n",
+        "",
+    ],
 )
 def test_daily_pick_url_rejects_anything_but_a_site_path(url: str) -> None:
     pick = {"kind": "news", "title": "t", "conclusion": "c", "url": url, "date": "2026-12-08"}
