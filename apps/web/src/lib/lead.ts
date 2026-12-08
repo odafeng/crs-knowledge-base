@@ -1,5 +1,6 @@
 // Home page lead story: the backend's daily pick decides it; the frontend only maps it to a layout.
 import type { DailyPick } from "./daily";
+import { safeSitePath } from "./safe-href";
 import { newsPath, type News } from "./site";
 
 export type Pick = NonNullable<DailyPick["pick"]>;
@@ -43,25 +44,29 @@ function labelOf(pick: Pick): LeadLabel {
   return "消息";
 }
 
-/** The lead for the home page; falls back to the newest press release when there is no pick. */
+/**
+ * The lead for the home page; falls back to the newest press release when there is no pick, or when the pick's url
+ * is not a plain site path (never render an href from the API that `safeSitePath` rejects).
+ */
 export function chooseLead(
   news: readonly News[],
   pick: Pick | null | undefined,
 ): Lead | null {
-  if (pick) {
+  const url = pick ? safeSitePath(pick.url) : null;
+  if (pick && url) {
     const isPressRelease =
-      pick.url.startsWith("/news/") && !pick.url.startsWith("/news/events/");
+      url.startsWith("/news/") && !url.startsWith("/news/events/");
     const item = isPressRelease
-      ? news.find((n) => newsPath(n) === pick.url)
+      ? news.find((n) => newsPath(n) === url)
       : undefined;
     if (item) return { type: "press", item };
     return {
       type: "plain",
       label: labelOf(pick),
-      event: pick.url.startsWith("/news/events/"),
+      event: url.startsWith("/news/events/"),
       title: pick.title,
       conclusion: pick.conclusion,
-      url: pick.url,
+      url,
       date: pick.date,
     };
   }
