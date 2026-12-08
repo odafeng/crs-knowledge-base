@@ -10,6 +10,9 @@ import {
   type Topic,
 } from "@/lib/site";
 
+// A title without Chinese characters (a paper's structured English title) is read out as English.
+const HAN = /\p{Script=Han}/u;
+
 const longDate = (iso: string) => {
   const [year, month, day] = iso.split("-").map(Number);
   return `${year} 年 ${month} 月 ${day} 日`;
@@ -59,9 +62,17 @@ export function HomeLead({
                 <time dateTime={lead.date}>{lead.date}</time>
               </p>
               <h2 className="lead__headline" id="lead-title">
-                <Link href={lead.url}>{lead.title}</Link>
+                <Link href={lead.url}>{lead.headline}</Link>
               </h2>
               <p className="lead__dek">{lead.conclusion}</p>
+              {lead.title !== lead.headline && (
+                <p
+                  className="lead__source"
+                  lang={HAN.test(lead.title) ? undefined : "en"}
+                >
+                  {lead.title}
+                </p>
+              )}
               <div className="lead__actions">
                 <Link className="btn btn--primary" href={lead.url}>
                   {lead.label === "文獻" ? "讀這篇文獻" : "讀這則消息"}

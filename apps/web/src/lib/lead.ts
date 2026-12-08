@@ -13,6 +13,9 @@ export type Lead =
       type: "plain";
       label: LeadLabel;
       event: boolean;
+      /** The large headline, from `leadHeadline`. */
+      headline: string;
+      /** The pick's own title (for a paper, the structured English one with the journal). */
       title: string;
       conclusion: string;
       url: string;
@@ -36,6 +39,18 @@ export async function loadPick(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when there is one, else
+ * the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only when that is empty.
+ * Length is left to the CSS line clamp, never cut here.
+ */
+export function leadHeadline(pick: Pick): string {
+  const display = pick.display_title?.trim();
+  if (display) return display;
+  const sentence = (pick.conclusion.split(/[；。！？]/)[0] ?? "").trim();
+  return sentence || pick.title;
 }
 
 function labelOf(pick: Pick): LeadLabel {
@@ -64,6 +79,7 @@ export function chooseLead(
       type: "plain",
       label: labelOf(pick),
       event: url.startsWith("/news/events/"),
+      headline: leadHeadline(pick),
       title: pick.title,
       conclusion: pick.conclusion,
       url,

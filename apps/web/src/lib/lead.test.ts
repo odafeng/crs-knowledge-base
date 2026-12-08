@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { DailyPick } from "./daily";
-import { chooseLead, loadPick, moreNews, type Pick } from "./lead";
+import {
+  chooseLead,
+  leadHeadline,
+  loadPick,
+  moreNews,
+  type Pick,
+} from "./lead";
 import type { News } from "./site";
 
 const story = (id: string, publishedAt = "2026-12-01"): News => ({
@@ -36,6 +42,7 @@ describe("chooseLead", () => {
       type: "plain",
       label: "消息",
       event: true,
+      headline: "一兩句的重點",
       title: "今日頭條",
       conclusion: "一兩句的重點。",
       url: "/news/events/nccn-update/",
@@ -104,6 +111,98 @@ describe("chooseLead", () => {
 
   it("has no lead when there is neither a pick nor a press release", () => {
     expect(chooseLead([], null)).toBeNull();
+  });
+});
+
+// The 12/8 paper pick whose English title ran to six lines on a phone.
+const PANITUMUMAB = {
+  title:
+    "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）",
+  conclusion:
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；僅肝轉移者轉化手術率 50.0% vs bevacizumab 19.4%，但 PFS、OS 三組相近",
+};
+
+describe("leadHeadline", () => {
+  it("uses the conclusion's first sentence, uncut, when there is no display_title", () => {
+    const headline = leadHeadline(pick(PANITUMUMAB));
+    expect(headline).toBe(
+      "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
+    );
+    expect(headline).not.toContain("n=");
+    expect(headline).not.toContain("2016");
+    expect(headline).not.toContain("Oncol Res");
+  });
+
+  it("uses display_title when there is one", () => {
+    expect(
+      leadHeadline(
+        pick({
+          ...PANITUMUMAB,
+          display_title: "  一線 panitumumab 轉化手術率最高  ",
+        }),
+      ),
+    ).toBe("一線 panitumumab 轉化手術率最高");
+  });
+
+  it.each(["", "   ", null])(
+    "falls back to the conclusion when display_title is %j",
+    (display_title) => {
+      expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
+        "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
+      );
+    },
+  );
+
+  it.each(["", "   ", "；後面才有字"])(
+    "falls back to the title without display_title, when the conclusion is %j",
+    (conclusion) => {
+      expect(
+        leadHeadline(
+          pick({ title: PANITUMUMAB.title, conclusion, display_title: null }),
+        ),
+      ).toBe(PANITUMUMAB.title);
+    },
+  );
+
+  it.each([
+    [
+      "。",
+      "NCCN 更新：新增 KRAS G12C 用藥。其餘不變",
+      "NCCN 更新：新增 KRAS G12C 用藥",
+    ],
+    [
+      "！",
+      "健保明年起給付 trifluridine/tipiracil 合併 bevacizumab！三線使用",
+      "健保明年起給付 trifluridine/tipiracil 合併 bevacizumab",
+    ],
+    ["？", "術前放療還需要嗎？新試驗說不一定", "術前放療還需要嗎"],
+    ["none", "  沒有句號的整段結論  ", "沒有句號的整段結論"],
+  ])(
+    "cuts the conclusion at its first sentence end (%s) and nowhere else",
+    (_, conclusion, expected) => {
+      expect(leadHeadline(pick({ title: "t", conclusion }))).toBe(expected);
+    },
+  );
+
+  it.each([
+    ["news", "/news/events/nccn-update/"],
+    ["regulatory", "/news/events/nhi-cap/"],
+    ["paper", "/papers/panitumumab-oncol-res/"],
+  ] as const)("applies the same rule to a %s lead", (kind, url) => {
+    const withoutDisplay = chooseLead(
+      news,
+      pick({ kind, url, ...PANITUMUMAB }),
+    );
+    expect(withoutDisplay).toMatchObject({
+      type: "plain",
+      headline: leadHeadline(pick(PANITUMUMAB)),
+      title: PANITUMUMAB.title,
+    });
+    const withDisplay = chooseLead(
+      news,
+      pick({ kind, url, ...PANITUMUMAB, display_title: "短標題" }),
+    );
+    expect(withDisplay).toMatchObject({ headline: "短標題" });
   });
 });
 

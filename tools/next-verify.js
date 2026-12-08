@@ -79,6 +79,25 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-prac
   await page.waitForURL(/\/mcrc\/[^/]+\/$/);
   console.log('flow: home -> story -> paper', JSON.stringify(paperTitle.slice(0, 40)), '-> topic', new URL(page.url()).pathname);
 
+  // A text lead's headline (a daily pick that is not a press release) is at most two lines on a phone.
+  {
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await phone.goto(`${ORIGIN}/`);
+    const lead = await phone.evaluate(() => {
+      const el = document.querySelector('.lead__grid--text .lead__headline');
+      return el && { height: el.getBoundingClientRect().height, line: parseFloat(getComputedStyle(el).lineHeight) };
+    });
+    if (lead && lead.height > 2 * lead.line + 1) problems.push(`home: lead headline is ${lead.height}px, over two ${lead.line}px lines @390`);
+    // The pick's own title under the dek (with the journal) is shown whole, never clipped.
+    const source = await phone.evaluate(() => {
+      const el = document.querySelector('.lead__source');
+      return el && { clipped: el.scrollHeight > el.clientHeight, visible: el.innerText.trim(), full: el.textContent.trim() };
+    });
+    if (source && (source.clipped || source.visible !== source.full)) problems.push(`home: lead small title is cut @390: ${JSON.stringify(source.visible)}`);
+    console.log('lead headline @390:', lead ? `${(lead.height / lead.line).toFixed(2)} lines` : 'press release lead, not clamped');
+    await phone.close();
+  }
+
   // Recent plain-language news ticker above the lead, and its link opens a story or paper.
   await page.goto(`${ORIGIN}/`);
   const daily = page.locator('section.daily');
