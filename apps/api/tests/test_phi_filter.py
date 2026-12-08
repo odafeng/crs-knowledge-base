@@ -7,6 +7,7 @@ endpoints against the real database are in test_forum.py and test_comments.py.
 """
 
 import logging
+import sys
 from collections.abc import Iterator
 from typing import Any
 from uuid import UUID
@@ -340,13 +341,21 @@ _LOG_RECORD_BUILTINS = frozenset(logging.LogRecord("", logging.INFO, "", 0, "", 
 
 
 def logged_text(record: logging.LogRecord) -> str:
-    """What the application wrote into `record`: the formatted message and every `extra` attribute.
+    """What the application wrote into `record`: the formatted message, every `extra` attribute, and the traceback
+    and stack a handler would print with it (exc_info, a cached exc_text, stack_info).
 
     LogRecord's own runtime metadata (created, msecs, thread, process, ...) is left out: a timestamp such as
     `created=1796684841.9198568` contains "1985" by chance, which made the PHI checks below fail at random.
     """
     extras = {key: value for key, value in record.__dict__.items() if key not in _LOG_RECORD_BUILTINS}
-    return f"{record.getMessage()} {extras}"
+    parts = [record.getMessage(), str(extras)]
+    if record.exc_info:
+        parts.append(logging.Formatter().formatException(record.exc_info))
+    if record.exc_text:
+        parts.append(record.exc_text)
+    if record.stack_info:
+        parts.append(record.stack_info)
+    return " ".join(parts)
 
 
 def test_logged_text_keeps_message_and_extras_but_not_runtime_metadata() -> None:
@@ -363,6 +372,22 @@ def test_logged_text_keeps_message_and_extras_but_not_runtime_metadata() -> None
     for key in ("created", "msecs", "relativeCreated", "thread", "process", "pathname", "lineno", "message"):
         assert key not in text
     assert "9198568" not in text
+
+
+def test_logged_text_keeps_a_traceback_and_a_stack() -> None:
+    logger = logging.getLogger("guthub_api.test")
+    try:
+        raise ValueError(f"refused {FAKE_PHONE}")
+    except ValueError:
+        raised = logger.makeRecord(logger.name, logging.ERROR, __file__, 1, "failed", (), sys.exc_info())
+    assert FAKE_PHONE in logged_text(raised)
+    cached = logger.makeRecord(logger.name, logging.ERROR, __file__, 1, "failed", (), None)
+    cached.exc_text = (
+        f"Traceback (most recent call last):\nValueError: refused {FAKE_EMAIL}"  # as a Formatter caches it
+    )
+    assert FAKE_EMAIL in logged_text(cached)
+    stacked = logger.makeRecord(logger.name, logging.INFO, __file__, 1, "here", (), None, sinfo=f"Stack: {FAKE_ID}")
+    assert FAKE_ID in logged_text(stacked)
 
 
 def test_reject_if_phi_raises_one_generic_422_and_logs_counts_only(caplog: pytest.LogCaptureFixture) -> None:

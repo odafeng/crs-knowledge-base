@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 from urllib.parse import quote
 
 import psycopg
@@ -343,6 +343,64 @@ def test_at_the_cap_stale_rows_are_evicted_oldest_first_in_a_bounded_batch(
     assert len(tracked()) == 4
     fail(api, B, 0)  # a new source at the cap: the two oldest stale rows go, without the daily job
     assert [row[0] for row in tracked()] == [stale[2], A, B]
+
+
+# The eviction as `delete ... where source_hash in (select ... limit ... for update skip locked)`. A nested-loop semi
+# join runs that subquery again for every row of the outer scan; each run skips the rows the delete already removed
+# and locks the next batch, so far more than the limit go.
+IN_SUBQUERY = (
+    "delete from app.reviewer_auth_failures where source_hash in ("
+    " select source_hash from app.reviewer_auth_failures where updated_at < %(cutoff)s"
+    " order by updated_at limit %(limit)s for update skip locked)"
+)
+# Leaves the planner only nested loops without a materialize node, for this transaction alone.
+NESTED_LOOP_ONLY = (
+    "set local enable_hashjoin = off",
+    "set local enable_mergejoin = off",
+    "set local enable_hashagg = off",
+    "set local enable_sort = off",
+    "set local enable_material = off",
+)
+
+
+def test_at_the_cap_the_eviction_deletes_at_most_a_batch_even_in_a_nested_loop_plan(
+    api: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 200)
+    monkeypatch.setattr(reviewer_alerts, "EVICT_BATCH", 2)
+    with owner() as conn:  # 200 rows a day stale, oldest first in the heap as well, and planner statistics on them
+        conn.execute(
+            "insert into app.reviewer_auth_failures (source_hash, recent, failures, updated_at)"
+            " select sha256(int4send(n)), array[t], 1, t from generate_series(1, 200) as n,"
+            " lateral (select %s::timestamptz + n * interval '1 second' as t) as at",
+            (T0 - 2 * KEEP_SOURCES,),
+        )
+        conn.execute("analyze app.reviewer_auth_failures")
+        oldest = [row[0] for row in conn.execute(
+            "select source_hash from app.reviewer_auth_failures order by updated_at limit 2"
+        ).fetchall()]  # fmt: skip
+    evict = {"cutoff": T0 - KEEP_SOURCES, "limit": 2}
+
+    def plan(sql: LiteralString) -> str:
+        return "\n".join(row["QUERY PLAN"] for row in api.execute("explain (costs off) " + sql, evict).fetchall())
+
+    # These settings do provoke the trap: the old form plans a nested-loop semi join and deletes more than the limit.
+    with api.transaction(force_rollback=True):
+        for setting in NESTED_LOOP_ONLY:
+            api.execute(setting)
+        assert "Nested Loop Semi Join" in plan(IN_SUBQUERY)
+        assert api.execute(IN_SUBQUERY, evict).rowcount > 2
+    assert len(tracked()) == 200
+
+    with api.transaction():
+        for setting in NESTED_LOOP_ONLY:
+            api.execute(setting)
+        assert "CTE stale" in plan(reviewer_alerts.EVICT)
+        assert fail(api, B, 0) == [False]  # a new source at the cap: exactly one batch of the oldest goes
+    left = {row[0] for row in tracked()}
+    assert len(left) == 200 - 2 + 1
+    assert B in left
+    assert not left & set(oldest)
 
 
 def test_below_the_cap_stale_rows_wait_for_the_daily_job(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
