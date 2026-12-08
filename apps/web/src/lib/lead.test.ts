@@ -184,8 +184,10 @@ describe("leadHeadline", () => {
     "\u200b\u200c\u200d\u2060\ufeff",
     "\u200e\u200f\u202a\u202b\u202c\u202d\u202e",
     " \u2066\u2067\u2068\u2069\u061c　",
+    "\u00ad\u{e0001}\u{e0041}",
+    "\n\t\r\u2028\u2029\u0085",
   ])(
-    "falls back to the conclusion when display_title is only zero-width or bidi characters (%j)",
+    "falls back to the conclusion when display_title is only format, control or line-break characters (%j)",
     (display_title) => {
       expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
         FALLBACK,
@@ -264,7 +266,7 @@ describe("leadHeadline", () => {
 });
 
 describe("cleanText", () => {
-  it("removes zero-width and bidi control characters, then trims", () => {
+  it("removes zero-width and bidi control characters (Unicode Cf), then trims", () => {
     expect(
       cleanText(
         " \u200b短\u200c標\u200d題\u2060\ufeff\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u061c ",
@@ -272,8 +274,24 @@ describe("cleanText", () => {
     ).toBe("短標題");
   });
 
+  it("removes every other Cf character too, as scripts/display_title.py does", () => {
+    // Soft hyphen, Arabic number sign, interlinear annotation anchor, and two tag characters outside the BMP.
+    expect(cleanText("直\u00ad腸\u0600癌\ufff9\u{e0001}\u{e0041}")).toBe(
+      "直腸癌",
+    );
+  });
+
+  it("turns controls (Cc) and line or paragraph separators (Zl, Zp) into spaces, as scripts/display_title.py does", () => {
+    expect(cleanText("上\n下\t左\r右\u2028前\u2029後\u0085中\u0007")).toBe(
+      "上 下 左 右 前 後 中",
+    );
+    expect(cleanText("\n\t 標題 \u2028")).toBe("標題");
+  });
+
   it("keeps ordinary text, inner spaces and markup characters as they are", () => {
     expect(cleanText("KRAS G12C <b>用藥</b>")).toBe("KRAS G12C <b>用藥</b>");
+    // Full-width forms stay full-width: no NFKC for display.
+    expect(cleanText("ＲＡＳ（野生型）")).toBe("ＲＡＳ（野生型）");
   });
 });
 

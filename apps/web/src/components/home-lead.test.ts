@@ -167,12 +167,15 @@ describe("HomeLead", () => {
 
   it("renders a display_title with zero-width and bidi characters without them", () => {
     const html = plain({
-      display_title: "\u200b短\u200c標\u200d題\u2060\u202e\u2066\ufeff",
+      display_title: "\u200b短\u200c標\u200d題\u2060\u202e\u2066\ufeff\u00ad",
     });
     expect(headlineOf(html)).toBe("短標題");
-    expect(html).not.toMatch(
-      /[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\u061c\ufeff]/,
-    );
+    expect(html).not.toMatch(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/u);
+  });
+
+  it("renders a display_title with a newline or line separator as one line", () => {
+    const html = plain({ display_title: "短\n標\u2028題" });
+    expect(headlineOf(html)).toBe("短 標 題");
   });
 
   it("never renders a blank headline for a display_title of only invisible characters", () => {

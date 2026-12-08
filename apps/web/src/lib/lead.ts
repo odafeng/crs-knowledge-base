@@ -42,19 +42,23 @@ export async function loadPick(
 }
 
 /**
- * Zero-width and bidi control characters (U+200B–U+200F, U+202A–U+202E, U+2060, U+2066–U+2069, U+061C, U+FEFF).
- * Invisible, so a title made only of them would render a blank headline. #439 has no merged rule for these yet, so
- * this is the set #446 names; every one of them is a Unicode format character (Cf).
+ * Aligned with `_fold` and `_HIDDEN` in scripts/display_title.py (#447): format characters (Unicode Cf: zero-width,
+ * bidi controls, soft hyphen and the like) are removed; controls (Cc: newline, tab), line separators (Zl) and
+ * paragraph separators (Zp) become spaces. A title made only of these would otherwise render a blank headline.
+ * Unlike `_fold`, no NFKC or casefolding: that is for the backend's matching, not for display.
  */
-const INVISIBLE =
-  /[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\u061c\ufeff]/g;
+const FORMAT = /\p{Cf}/gu;
+const BREAKS = /[\p{Cc}\p{Zl}\p{Zp}]/gu;
 
-/** `text` without zero-width or bidi control characters, trimmed. */
+/** `text` as a reader sees it: format characters removed, controls and line breaks made spaces, trimmed. */
 export function cleanText(text: string): string {
-  return text.replace(INVISIBLE, "").trim();
+  return text.replace(FORMAT, "").replace(BREAKS, " ").trim();
 }
 
-/** The most characters (code points, after `cleanText`) a `display_title` may have to be used as the headline. */
+/**
+ * The most characters (code points, after `cleanText`) a `display_title` may have to be used as the headline; the
+ * same limit as `MAX_CHARS` in scripts/display_title.py (#447), which also counts code points.
+ */
 const DISPLAY_TITLE_MAX = 30;
 
 /**
