@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Breadcrumb, RichHtml, JsonLd } from "@/components/reading";
 import { listTopics } from "@/lib/content";
+import { safeExternalUrl } from "@/lib/safe-href";
 import {
   findingText,
   repairCardHtml,
@@ -67,19 +68,22 @@ export default async function RoboticPage({ params }: Props) {
           證據演進
         </h2>
         <ol className="timeline">
-          {section.timeline.map((t, index) => (
-            <li key={index}>
-              <span className="timeline__when">
-                {t.yr} · {t.venue}
-              </span>
-              <span className="timeline__what">{findingText(t.finding)}</span>
-              {t.file?.startsWith("http") && (
-                <a href={t.file} rel="noopener">
-                  原文
-                </a>
-              )}
-            </li>
-          ))}
+          {section.timeline.map((t, index) => {
+            const file = safeExternalUrl(t.file);
+            return (
+              <li key={index}>
+                <span className="timeline__when">
+                  {t.yr} · {t.venue}
+                </span>
+                <span className="timeline__what">{findingText(t.finding)}</span>
+                {file && (
+                  <a href={file} rel="noopener noreferrer">
+                    原文
+                  </a>
+                )}
+              </li>
+            );
+          })}
         </ol>
       </section>
       <section className="page__section" aria-labelledby="cards">

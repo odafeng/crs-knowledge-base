@@ -6,6 +6,7 @@ import { ReviewActions } from "@/components/review-actions";
 import { CorrectionNotice } from "@/components/corrections";
 import styles from "@/components/news-feed.module.css";
 import { getNewsEvent } from "@/lib/content";
+import { safeExternalUrl } from "@/lib/safe-href";
 import { newsEventJsonLd, pageMetadata } from "@/lib/seo";
 import {
   domainBySlug,
@@ -154,15 +155,19 @@ export default async function NewsEventPage({ params }: Props) {
               <ul className={styles.sourcesList}>
                 {event.sources.map((src) => (
                   <li className={styles.sourceItem} key={src.url}>
-                    <a
-                      className={styles.sourceLink}
-                      href={src.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <Icon name="external" />
+                    {safeExternalUrl(src.url) ? (
+                      <a
+                        className={styles.sourceLink}
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <Icon name="external" />
+                        <span>{src.title}</span>
+                      </a>
+                    ) : (
                       <span>{src.title}</span>
-                    </a>
+                    )}
                     <span className={styles.sourceMeta}>
                       {src.publisher}
                       {src.publishedAt ? ` · ${src.publishedAt}` : ""}

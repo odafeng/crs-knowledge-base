@@ -10,10 +10,12 @@ import os
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 from urllib.parse import quote
 
 import psycopg
@@ -24,13 +26,14 @@ from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 
 from guthub_api import reviewer_alerts
-from guthub_api.db import Conn
+from guthub_api.db import Conn, open_pool
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.newsroom_admin import send_newsroom_alerts
 from guthub_api.reviewer_alerts import (
     ALERT_ID,
     KEEP_SOURCES,
     _flush,
+    flush_at_shutdown,
     record_failure,
     record_success,
     send_reviewer_alerts,
@@ -235,7 +238,19 @@ def client() -> Iterator[TestClient]:
         reviewer_token=SecretStr(CONFIGURED),
     )
     with TestClient(create_app(settings)) as test_client:
+        # db.py opens the pool without waiting, so its first connection is still being made in the background. A 401
+        # never waits for one and would be skipped as busy: every test starts with the pool's connection idle.
+        cast("FastAPI", test_client.app).state.pool.wait(timeout=10)
         yield test_client
+
+
+def test_the_client_starts_with_the_pools_connection_idle_so_the_first_401_is_recorded(client: TestClient) -> None:
+    stats = cast("FastAPI", client.app).state.pool.get_stats()
+    assert stats["pool_available"] >= 1 and stats.get("requests_waiting", 0) == 0
+    headers = {"Authorization": f"Bearer {PRESENTED}", "X-Forwarded-For": ADDRESS}
+    assert client.get(QUEUE_URL, headers=headers).status_code == 401
+    assert [row[1] for row in tracked()] == [1]
+    assert not reviewer_alerts._skips.pending  # not skipped as busy_401
 
 
 def test_guesses_through_the_route_store_no_token_header_or_address(
@@ -330,6 +345,64 @@ def test_at_the_cap_stale_rows_are_evicted_oldest_first_in_a_bounded_batch(
     assert [row[0] for row in tracked()] == [stale[2], A, B]
 
 
+# The eviction as `delete ... where source_hash in (select ... limit ... for update skip locked)`. A nested-loop semi
+# join runs that subquery again for every row of the outer scan; each run skips the rows the delete already removed
+# and locks the next batch, so far more than the limit go.
+IN_SUBQUERY = (
+    "delete from app.reviewer_auth_failures where source_hash in ("
+    " select source_hash from app.reviewer_auth_failures where updated_at < %(cutoff)s"
+    " order by updated_at limit %(limit)s for update skip locked)"
+)
+# Leaves the planner only nested loops without a materialize node, for this transaction alone.
+NESTED_LOOP_ONLY = (
+    "set local enable_hashjoin = off",
+    "set local enable_mergejoin = off",
+    "set local enable_hashagg = off",
+    "set local enable_sort = off",
+    "set local enable_material = off",
+)
+
+
+def test_at_the_cap_the_eviction_deletes_at_most_a_batch_even_in_a_nested_loop_plan(
+    api: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 200)
+    monkeypatch.setattr(reviewer_alerts, "EVICT_BATCH", 2)
+    with owner() as conn:  # 200 rows a day stale, oldest first in the heap as well, and planner statistics on them
+        conn.execute(
+            "insert into app.reviewer_auth_failures (source_hash, recent, failures, updated_at)"
+            " select sha256(int4send(n)), array[t], 1, t from generate_series(1, 200) as n,"
+            " lateral (select %s::timestamptz + n * interval '1 second' as t) as at",
+            (T0 - 2 * KEEP_SOURCES,),
+        )
+        conn.execute("analyze app.reviewer_auth_failures")
+        oldest = [row[0] for row in conn.execute(
+            "select source_hash from app.reviewer_auth_failures order by updated_at limit 2"
+        ).fetchall()]  # fmt: skip
+    evict = {"cutoff": T0 - KEEP_SOURCES, "limit": 2}
+
+    def plan(sql: LiteralString) -> str:
+        return "\n".join(row["QUERY PLAN"] for row in api.execute("explain (costs off) " + sql, evict).fetchall())
+
+    # These settings do provoke the trap: the old form plans a nested-loop semi join and deletes more than the limit.
+    with api.transaction(force_rollback=True):
+        for setting in NESTED_LOOP_ONLY:
+            api.execute(setting)
+        assert "Nested Loop Semi Join" in plan(IN_SUBQUERY)
+        assert api.execute(IN_SUBQUERY, evict).rowcount > 2
+    assert len(tracked()) == 200
+
+    with api.transaction():
+        for setting in NESTED_LOOP_ONLY:
+            api.execute(setting)
+        assert "CTE stale" in plan(reviewer_alerts.EVICT)
+        assert fail(api, B, 0) == [False]  # a new source at the cap: exactly one batch of the oldest goes
+    left = {row[0] for row in tracked()}
+    assert len(left) == 200 - 2 + 1
+    assert B in left
+    assert not left & set(oldest)
+
+
 def test_below_the_cap_stale_rows_wait_for_the_daily_job(api: Conn, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reviewer_alerts, "MAX_SOURCES", 3)
     old = b"\x01" * 32
@@ -377,7 +450,6 @@ def test_the_eviction_skips_rows_another_recording_holds(api: Conn, monkeypatch:
 def hold_idle(client: TestClient) -> list[Any]:
     """Check out every idle connection of the app's pool, as a burst of other requests would."""
     pool = cast("FastAPI", client.app).state.pool
-    pool.wait(timeout=10)
     held: list[Any] = []
     while pool.get_stats()["pool_available"] > 0:
         held.append(pool.getconn())
@@ -427,6 +499,93 @@ def test_an_accepted_token_with_no_idle_connection_skips_the_reset(
     assert client.get(QUEUE_URL, headers=accepted).status_code == 200
     assert tracked() == []
     assert skips() == [(0, 1, 0)]
+
+
+# --- the skip flush and a row lock ------------------------------------------------------------------------------------
+
+
+@contextmanager
+def skips_row_locked() -> Iterator[None]:
+    """Hold this process's row in app.reviewer_auth_skips, as the daily job's reset does until it commits. Should a
+    flush wait for it regardless, the server ends this session after 10 s: the test fails on its timing, never hangs."""
+    with owner() as other:
+        other.execute("set idle_in_transaction_session_timeout = '10s'")
+        with other.transaction():
+            other.execute(
+                "select 1 from app.reviewer_auth_skips where writer = %s for update", (reviewer_alerts.WRITER,)
+            )
+            yield
+
+
+def lock_timeouts(client: TestClient) -> list[Any]:
+    """The lock_timeout on every idle connection of the app's pool."""
+    held = hold_idle(client)
+    try:
+        return [conn.execute("show lock_timeout").fetchone() for conn in held]
+    finally:
+        release(client, held)
+
+
+def test_a_flush_meeting_a_row_lock_gives_up_in_the_request_and_keeps_the_counts_and_the_401(
+    client: TestClient, api: Conn, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(reviewer_alerts, "WRITER", uuid.uuid4())
+    default = api.execute("show lock_timeout").fetchone()
+    assert default != {"lock_timeout": "10ms"}
+    skip(api, busy_200=1)  # this process's row, saved by an earlier flush
+    reviewer_alerts._skips.add("busy_401")
+    headers = {"Authorization": f"Bearer {PRESENTED}", "X-Forwarded-For": ADDRESS}
+    with skips_row_locked():
+        started = time.monotonic()
+        response = client.get(QUEUE_URL, headers=headers)
+        assert time.monotonic() - started < 1  # 10 ms for the row, not until the job commits
+        assert response.status_code == 401 and response.headers["WWW-Authenticate"] == "Bearer"
+    assert [row[1] for row in tracked()] == [1]  # the 401 committed in its own transaction
+    assert skips() == [(0, 1, 0)]  # the flush rolled back
+    assert reviewer_alerts._skips.pending == Counter(busy_401=1)  # and its counts wait for the next connection
+    assert "reviewer 401 skip counts not saved error=LockNotAvailable" in caplog.text
+    timeouts = lock_timeouts(client)
+    assert timeouts and all(t == default for t in timeouts)  # back in the pool without the 10 ms
+    assert client.get(QUEUE_URL, headers=headers).status_code == 401  # the lock released: saved
+    assert [row[1] for row in tracked()] == [2]
+    assert skips() == [(1, 1, 0)] and not reviewer_alerts._skips.pending
+
+
+def test_the_shutdown_flush_waits_up_to_1s_for_a_locked_row_then_keeps_the_counts(
+    api: Conn, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(reviewer_alerts, "WRITER", uuid.uuid4())
+    default = api.execute("show lock_timeout").fetchone()
+    skip(api, busy_200=1)
+    reviewer_alerts._skips.add("at_cap")
+    pool = open_pool(API_DB_URL)
+    try:
+        pool.wait(timeout=10)
+        with skips_row_locked():
+            started = time.monotonic()
+            flush_at_shutdown(pool)  # never raises
+            waited = time.monotonic() - started
+        assert 0.9 <= waited < 5  # its 1 s, neither the request's 10 ms nor until the job commits
+        assert skips() == [(0, 1, 0)]
+        assert reviewer_alerts._skips.pending == Counter(at_cap=1)
+        assert "reviewer 401 skip counts not saved error=LockNotAvailable" in caplog.text
+        flush_at_shutdown(pool)
+        assert skips() == [(0, 1, 1)] and not reviewer_alerts._skips.pending
+        with pool.connection() as conn:
+            assert conn.execute("show lock_timeout").fetchone() == default
+    finally:
+        pool.close()
+
+
+def test_the_lock_timeout_ends_with_the_flush_transaction(api: Conn) -> None:
+    default = api.execute("show lock_timeout").fetchone()
+    assert default != {"lock_timeout": "10ms"}
+    skip(api, busy_401=1)
+    assert skips() == [(1, 0, 0)]
+    assert api.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    assert api.execute("show lock_timeout").fetchone() == default
 
 
 # --- the daily mail ---------------------------------------------------------------------------------------------------

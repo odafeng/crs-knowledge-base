@@ -40,6 +40,18 @@ jobs:
           GUTHUB_REQUIRE_DB: '1'
         run: python -m pytest tests/ -v
 
+      # Post-deploy revalidate step (scripts/revalidate-after-deploy.sh): fake gcloud and local HTTP stubs only.
+      - name: Test post-deploy revalidate script
+        run: bash scripts/revalidate-after-deploy.test.sh
+
+      # Deploy-time catalog assertion (scripts/assert-db-catalog.sh): fake gcloud and psql for the script's own behaviour,
+      # then the real SQL against the migrated local database (GUTHUB_TEST_DATABASE_URL, from supabase start above) and
+      # against throwaway databases it creates and drops. No network. GUTHUB_REQUIRE_DB makes a missing database a failure.
+      - name: Test deploy database catalog assertion
+        env:
+          GUTHUB_REQUIRE_DB: '1'
+        run: bash scripts/assert-db-catalog.test.sh
+
   web:
     runs-on: ubuntu-latest
     steps:

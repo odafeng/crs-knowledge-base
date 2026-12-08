@@ -1,0 +1,266 @@
+"""The Newsroom source freshness and liveness alerts (ADR-0050) without a database: which source is flagged when, and
+what the mail says. Every time is fixed; nothing reads the clock.
+
+The database-backed side (the view, the once-a-day mail and its retry) is in test_source_health_db.py.
+"""
+
+import logging
+import re
+from datetime import UTC, datetime
+
+import pytest
+
+from guthub_api import maintenance
+from guthub_api.daily import TAIPEI
+from guthub_api.source_health import (
+    Finding,
+    Source,
+    SourceRun,
+    evaluate,
+    expected_days,
+    line,
+    polled,
+    render,
+    send_source_health_alerts,
+)
+
+NOW = datetime(2026, 12, 8, 23, 30, tzinfo=UTC)  # 07:30 on 12-09 in Taipei, when the comment-digest job runs
+FIRST = datetime(2026, 11, 1, 7, 30, tzinfo=TAIPEI)
+
+
+def at(day: str, hm: str = "07:30") -> datetime:
+    return datetime.fromisoformat(f"{day}T{hm}").replace(tzinfo=TAIPEI)
+
+
+def run(when: datetime, entries: dict[str, tuple[bool, int]]) -> list[SourceRun]:
+    """One pipeline run: per listed source, (fetched, new)."""
+    return [SourceRun(when.isoformat(), sid, when, fetched, new) for sid, (fetched, new) in entries.items()]
+
+
+def source(
+    sid: str, source_type: str | None = "news", first_seen_at: datetime = FIRST, last_new_before: datetime | None = None
+) -> Source:
+    return Source(sid, source_type, first_seen_at, last_new_before)
+
+
+def quiet_runs(sid: str, *days: str) -> list[SourceRun]:
+    """Three healthy runs a day that found nothing new."""
+    return [r for day in days for hm in ("07:30", "12:30", "18:30") for r in run(at(day, hm), {sid: (True, 0)})]
+
+
+# --- freshness --------------------------------------------------------------------------------------------------------
+
+
+def test_exactly_the_expected_interval_is_fine_and_one_day_more_is_stale() -> None:
+    quiet = quiet_runs("onclive", "2026-12-07", "2026-12-08")
+    on_time = [*run(at("2026-12-06", "18:30"), {"onclive": (True, 2)}), *quiet]
+    assert evaluate([source("onclive")], on_time, NOW) == []  # 12-06 to 12-09: 3 days, news expects 3
+
+    late = [*run(at("2026-12-05", "18:30"), {"onclive": (True, 1)}), *quiet]
+    (finding,) = evaluate([source("onclive")], late, NOW)
+    assert finding == Finding("onclive", "stale", at("2026-12-05", "18:30"), days=4, expected_days=3, new=True)
+
+
+def test_a_source_that_never_had_new_data_is_measured_from_its_first_listing() -> None:
+    runs = quiet_runs("journals-online-first", "2026-12-08")
+    week = source("journals-online-first", "journal", first_seen_at=at("2026-12-02"))
+    assert evaluate([week], runs, NOW) == []  # 7 days, journal expects 7
+    first = source("journals-online-first", "journal", first_seen_at=at("2026-12-01", "12:30"))
+    (finding,) = evaluate([first], runs, NOW)
+    assert finding.never_new and finding.days == 8 and finding.since == at("2026-12-01", "12:30")
+    assert line(finding) == "【新】journals-online-first: 自紀錄開始（2026-12-01）起無新資料（8 天，預期 7 天內）"
+
+
+def test_new_data_older_than_the_loaded_runs_still_counts() -> None:
+    runs = quiet_runs("ascrs-escp", "2026-12-08")
+    old = source("ascrs-escp", "society", last_new_before=at("2026-11-26", "12:30"))
+    assert evaluate([old], runs, NOW) == []  # 13 days, society expects 14
+    older = source("ascrs-escp", "society", last_new_before=at("2026-11-20"))
+    (finding,) = evaluate([older], runs, NOW)
+    assert (finding.days, finding.never_new, finding.new) == (19, False, False)
+    # A newer run with new data in the window wins over the older date.
+    fresh = [*run(at("2026-12-08", "12:30"), {"ascrs-escp": (True, 1)}), *runs]
+    assert evaluate([older], fresh, NOW) == []
+
+
+def test_baseline_or_known_items_are_not_new_data() -> None:
+    # The view's new_items excludes baseline and known items; a run that only fetched counts nothing.
+    runs = [*run(at("2026-12-04"), {"onclive": (True, 0)}), *quiet_runs("onclive", "2026-12-08")]
+    (finding,) = evaluate([source("onclive", first_seen_at=at("2026-12-04"))], runs, NOW)
+    assert finding.kind == "stale" and finding.never_new
+
+
+def test_the_day_count_uses_taipei_dates_not_utc_dates() -> None:
+    quiet = quiet_runs("onclive", "2026-12-08")
+    # 15:30 UTC on 12-05 is 23:30 on 12-05 in Taipei: four Taipei days before 12-09, though only three UTC days.
+    before_midnight = [*run(datetime(2026, 12, 5, 15, 30, tzinfo=UTC), {"onclive": (True, 1)}), *quiet]
+    assert [f.days for f in evaluate([source("onclive")], before_midnight, NOW)] == [4]
+    # 16:30 UTC on 12-05 is already 12-06 in Taipei: three days, not stale.
+    after_midnight = [*run(datetime(2026, 12, 5, 16, 30, tzinfo=UTC), {"onclive": (True, 1)}), *quiet]
+    assert evaluate([source("onclive")], after_midnight, NOW) == []
+
+
+def test_intervals_come_from_the_source_then_its_type_then_a_default() -> None:
+    assert expected_days("fda-oncology", "regulatory") == 30
+    assert expected_days("eras-esge", "guideline") == 60
+    assert expected_days("clinicaltrials-gov", "trial_registry") == 7
+    assert expected_days("tw-crs-society", "society") == 14
+    assert expected_days("prnewswire-health", "press_release") == 3
+    assert expected_days("someday", None) == 14
+
+
+# --- liveness ---------------------------------------------------------------------------------------------------------
+
+
+def failures(sid: str, *whens: datetime, ok: bool = False) -> list[SourceRun]:
+    return [r for when in whens for r in run(when, {sid: (ok, 0)})]
+
+
+def fresh(sid: str) -> list[SourceRun]:
+    return run(at("2026-12-07", "07:30"), {sid: (True, 1)})
+
+
+def test_three_failed_fetches_in_a_row_flag_a_source_and_two_do_not() -> None:
+    sid = "fda-oncology"
+    two = [*fresh(sid), *failures(sid, at("2026-12-08", "12:30"), at("2026-12-08", "18:30"))]
+    assert evaluate([source(sid, "regulatory")], two, NOW) == []
+    three = [*two, *failures(sid, at("2026-12-08", "07:30"))]
+    (finding,) = evaluate([source(sid, "regulatory")], three, NOW)
+    assert finding == Finding(sid, "failing", at("2026-12-08", "07:30"), failures=3, new=True)
+    assert line(finding) == "【新】fda-oncology: 連續 3 次抓取失敗，自 2026-12-08 07:30 起"
+
+
+def test_runs_without_the_source_or_no_run_at_all_neither_extend_nor_break_a_streak() -> None:
+    # A run whose direct setup failed, or that ran with collection off, lists no source and so has no row; days with
+    # no run at all have none either. The three failures still count as consecutive.
+    sid = "onclive"
+    runs = [
+        *run(at("2026-12-04"), {sid: (True, 1)}),
+        *failures(sid, at("2026-12-05", "18:30"), at("2026-12-07", "12:30"), at("2026-12-08", "18:30")),
+    ]
+    findings = evaluate([source(sid)], runs, NOW)
+    assert [(f.kind, f.failures, f.since) for f in findings if f.kind == "failing"] == [
+        ("failing", 3, at("2026-12-05", "18:30"))
+    ]
+
+
+def test_a_successful_fetch_resets_the_streak() -> None:
+    sid = "clinicaltrials-gov"
+    early = (at("2026-12-07", "07:30"), at("2026-12-07", "12:30"), at("2026-12-07", "18:30"))
+    runs = [
+        *failures(sid, *early),
+        *run(at("2026-12-08", "07:30"), {sid: (True, 1)}),
+        *failures(sid, at("2026-12-08", "12:30"), at("2026-12-08", "18:30")),
+    ]
+    assert evaluate([source(sid, "trial_registry")], runs, NOW) == []
+    recovered = [*failures(sid, *early), *run(at("2026-12-08", "18:30"), {sid: (True, 1)})]
+    assert evaluate([source(sid, "trial_registry")], recovered, NOW) == []
+
+
+def test_a_streak_that_already_held_a_day_earlier_is_continuing() -> None:
+    sid = "targetedonc"
+    days = ("2026-12-07", "2026-12-08")
+    runs = [
+        *run(at("2026-12-06", "18:30"), {sid: (True, 1)}),
+        *failures(sid, *(at(d, hm) for d in days for hm in ("07:30", "12:30", "18:30"))),
+    ]
+    (finding,) = evaluate([source(sid)], runs, NOW)
+    assert (finding.kind, finding.failures, finding.new) == ("failing", 6, False)
+    assert line(finding).startswith("【續】targetedonc: 連續 6 次")
+
+
+def test_a_failing_source_can_be_stale_too_and_gets_both_lines() -> None:
+    sid = "cancernetwork"
+    runs = [
+        *run(at("2026-12-01"), {sid: (True, 3)}),
+        *failures(sid, at("2026-12-08", "07:30"), at("2026-12-08", "12:30"), at("2026-12-08", "18:30")),
+    ]
+    findings = evaluate([source(sid)], runs, NOW)
+    assert [(f.kind, f.new) for f in findings] == [("stale", False), ("failing", True)]
+
+
+# --- which sources --------------------------------------------------------------------------------------------------
+
+
+def test_only_sources_the_latest_listing_run_polled_are_evaluated() -> None:
+    # tw-nhi-tfda was polled once, long ago, and failed; the pipeline no longer polls it (enabled=False in code).
+    runs = [
+        *failures("tw-nhi-tfda", at("2026-11-10"), at("2026-11-11"), at("2026-11-12")),
+        *quiet_runs("onclive", "2026-12-08"),
+    ]
+    sources = [source("tw-nhi-tfda", "regulatory"), source("onclive", first_seen_at=at("2026-12-08"))]
+    assert polled(runs, NOW) == {"onclive"}
+    assert evaluate(sources, runs, NOW) == []
+    # A source with history but no listing in the window is not evaluated either.
+    assert evaluate([source("eras-esge", "guideline", last_new_before=at("2026-01-01"))], runs, NOW) == []
+
+
+def test_no_runs_flag_nothing_and_runs_after_now_are_ignored() -> None:
+    assert evaluate([source("onclive")], [], NOW) == []
+    later = run(datetime(2026, 12, 9, 0, 0, tzinfo=UTC), {"other": (True, 0)})
+    assert polled([*quiet_runs("onclive", "2026-12-08"), *later], NOW) == {"onclive"}
+
+
+def test_a_source_first_listed_since_yesterday_is_new() -> None:
+    sid = "prnewswire-health"
+    runs = failures(sid, at("2026-12-08", "07:30"), at("2026-12-08", "12:30"), at("2026-12-08", "18:30"))
+    (finding,) = evaluate([source(sid, "press_release", first_seen_at=at("2026-12-08"))], runs, NOW)
+    assert finding.kind == "failing" and finding.new
+
+
+# --- the mail ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_mail_lists_one_line_per_flagged_check_with_ids_dates_and_numbers_only() -> None:
+    findings = [
+        Finding("cancernetwork", "stale", at("2026-12-01"), days=8, expected_days=3, new=False),
+        Finding("fda-oncology", "failing", at("2026-12-07", "12:30"), failures=4, new=True),
+        Finding("fda-oncology", "stale", at("2026-11-02"), days=37, expected_days=30, never_new=True, new=True),
+    ]
+    mail = render(findings, 10, NOW, ["admin@example.test"])
+    assert mail["to"] == ["admin@example.test"]
+    assert mail["subject"] == "GutHub｜Newsroom 來源警示 source_health（2 個來源）"
+    assert mail["text"] == "\n".join(
+        [
+            "alert: source_health",
+            "evaluated_at: 2026-12-09 07:30 (Asia/Taipei)",
+            "sources_evaluated: 10",
+            "sources_flagged: 2",
+            "rule: 超過預期天數沒有新資料，或連續 3 次以上抓取失敗。【新】昨天同一時間還沒有這項警示",
+            "",
+            "【續】cancernetwork: 仍無新資料，自 2026-12-01 起（8 天，預期 3 天內）",
+            "【新】fda-oncology: 連續 4 次抓取失敗，自 2026-12-07 12:30 起",
+            "【新】fda-oncology: 自紀錄開始（2026-11-02）起無新資料（37 天，預期 30 天內）",
+        ]
+    )
+    assert mail["html"].startswith("<pre>") and "http" not in mail["text"]
+    for text in mail["text"].splitlines()[6:]:
+        assert re.fullmatch(r"【[新續]】[a-z0-9-]+: [^/@<>]+", text)
+
+
+def test_an_unreachable_database_is_reported_by_type_and_never_raises(caplog: pytest.LogCaptureFixture) -> None:
+    secret = "postgresql://user:s3cret-password@127.0.0.1:1/none?connect_timeout=1"
+    with caplog.at_level(logging.WARNING):
+        result = send_source_health_alerts(secret, "re_key_never_logged", now=NOW)
+    assert result["status"] == "failed" and result["error"]
+    logged = caplog.text + "".join(repr(vars(r)) for r in caplog.records)
+    assert "s3cret-password" not in logged and "re_key_never_logged" not in logged
+
+
+@pytest.mark.parametrize(("health", "code"), [("sent", 0), ("nothing", 0), ("dry-run", 0), ("failed", 1)])
+def test_the_morning_job_runs_the_source_check_and_fails_when_it_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], health: str, code: int
+) -> None:
+    monkeypatch.setenv("GUTHUB_DATABASE_URL", "postgresql://unused")
+    monkeypatch.setenv("GUTHUB_RESEND_API_KEY", "re_test")
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(maintenance, "send_digests", lambda *a: {"status": "sent"})
+    monkeypatch.setattr(maintenance, "send_feedback_digest", lambda *a: {"status": "nothing"})
+    monkeypatch.setattr(maintenance, "send_newsroom_alerts", lambda *a: {"status": "nothing"})
+    monkeypatch.setattr(maintenance, "send_reviewer_alerts", lambda *a: {"status": "nothing"})
+    monkeypatch.setattr(
+        maintenance, "send_source_health_alerts", lambda url, key: calls.append((url, key)) or {"status": health}
+    )
+    assert maintenance.main(["comment-digest", "--date", "2026-12-07"]) == code
+    assert calls == [("postgresql://unused", "re_test")]
+    assert f'"source_health": {{"status": "{health}"}}' in capsys.readouterr().out

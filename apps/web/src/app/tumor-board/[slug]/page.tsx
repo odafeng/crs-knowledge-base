@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { PrintButton } from "@/components/print-button";
 import { RichHtml, Status } from "@/components/reading";
 import { getTopicBySlug, listPapers } from "@/lib/content";
+import { safeExternalUrl } from "@/lib/safe-href";
 import { pageMetadata } from "@/lib/seo";
 import { byTopic, doiUrl, topicPath } from "@/lib/site";
 import { boardPath, boardTopics, tumorBoard } from "@/lib/tumor-board";
@@ -112,11 +113,22 @@ export default async function TumorBoardPage({ params }: Props) {
                     </td>
                     <td>
                       {row.checkedAt}
-                      {(row.sources ?? []).map((url) => (
-                        <a className="note" href={url} rel="noopener" key={url}>
-                          {host(url)}
-                        </a>
-                      ))}
+                      {(row.sources ?? []).map((url) =>
+                        safeExternalUrl(url) ? (
+                          <a
+                            className="note"
+                            href={url}
+                            rel="noopener noreferrer"
+                            key={url}
+                          >
+                            {host(url)}
+                          </a>
+                        ) : (
+                          <span className="note" key={url}>
+                            {host(url)}
+                          </span>
+                        ),
+                      )}
                     </td>
                   </tr>
                 ))}

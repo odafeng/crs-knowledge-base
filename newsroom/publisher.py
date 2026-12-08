@@ -183,8 +183,10 @@ def apply_review_action(
                     (new_rev_id, current_rev_id),
                 )
             cur.execute(
+                # The display title was checked against the old revision's text (ADR-0051): clear it, so the page
+                # shows the revised headline until a title is written and checked for the new text.
                 "update app.news_events"
-                " set current_revision_id = %s, review_status = 'revised', updated_at = now()"
+                " set current_revision_id = %s, review_status = 'revised', display_title = null, updated_at = now()"
                 " where id = %s",
                 (new_rev_id, event_id),
             )

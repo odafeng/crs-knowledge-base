@@ -2701,13 +2701,28 @@ components:
           - type: 'null'
           - type: object
             additionalProperties: false
-            required: [kind, title, conclusion, url, date]
+            required: [kind, title, conclusion, url, date, display_title, journal]
             properties:
               kind: {type: string, enum: [regulatory, news, paper]}
-              title: {type: string}
+              title: {type: string, description: "The entry's original title; always present, also when display_title is set."}
               conclusion: {type: string, description: An entry's existing bottom line.}
-              url: {type: string, description: Path on the site.}
+              url:
+                type: string
+                pattern: '^(?!.*//)(?!.*\n)/[A-Za-z0-9._~/-]*$'
+                description: Path on the site; the web client's SITE_PATH check (apps/web/src/lib/safe-href.ts) uses the same pattern.
               date: {type: string, format: date}
+              display_title:
+                type: [string, 'null']
+                maxLength: 30
+                description: >-
+                  Short Traditional Chinese reader-facing title (ADR-0051), stored only after a deterministic rule
+                  check (numbers in the source, no unsupported recommendation wording, no n=, no year, no journal,
+                  at most 30 characters, contains Chinese). Null when none passed; show `title` instead.
+              journal:
+                type: [string, 'null']
+                description: >-
+                  The paper's journal; for a legacy news story its paper's journal; for a Newsroom event its first
+                  source's publisher, or null.
     DailyBrief:
       type: object
       additionalProperties: false

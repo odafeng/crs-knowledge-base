@@ -245,7 +245,11 @@ export default async function Home() {
                       </span>
                     </span>
                     {row.rule ? (
-                      <a className="board__rule" href={row.rule} rel="noopener">
+                      <a
+                        className="board__rule"
+                        href={row.rule}
+                        rel="noopener noreferrer"
+                      >
                         給付規定 {row.clause}
                       </a>
                     ) : (

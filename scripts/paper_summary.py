@@ -166,7 +166,7 @@ def run(url: str, only: list[str] | None = None, dry_run: bool = False, redo: bo
     report: dict[str, Any] = {"written": [], "skipped": {}}
     # Reads use dict rows; the content writer gets its own plain connection, as Paper Watch's does.
     with (
-        psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn,
+        psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn,  # pyright: ignore[reportArgumentType]
         psycopg.connect(url, autocommit=True) as writer,
     ):
         # Refuse before paying for any summary that could not be saved (the database must be the content writer).
@@ -208,6 +208,10 @@ def summarize_new(paper_ids: list[str]) -> None:
         print(f"  [Summary] {json.dumps(report, ensure_ascii=False)}")
     except Exception as exc:  # a summary is optional; the papers are already published
         print(f"  [Summary] not written: {exc}")
+    # After the summary, so its Chinese title and takeaway are part of what the display title is written from.
+    from display_title import fill_new  # imports this module, so not at the top
+
+    fill_new("paper", paper_ids)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -9,6 +9,7 @@ import { useState } from "react";
 import { useAccount } from "@/components/account";
 import { Icon } from "@/components/reading";
 import { KEYWORD_SHOWN, keywordHits, related } from "@/lib/hybrid";
+import { safeSitePath } from "@/lib/safe-href";
 import type { SearchEntry } from "@/lib/search";
 import {
   KIND_LABEL,
@@ -21,13 +22,21 @@ import {
 export function Hits({ hits, label }: { hits: SemanticHit[]; label: string }) {
   return (
     <ol aria-label={label}>
-      {hits.map((hit) => (
-        <li key={`${hit.kind}:${hit.path}:${hit.title}`}>
-          <span className="ask-site__kind">{KIND_LABEL[hit.kind]}</span>
-          <Link href={hit.path}>{hit.title}</Link>
-          <p>{hit.snippet}</p>
-        </li>
-      ))}
+      {hits.map((hit) => {
+        // The path comes from the API; one that is not a plain site path is shown as text, not linked.
+        const href = safeSitePath(hit.path);
+        return (
+          <li key={`${hit.kind}:${hit.path}:${hit.title}`}>
+            <span className="ask-site__kind">{KIND_LABEL[hit.kind]}</span>
+            {href ? (
+              <Link href={href}>{hit.title}</Link>
+            ) : (
+              <span>{hit.title}</span>
+            )}
+            <p>{hit.snippet}</p>
+          </li>
+        );
+      })}
     </ol>
   );
 }

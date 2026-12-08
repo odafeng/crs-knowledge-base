@@ -70,6 +70,8 @@ describe("recent news ticker builder", () => {
         conclusion: "p1 bottom line",
         url: "/papers/p1/",
         date: "2026-11-21",
+        display_title: null,
+        journal: null,
       },
     };
     const items = buildRecentTicker(
@@ -96,6 +98,8 @@ describe("recent news ticker builder", () => {
         conclusion: "n1 白話摘要",
         url: "/news/n1/",
         date: "2026-11-13",
+        display_title: null,
+        journal: null,
       },
     };
     const items = buildRecentTicker(
@@ -116,6 +120,8 @@ describe("recent news ticker builder", () => {
         conclusion: "ANCHOR technical bottom line",
         url: "/papers/anchor/",
         date: "2026-11-21",
+        display_title: null,
+        journal: null,
       },
     };
     const items = buildRecentTicker(
@@ -126,4 +132,29 @@ describe("recent news ticker builder", () => {
     );
     expect(items.map((i) => i.url)).toEqual(["/news/n1/"]);
   });
+
+  it.each(["//evil.example/", "javascript:alert(1)", "https://evil.example/"])(
+    "leaves out a pick whose url %j is not a plain site path",
+    (url) => {
+      const daily: DailyPick = {
+        date: "2026-11-13",
+        pick: {
+          kind: "news",
+          title: "惡意頭條",
+          conclusion: "不該出現",
+          url,
+          date: "2026-11-13",
+          display_title: null,
+          journal: null,
+        },
+      };
+      const items = buildRecentTicker(
+        [story("n1", "p1", "2026-11-13")],
+        [paper("p1")],
+        [topic],
+        daily,
+      );
+      expect(items.map((i) => i.url)).toEqual(["/news/n1/"]);
+    },
+  );
 });

@@ -22,7 +22,11 @@ Skips are also counted for the daily mail, so a busy pool or a full table cannot
 connection to write with, so the process keeps it in memory and the next recording that gets a connection adds every
 pending count to app.reviewer_auth_skips with the same checkout (FLUSH), and so does the app's shutdown. Each process
 writes only its own row (WRITER), so instances never contend for a row and their counts add up in the job. Counts are
-lost only if the process dies without a graceful shutdown before any later recording got a connection.
+lost only if the process dies without a graceful shutdown before any later recording got a connection. The one row lock
+a flush can meet is the daily job's reset of that row, so the flush runs in a transaction of its own, after the 401's
+has committed, under SET LOCAL lock_timeout: FLUSH_LOCK_TIMEOUT in a request, SHUTDOWN_LOCK_TIMEOUT at shutdown. On a
+lock timeout (or any error) that transaction alone rolls back and the counts stay pending; the 401 stays counted, and
+the setting ends with the transaction, so the pooled connection goes back without it.
 
 The counter table is bounded on write: a new source is tracked only while fewer than MAX_SOURCES are. At the cap, rows
 untouched for a day (the oldest first, at most EVICT_BATCH, rows another recording holds skipped) are evicted to make
@@ -45,7 +49,7 @@ import threading
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString
 from uuid import uuid4
 
 import psycopg
@@ -79,6 +83,9 @@ SKIP_LOG_EVERY = 60.0  # seconds between two log lines counting skipped recordin
 MAX_SOURCES = 1000  # sources tracked at once; beyond this a new source needs a stale row to evict
 EVICT_BATCH = 100  # stale rows evicted at most, when a new source finds the table full
 SHUTDOWN_TIMEOUT = 1.0  # seconds the shutdown waits for a connection to save the pending skip counts
+# How long a flush waits for a row lock (the daily job resetting this row) before it leaves the counts pending.
+FLUSH_LOCK_TIMEOUT = "set local lock_timeout = '10ms'"  # in a request, which is never held up for longer
+SHUTDOWN_LOCK_TIMEOUT = "set local lock_timeout = '1s'"  # at shutdown, no request waiting, its last chance
 REASONS = ("busy_401", "busy_200", "at_cap")
 WRITER = uuid4()  # this process's row in app.reviewer_auth_skips: random, so it says nothing about the host
 CONTEXT = b"guthub/reviewer-401-source/v1"
@@ -115,11 +122,14 @@ BUMP = (
     " returning recent, failures"
 )
 # At the cap: a bounded batch of rows untouched for a day, oldest first, through the updated_at index. Rows another
-# recording has locked are skipped, never waited for.
+# recording has locked are skipped, never waited for. The victims are picked once, in a materialized CTE: as an
+# `in (subquery)`, the planner may run the subquery again for every row of a nested-loop semi join, and each run skips
+# the rows this delete already removed and locks the next batch, so far more than the limit would go.
 EVICT = (
-    "delete from app.reviewer_auth_failures where source_hash in ("
+    "with stale as materialized ("
     " select source_hash from app.reviewer_auth_failures where updated_at < %(cutoff)s"
     " order by updated_at limit %(limit)s for update skip locked)"
+    " delete from app.reviewer_auth_failures as f using stale where f.source_hash = stale.source_hash"
 )
 # Whether MAX_SOURCES are tracked: reads at most that many rows, never the whole table.
 TRACKED = "select count(*) as n from (select 1 from app.reviewer_auth_failures limit %(cap)s) as t"
@@ -232,14 +242,18 @@ _skips = _Skips()
 _recorders = threading.BoundedSemaphore(RECORDERS)
 
 
-def _flush(conn: Conn) -> None:
-    """Add the pending skip counts to this process's row, on a connection a recording already holds. One statement,
-    and none when nothing is pending. On failure the counts stay pending for the next connection."""
+def _flush(conn: Conn, lock_timeout: LiteralString = FLUSH_LOCK_TIMEOUT) -> None:
+    """Add the pending skip counts to this process's row, on a connection a recording already holds, in a transaction
+    of its own that waits at most `lock_timeout` for the row. Nothing when nothing is pending. On failure, a lock
+    timeout included, that transaction rolls back and the counts stay pending for the next connection."""
     pending = _skips.take()
     if not pending:
         return
     try:
-        conn.execute(FLUSH, {"writer": WRITER, **{reason: pending[reason] for reason in REASONS}})
+        # The pool's connections are autocommit, so this is BEGIN ... COMMIT: SET LOCAL ends with it.
+        with conn.transaction():
+            conn.execute(lock_timeout)
+            conn.execute(FLUSH, {"writer": WRITER, **{reason: pending[reason] for reason in REASONS}})
     except Exception as error:
         _skips.restore(pending)
         logger.warning("reviewer 401 skip counts not saved error=%s", type(error).__name__)
@@ -252,7 +266,7 @@ def flush_at_shutdown(pool: "ConnectionPool[Conn] | None") -> None:
         return
     try:
         with pool.connection(timeout=SHUTDOWN_TIMEOUT) as conn:
-            _flush(conn)
+            _flush(conn, SHUTDOWN_LOCK_TIMEOUT)
     except Exception as error:
         logger.warning("reviewer 401 skip counts not saved at shutdown error=%s", type(error).__name__)
 

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -45,6 +46,8 @@ const plain = (overrides: Partial<Pick>) =>
       conclusion: "一兩句的重點。",
       url: "/news/events/nccn-update/",
       date: "2026-12-08",
+      display_title: null,
+      journal: null,
       ...overrides,
     })!,
   );
@@ -75,6 +78,148 @@ describe("HomeLead", () => {
     expect(html).not.toContain("<b>今日頭條</b>");
   });
 
+  const PAPER_TITLE =
+    "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）";
+  const PAPER_CONCLUSION =
+    "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高；但 PFS、OS 三組相近";
+
+  it.each([
+    [
+      "the conclusion's first sentence",
+      null,
+      "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高",
+    ],
+    [
+      "display_title",
+      "一線 panitumumab 轉化手術率最高",
+      "一線 panitumumab 轉化手術率最高",
+    ],
+  ])(
+    "headlines with %s and keeps the English title and journal in small type under the dek",
+    (_, display_title, headline) => {
+      const html = plain({
+        kind: "paper",
+        url: "/papers/panitumumab-oncol-res/",
+        title: PAPER_TITLE,
+        conclusion: PAPER_CONCLUSION,
+        display_title,
+      });
+      expect(html).toMatch(
+        new RegExp(`class="lead__headline"[^>]*><a [^>]*>${headline}</a>`),
+      );
+      // Small title after the dek, with the journal, marked as English.
+      expect(html).toMatch(
+        /<p class="lead__dek">[^<]*<\/p><p class="lead__source" lang="en">[^<]*<\/p>/,
+      );
+      expect(html).toContain(
+        `<p class="lead__source" lang="en">${PAPER_TITLE}</p>`,
+      );
+      expect(html).toContain("Oncol Res 2026");
+      // The dek keeps the whole conclusion, numbers included.
+      expect(html).toContain(`<p class="lead__dek">${PAPER_CONCLUSION}</p>`);
+    },
+  );
+
+  it("headlines with the title, shown once, without display_title or conclusion", () => {
+    const html = plain({ title: PAPER_TITLE, conclusion: "" });
+    expect(html).toMatch(
+      new RegExp(
+        `class="lead__headline"[^>]*><a [^>]*>${PAPER_TITLE.replace(/[()+]/g, "\\$&")}</a>`,
+      ),
+    );
+    expect(html).not.toContain("lead__source");
+  });
+
+  it("renders display_title, title and conclusion as text, not markup", () => {
+    const html = plain({
+      display_title: "<i>短標題</i>",
+      conclusion: "<em>重點</em>",
+    });
+    expect(html).toContain("&lt;i&gt;短標題&lt;/i&gt;");
+    expect(html).toContain("&lt;b&gt;今日頭條&lt;/b&gt;");
+    expect(html).toContain("&lt;em&gt;重點&lt;/em&gt;");
+    expect(html).not.toMatch(/<(i|b|em)>/);
+    const source = readFileSync(
+      new URL("./home-lead.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(source).not.toContain("dangerouslySetInnerHTML");
+  });
+
+  // The headline link: what a reader sees as the big title.
+  const headlineOf = (html: string) =>
+    html.match(/class="lead__headline"[^>]*><a [^>]*>([^<]*)<\/a>/)?.[1];
+
+  it("renders a display_title with <script> as escaped text, not an element", () => {
+    const html = plain({ display_title: "<script>alert(1)</script>" });
+    expect(headlineOf(html)).toBe("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toMatch(/<script/i);
+  });
+
+  it("headlines with the conclusion, not an over-long display_title, as escaped text", () => {
+    const display_title = `<b>${"長".repeat(28)}</b>`;
+    const html = plain({ display_title, conclusion: "<em>重點</em>。其餘" });
+    expect(headlineOf(html)).toBe("&lt;em&gt;重點&lt;/em&gt;");
+    expect(html).not.toContain("長".repeat(28));
+    expect(html).not.toMatch(/<(b|em)>/);
+  });
+
+  it("renders a display_title with zero-width and bidi characters without them", () => {
+    const html = plain({
+      display_title: "\u200b短\u200c標\u200d題\u2060\u202e\u2066\ufeff\u00ad",
+    });
+    expect(headlineOf(html)).toBe("短標題");
+    expect(html).not.toMatch(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/u);
+  });
+
+  it("renders a display_title with a newline or line separator as one line", () => {
+    const html = plain({ display_title: "短\n標\u2028題" });
+    expect(headlineOf(html)).toBe("短 標 題");
+  });
+
+  it("renders a Zalgo display_title with at most 2 combining marks per character", () => {
+    const marks =
+      "\u0301\u0300\u0302\u0303\u0308\u0304\u0306\u0307\u030a\u030b";
+    const html = plain({ display_title: `短${marks}標題\ue000\u0378` });
+    expect(headlineOf(html)).toBe("短\u0301\u0300標題");
+    expect(html).not.toMatch(/\p{Mn}{3}/u);
+    expect(html).not.toMatch(/[\p{Co}\p{Cn}]/u);
+  });
+
+  it("never renders a blank headline for a display_title of only invisible characters", () => {
+    const html = plain({ display_title: "\u200b\u200d\u2060\u202e" });
+    expect(headlineOf(html)).toBe("一兩句的重點");
+  });
+
+  it("clamps the text lead's headline to two lines and dek to three, never the small title", () => {
+    const css = readFileSync(
+      new URL("../styles/layout.css", import.meta.url),
+      "utf8",
+    );
+    const rule = (selector: string) =>
+      css.match(
+        new RegExp(`\n${selector.replace(/\./g, "\\.")} \\{([^}]*)\\}`),
+      )?.[1] ?? "";
+    for (const [selector, lines] of [
+      [".lead__grid--text .lead__headline", 2],
+      [".lead__grid--text .lead__dek", 3],
+    ] as const) {
+      const body = rule(selector);
+      expect(body, selector).toContain("display: -webkit-box;");
+      expect(body, selector).toContain("overflow: hidden;");
+      expect(body, selector).toContain(`-webkit-line-clamp: ${lines};`);
+      expect(body, selector).toContain(`line-clamp: ${lines};`);
+    }
+    expect(rule(".lead__grid--text .lead__headline")).toContain(
+      "text-wrap: balance;",
+    );
+    // The small title carries the journal, which must stay visible on a phone.
+    const source = rule(".lead__source");
+    expect(source).toContain("font-size: var(--text-xs);");
+    expect(source).not.toMatch(/line-clamp|-webkit-box|overflow/);
+  });
+
   it("keeps the figures card for a press release pick", () => {
     const lead = chooseLead([pressRelease], {
       kind: "news",
@@ -82,6 +227,8 @@ describe("HomeLead", () => {
       conclusion: "VERDICT 摘要",
       url: "/news/verdict/",
       date: "2026-12-01",
+      display_title: null,
+      journal: null,
     })!;
     const html = render(lead);
     expect(html).toContain('data-figure-kind="numbers"');

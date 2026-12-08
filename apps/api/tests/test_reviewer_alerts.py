@@ -28,7 +28,9 @@ from guthub_api.reviewer_alerts import (
     EVICT,
     FAIL,
     FLUSH,
+    FLUSH_LOCK_TIMEOUT,
     KEEP_SOURCES,
+    SHUTDOWN_LOCK_TIMEOUT,
     THRESHOLD,
     TRACKED,
     WINDOW,
@@ -63,19 +65,41 @@ class Store:
         self.skips: dict[Any, Counter[str]] = {}
         self.params: list[Any] = []
         self.flush_error: Exception | None = None
+        # begin, commit and rollback, the lock timeout set, and the lock timeout in force at each FLUSH
+        self.events: list[str] = []
 
 
 class FakeConn:
+    """An autocommit connection: transaction() is BEGIN ... COMMIT, and SET LOCAL lasts until it ends (outside one,
+    Postgres only warns and sets nothing)."""
+
     def __init__(self, store: Store) -> None:
         self.store = store
+        self.in_transaction = False
+        self.lock_timeout: str | None = None
 
     @contextmanager
     def transaction(self) -> Generator[None]:
-        yield
+        self.store.events.append("begin")
+        self.in_transaction = True
+        try:
+            yield
+        except BaseException:
+            self.store.events.append("rollback")
+            raise
+        else:
+            self.store.events.append("commit")
+        finally:
+            self.in_transaction, self.lock_timeout = False, None
 
     def execute(self, statement: str, params: Any = None) -> "FakeCursor":
         self.store.params.append(params)
         sources = self.store.sources
+        if statement.startswith("set local lock_timeout"):
+            if self.in_transaction:
+                self.lock_timeout = statement.split("'")[1]
+                self.store.events.append(f"lock_timeout={self.lock_timeout}")
+            return FakeCursor(None)
         if statement == BUMP:
             if params["source"] not in sources:
                 return FakeCursor(None)
@@ -95,6 +119,7 @@ class FakeConn:
             self.store.alerts[key] = max(self.store.alerts.get(key, 0), params["failures"])
             return FakeCursor({"inserted": inserted})
         if statement == FLUSH:
+            self.store.events.append(f"flush lock_timeout={self.lock_timeout}")
             if self.store.flush_error is not None:
                 raise self.store.flush_error
             counts = self.store.skips.setdefault(params["writer"], Counter())
@@ -132,6 +157,7 @@ class FakePool:
         self.waiting = waiting
         self.used = 0
         self.timeouts: list[float | None] = []
+        self.conns: list[FakeConn] = []
 
     def get_stats(self) -> dict[str, int]:
         return {"pool_available": self.available, "requests_waiting": self.waiting}
@@ -142,7 +168,8 @@ class FakePool:
         self.timeouts.append(timeout)
         if self.error is not None:
             raise self.error
-        yield FakeConn(self.store)
+        self.conns.append(FakeConn(self.store))
+        yield self.conns[-1]
 
     def close(self) -> None:
         pass
@@ -613,6 +640,58 @@ def test_a_failed_flush_keeps_the_counts_for_the_next_connection(caplog: pytest.
     assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=1, busy_200=0, at_cap=0)}
 
 
+def test_the_flush_is_its_own_transaction_after_the_401s_with_a_10ms_lock_timeout() -> None:
+    assert FLUSH_LOCK_TIMEOUT == "set local lock_timeout = '10ms'"
+    pool = FakePool(available=0)
+    client = make_client(pool)
+    guess(client)
+    pool.available = 1
+    assert guess(client) == 401
+    # The 401 commits first; the flush, with the timeout set inside it, commits on its own.
+    assert pool.store.events == ["begin", "commit", "begin", "lock_timeout=10ms", "flush lock_timeout=10ms", "commit"]
+    [conn] = pool.conns
+    assert conn.lock_timeout is None  # back to the pool without it
+
+
+def test_a_flush_lock_timeout_keeps_the_counts_pending_and_the_401_counted(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    pool = FakePool(available=0)
+    client = make_client(pool)
+    guess(client)
+    pool.available = 1
+    pool.store.flush_error = psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+    assert guess(client) == 401
+    assert pool.store.events == ["begin", "commit", "begin", "lock_timeout=10ms", "flush lock_timeout=10ms", "rollback"]
+    [(_, failures)] = pool.store.sources.values()
+    assert failures == 1  # the 401's transaction committed before the flush began
+    assert pool.store.skips == {}
+    assert reviewer_alerts._skips.pending == Counter(busy_401=1)
+    assert "reviewer 401 skip counts not saved error=LockNotAvailable" in lines(caplog)
+    assert pool.conns[-1].lock_timeout is None
+    pool.store.flush_error = None
+    guess(client)
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=1, busy_200=0, at_cap=0)}
+
+
+def test_the_shutdown_flush_waits_up_to_1s_for_the_row_and_keeps_the_counts_on_a_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert SHUTDOWN_LOCK_TIMEOUT == "set local lock_timeout = '1s'"
+    caplog.set_level(logging.DEBUG)
+    pool = FakePool()
+    pool.store.flush_error = psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+    reviewer_alerts._skips.add("busy_401")
+    reviewer_alerts.flush_at_shutdown(cast("Any", pool))  # never raises
+    assert pool.store.events == ["begin", "lock_timeout=1s", "flush lock_timeout=1s", "rollback"]
+    assert reviewer_alerts._skips.pending == Counter(busy_401=1)
+    assert "reviewer 401 skip counts not saved error=LockNotAvailable" in lines(caplog)
+    pool.store.flush_error = None
+    reviewer_alerts.flush_at_shutdown(cast("Any", pool))
+    assert pool.store.events[-3:] == ["lock_timeout=1s", "flush lock_timeout=1s", "commit"]
+    assert pool.store.skips == {reviewer_alerts.WRITER: Counter(busy_401=1, busy_200=0, at_cap=0)}
+    assert not reviewer_alerts._skips.pending
+
+
 def test_instances_write_their_own_rows_and_the_counts_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = FakePool()
     client = make_client(pool)
@@ -730,6 +809,7 @@ def test_the_morning_job_mails_reviewer_alerts_and_fails_when_they_fail(
     monkeypatch.setattr(maintenance, "send_digests", lambda *a: {"status": "sent"})
     monkeypatch.setattr(maintenance, "send_feedback_digest", lambda *a: {"status": "nothing"})
     monkeypatch.setattr(maintenance, "send_newsroom_alerts", lambda *a: {"status": "nothing"})
+    monkeypatch.setattr(maintenance, "send_source_health_alerts", lambda *a: {"status": "nothing"})
     monkeypatch.setattr(
         maintenance, "send_reviewer_alerts", lambda url, key: calls.append((url, key)) or {"status": reviewer}
     )

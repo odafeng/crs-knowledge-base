@@ -33,6 +33,9 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from display_title import SCHEMA as DISPLAY_TITLE_SCHEMA  # noqa: E402
+from display_title import event_text, generate  # noqa: E402
+from display_title import store as store_display_title  # noqa: E402
 from newsroom.duplicates import DuplicateHit, candidate_story_key, check_before_publish  # noqa: E402
 from newsroom.editorial import (  # noqa: E402
     MAX_DAILY_CANDIDATES,
@@ -417,6 +420,39 @@ def store_event(
     return event_id
 
 
+DISPLAY_TITLE_TOOL: dict[str, Any] = {"name": "submit_display_title", "input_schema": DISPLAY_TITLE_SCHEMA}
+
+
+def write_display_title(
+    conn: Any, title_caller: ModelCaller, event_id: str, draft: dict[str, Any], verified_text: str
+) -> tuple[bool, float]:
+    """A short headline title for a stored event (ADR-0051), checked against the draft and the re-fetched source text
+    before it is stored. Returns (stored, cost). Never raises: the event is stored and published either way, and the
+    page falls back to the headline."""
+    spent = {"usd": 0.0}
+
+    def call(prompt: str) -> str:
+        raw, cost = title_caller(prompt, DISPLAY_TITLE_TOOL)
+        spent["usd"] += max(0.0, cost)
+        return str(raw.get("display_title") or "")
+
+    quotes = "\n".join(str(c.get("evidence_quote") or "") for c in draft.get("claims") or [])
+    item, sources = event_text({**draft, "quotes": quotes}, verified_text)
+    title, _ = generate(call, item, sources)
+    if title is None:
+        return False, spent["usd"]
+    try:
+        with conn.transaction():  # a savepoint when the caller holds a transaction, so a refusal cannot abort it
+            # The draft is revision 1 (store_event); if the event was revised meanwhile, its title is not written.
+            revision = conn.execute(
+                "select id from app.news_revisions where event_id = %s and revision_number = 1", (event_id,)
+            ).fetchone()
+            stored = revision is not None and store_display_title(conn, "event", event_id, title, revision[0])
+    except Exception:
+        stored = False
+    return stored, spent["usd"]
+
+
 def mark_candidate(conn: Any, dedup_key: str, status: str, reason: str | None, route: str | None = None) -> None:
     """Close a candidate. `route` says which check stopped it; only those rows are listed on /admin/newsroom/
     (ADR-0048). A candidate closed for being baseline or not selected has none."""
@@ -451,8 +487,10 @@ def draft_and_gate(
     flags: NewsroomFlags,
     registry: TaxonomyRegistry,
     revalidate_fn: Callable[[], Any] | None = None,
+    title_caller: ModelCaller | None = None,
 ) -> dict[str, Any]:
-    """Draft new candidates within budget, gate each draft, store passing events and publish them if allowed."""
+    """Draft new candidates within budget, gate each draft, store passing events and publish them if allowed.
+    With `title_caller`, each stored event also gets a checked display title before it is published (ADR-0051)."""
     budget = budget_for_today(conn, today)
     candidates = load_new_candidates(conn, MAX_DAILY_CANDIDATES * 3)
     for cand in candidates:
@@ -530,6 +568,11 @@ def draft_and_gate(
             )
             continue
         event_id = store_event(conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name)
+        titled = False
+        if title_caller is not None:
+            # Before publishing, so the page the publish revalidates already has it.
+            titled, title_cost = write_display_title(conn, title_caller, event_id, result.draft, verified_text)
+            cost += title_cost
         published = False
         if gate.route == "allow_auto_candidate":
             apply_review_action(
@@ -546,7 +589,7 @@ def draft_and_gate(
         counts["published" if published else "stored_draft"] = (
             counts.get("published" if published else "stored_draft", 0) + 1
         )
-        events.append({"id": event_id, "risk_tier": gate.risk_tier, "published": published})
+        events.append({"id": event_id, "risk_tier": gate.risk_tier, "published": published, "display_title": titled})
 
     if report.status != "budget_stopped":
         # Verified but not picked by the ranking (not colorectal, or past the per-run caps): close them, so they are
@@ -717,6 +760,7 @@ def run(
     revalidate_fn: Callable[[], Any] | None = None,
     registry: TaxonomyRegistry | None = None,
     collect: Collector | None = None,
+    title_caller: Callable[[], ModelCaller] | None = None,
 ) -> dict[str, Any]:
     """Run every enabled stage, then store and print one numbers-only summary, also when a stage raised."""
     out: dict[str, Any] = {
@@ -737,6 +781,7 @@ def run(
             revalidate_fn=revalidate_fn,
             registry=registry,
             collect=collect,
+            title_caller=title_caller,
         )
     except BaseException:
         _emit_summary(conn, run_summary(out, "failed"))
@@ -759,6 +804,7 @@ def _run(
     revalidate_fn: Callable[[], Any] | None,
     registry: TaxonomyRegistry | None,
     collect: Collector | None,
+    title_caller: Callable[[], ModelCaller] | None = None,
 ) -> dict[str, Any]:
     reg = registry or load_registry()
     if not flags.collect_enabled:
@@ -802,6 +848,18 @@ def _run(
         spent["drafts"] += 1
         return result, cost
 
+    titles: ModelCaller | None = None
+    if title_caller is not None:
+        raw_title_caller = title_caller()
+
+        def charged_title_caller(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
+            # Charged to the budget like a draft, but not a draft: the daily draft cap counts events, not titles.
+            result, cost = raw_title_caller(prompt, schema)
+            spent["usd"] += max(0.0, cost)
+            return result, cost
+
+        titles = charged_title_caller
+
     try:
         draft_summary = draft_and_gate(
             conn,
@@ -812,6 +870,7 @@ def _run(
             flags=flags,
             registry=reg,
             revalidate_fn=revalidate_fn,
+            title_caller=titles,
         )
     except Exception as exc:
         record_run(
@@ -870,6 +929,7 @@ def main() -> int:
             model_caller=anthropic_caller,
             revalidate_fn=revalidate,
             collect=collect_sources,
+            title_caller=lambda: anthropic_caller()[0],
         )
     # run() printed the one numbers-only summary line. Titles, URLs and gate reasons stay in app.news_runs and on
     # /admin/newsroom/, never in the log (ADR-0048).

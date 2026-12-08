@@ -1942,13 +1942,18 @@ export interface components {
             pick: null | {
                 /** @enum {string} */
                 kind: "regulatory" | "news" | "paper";
+                /** @description The entry's original title; always present, also when display_title is set. */
                 title: string;
                 /** @description An entry's existing bottom line. */
                 conclusion: string;
-                /** @description Path on the site. */
+                /** @description Path on the site; the web client's SITE_PATH check (apps/web/src/lib/safe-href.ts) uses the same pattern. */
                 url: string;
                 /** Format: date */
                 date: string;
+                /** @description Short Traditional Chinese reader-facing title (ADR-0051), stored only after a deterministic rule check (numbers in the source, no unsupported recommendation wording, no n=, no year, no journal, at most 30 characters, contains Chinese). Null when none passed; show `title` instead. */
+                display_title: string | null;
+                /** @description The paper's journal; for a legacy news story its paper's journal; for a Newsroom event its first source's publisher, or null. */
+                journal: string | null;
             };
         };
         DailyBrief: {
