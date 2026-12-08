@@ -565,16 +565,43 @@ def parse_regulatory_watch_findings(findings: list[Any]) -> list[CandidateEvent]
     return events
 
 
+_FDA_HOST = "www.fda.gov"
+
+
+def _https_fda_link(link: str) -> str | None:
+    """Return an https link for an FDA feed item, or None to drop the item.
+
+    Both FDA feeds list every item as http://www.fda.gov/... (#452), so plain http is upgraded, but only for exactly
+    that host with no userinfo and the default port. Any other http link is dropped; https links pass unchanged.
+    """
+    if link.startswith("https://"):
+        return link
+    try:
+        parts = urllib.parse.urlsplit(link)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme != "http"
+        or parts.hostname != _FDA_HOST
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 80)
+    ):
+        return None
+    return urllib.parse.urlunsplit(("https", _FDA_HOST, parts.path, parts.query, ""))
+
+
 def parse_fda_oncology_feed(xml_bytes: bytes) -> list[CandidateEvent]:
     """Parse FDA Drug/Oncology RSS feed, keeping strictly colorectal/rectal/anal cancer approvals."""
     root = ET.fromstring(xml_bytes)
     events: list[CandidateEvent] = []
     for item in root.findall(".//item"):
         title = _strip_html(item.findtext("title") or "")
-        link = (item.findtext("link") or "").strip()
+        link = _https_fda_link((item.findtext("link") or "").strip())
         desc = _strip_html(item.findtext("description") or "")
         pub_date = _parse_iso_date(item.findtext("pubDate"))
-        if not title or not link.startswith("https://"):
+        if not title or link is None:
             continue
         if not _CRC_RE.search(f"{title} {desc}"):
             continue
