@@ -210,7 +210,7 @@ U+17B4 and U+17B5 (the Khmer inherent vowels) and U+034F (the combining grapheme
 ### Display width 22 and 30 code points
 The length limit now lives in the backend only, which both generates and checks the title. A title must pass both of these limits:
 - at most 30 code points, the same count as the column's `char_length` check;
-- display width at most 22, which is two lines of the headline on a phone. `width()` applies NFKC and drops the characters the hidden and blank rules refuse. It then counts Mn and Cf as 0, a character whose `unicodedata.east_asian_width` is W or F (CJK, full-width forms, most emoji) as 1, and anything else as 0.5. There is no hand-kept table. A full-width colon is ASCII after NFKC and counts 0.5. An emoji that Unicode marks as narrow, such as ❤ (U+2764), also counts 0.5.
+- display width at most 22, which is two lines of the headline on a phone. `width()` drops the characters the hidden and blank rules refuse and measures every other character as written; it does not apply NFKC to the title first. A character counts 0 if it is Mn or Cf, 1 if its `unicodedata.east_asian_width` is W or F (CJK, full-width forms, most emoji), and 0.5 otherwise. NFKC is used only as an upper bound: when a character's NFKC expansion adds up to more, that sum is used, so ™ (TM) counts 1 and ㈱ ((株)) counts 2. There is no hand-kept table. A full-width colon, comma or parenthesis counts 1, and so does a full-width letter. An emoji that Unicode marks as narrow, such as ❤ (U+2764), counts 0.5 on its own. Followed by U+FE0F, as an emoji presentation sequence (❤️), the pair counts 1. (Changed in the PR #450 review; see the addendum below. Before that, `width()` applied NFKC first and a full-width colon counted 0.5.)
 
 `problems()` checks the two limits first. A title over either one is refused for that alone, before any other rule reads it, so an overlong candidate never reaches the patterns. The quantifiers in the fraction pattern are capped at 20 as well. This replaces rule (f) of the Decision.
 
@@ -222,6 +222,31 @@ A title over either limit is not cut and gets no "…":
 A rewrite refused for a different rule still leaves the title null; the original title stands in only for a length failure. An original title that is stored counts as a title: it is in `written` and not in `no_valid_short_title`.
 
 Trade-offs. Running the whole check on the original title, not only the two limits, means a paper's "regimen（journal year）" is never stored, because it has a year. The page shows that same title when the column is null, so nothing visible is lost, and the column keeps holding only checked titles. An English candidate narrow enough for width 22 but over 30 code points takes the same path and is never written. The width counts what Unicode says, not what a given phone font draws, so a title of width 22 can still wrap onto a third line on some devices.
+
+## Addendum (2026-12-08, PR #450 review): width per character, mixed-unit quantities
+
+### Display width per original character
+Quincy found that applying NFKC before counting made full-width punctuation 0.5 wide. A title of 21 CJK characters and two full-width commas measured 22 and passed, though it takes 23 on the page. `width()` now measures each character as written, as described in the display width section above. The change can only raise a width, never lower it. The two limits, the single rewrite, the fallback to the original title and the null when that fails are unchanged.
+
+### Mixed-unit quantities (Codex P2)
+An Arabic number before 萬 or 億 was expanded on its own, and the digits after it were left in place. 1萬2000 became 10000 followed by 2000, which reads as 100002000. A title with that invented number passed against a source that said 1萬2000, while the correct 12000 was refused. Now an Arabic number before 萬 or 億 is read together with any digits and numeral characters that follow it with nothing in between.
+
+Read:
+- after 萬, a section of four digits, or digits with 千, 百 and 十 in that order: 1萬2000 and 1萬2千 are 12000, 1萬0500 is 10500, 3萬5千 is 35000, 1萬5千5百 is 15500;
+- after 億, a count of 萬 written as one to four digits or with 千, 百 and 十, then optionally a section as above: 1億2000萬 and 1億2千萬 are 120000000, 1億200萬 is 102000000, 1億2000萬3000 is 120003000.
+
+3萬, 1.2萬, 2億 and 一萬二千 read as they did before.
+
+Not read:
+- a section of fewer than four digits with no unit after 萬. Speech uses 1萬2 and 3萬5 for 12000 and 35000, so 1萬200 is not read as 10200 either;
+- a decimal followed by more digits (1.2萬3000);
+- digits after 億 with no 萬 (1億2000);
+- units out of order or repeated (2000萬1億, 1萬2萬);
+- Arabic digits mixed with Chinese numerals (1萬二千).
+
+The value of such a quantity is not guessed. In a title it is refused as "numbers not in the source", even when the source writes it the same way. In the source it supplies no number.
+
+Trade-offs. A title that copies an unread quantity word for word from its source is refused, so the page shows the original title. A Chinese number before 億 followed by more (二十億五千萬) is not read either: the conversion makes it 20億 followed by 50000000. A space between 萬 and the digits (1萬 2000) still makes two numbers, 10000 and 2000. Each has to be in the source, so the space cannot produce an invented number. An Arabic digit right before 千 or 百 with no 萬 (2千人) is outside this change and is still read as 2 followed by 1000. That gap is open.
 
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049

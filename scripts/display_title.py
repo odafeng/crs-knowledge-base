@@ -115,7 +115,15 @@ _GAP_DOTS = frozenset("·・‧")
 _ROMAN = re.compile("([Ⅰ-Ⅻⅰ-ⅻ])")
 _ZH_SPACED = re.compile(rf"(?<=[{_ZH_NUMERAL}])\s+(?=[{_ZH_NUMERAL}點点成])")
 _TENTHS = re.compile(r"(?<![\d.])([1-9])成")  # "2成" is 20%
-_ARABIC_LARGE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*([萬万億亿])")  # "3萬" is 30000, "1.2億" 120000000
+# An Arabic number before 萬 or 億 ("3萬" is 30000, "1.2億" 120000000) and whatever numbers and numeral characters
+# follow it with nothing between: "1萬2000" is one quantity, never 10000 followed by 2000.
+_ARABIC_LARGE = re.compile(rf"(?<![\d.])(\d+(?:\.\d+)?)\s*([萬万億亿])((?:\d+(?:\.\d+)?|[{_ZH_NUMERAL}億亿])*)")
+# What may follow it: under 億 a count of 萬 and then a section below 萬; under 萬 a section below 萬. A section is
+# four digits ("2000", "0500") or digits with 千, 百 and 十 in that order ("2千", "5千3百"); a count of 萬 may also be
+# fewer digits ("1億200萬"). A shorter section alone ("1萬2", "1萬200") is not read: spoken, "1萬2" is 12000.
+_SMALL = r"(?=[1-9][千百十])(?:[1-9]千)?(?:[1-9]百)?(?:[1-9]十)?"
+_AFTER_YI = re.compile(rf"(\d{{1,4}}|{_SMALL})[萬万](\d{{4}}|{_SMALL})?")
+_AFTER_WAN = re.compile(rf"\d{{4}}|{_SMALL}")
 # A share with no number in it. Allowed only when the source has the same wording; a lone 半 ("半年") is not one.
 _VAGUE = ("一半", "過半", "过半", "近半")
 _FRACTION = re.compile(rf"[\d{_ZH_NUMERAL}]{{1,20}}分之[\d{_ZH_NUMERAL}]{{1,20}}")  # 三分之一; 百分之… is a percentage
@@ -125,7 +133,10 @@ SCHEMA = {
     "properties": {
         "display_title": {
             "type": "string",
-            "description": "顯示寬度 22 以內（中文字算 1，英文字母、數字與空白算 0.5）、最多 30 字的繁體中文標題",
+            "description": (
+                "顯示寬度 22 以內（中文字、全形符號與 emoji 算 1，英文字母、數字、半形符號與空白算 0.5）、"
+                "最多 30 字的繁體中文標題"
+            ),
         }
     },
     "required": ["display_title"],
@@ -227,19 +238,45 @@ def _zh_value(run: str) -> int:
     return total + section + digit
 
 
-def _large(m: re.Match[str]) -> str:
-    """1.2萬 -> 12000: the decimal point moved by 4 (萬) or 8 (億) places, as text so any length is exact."""
-    whole, _, fraction = m.group(1).partition(".")
-    places = 8 if m.group(2) in "億亿" else 4
+def _section(part: str) -> str:
+    """A section below 萬 as four digits: "2000" or "2千" -> "2000", "5千3百" -> "5300", "200" -> "0200"."""
+    if part.isdecimal():
+        return part.zfill(4)
+    digits = {unit: d for d, unit in re.findall(r"([1-9])([千百十])", part)}
+    return "".join(digits.get(unit, "0") for unit in "千百十") + "0"
+
+
+def _large(m: re.Match[str]) -> str | None:
+    """1.2萬 -> 12000: the decimal point moved by 4 (萬) or 8 (億) places, as text so any length is exact. With what
+    follows it, 1萬2000 -> 12000, 1萬2千 -> 12000, 1億2000萬 -> 120000000. None for what follows it that is not read
+    (_AFTER_YI, _AFTER_WAN), or that follows a decimal (1.2萬3000)."""
+    number, unit, rest = m.groups()
+    whole, _, fraction = number.partition(".")
+    places = 8 if unit in "億亿" else 4
+    if rest:
+        tail = (_AFTER_YI if places == 8 else _AFTER_WAN).fullmatch(rest)
+        if fraction or not tail:
+            return None
+        sections = _section(rest) if places == 4 else _section(tail[1]) + _section(tail[2] or "0")
+        return (whole + sections).lstrip("0") or "0"
     fraction = fraction.ljust(places, "0")
     rest = fraction[places:].rstrip("0")
     return ((whole + fraction[:places]).lstrip("0") or "0") + ("." + rest if rest else "")
 
 
-def _arabic(text: str) -> str:
+def _arabic(text: str, unread: list[str] | None = None) -> str:
     """Chinese numerals as Arabic ones (四十三 -> 43, 百分之四十三 -> 43%, 三點五 -> 3.5), "兩成"/"2成" as 20 and
-    "3萬" as 30000, so a number is compared by value whichever way the candidate or the source writes it."""
-    text = _ARABIC_LARGE.sub(_large, _ZH_SPACED.sub("", _close_gaps(text)))  # before 萬 alone can be read as 10000
+    "3萬" as 30000, so a number is compared by value whichever way the candidate or the source writes it. A quantity
+    with 萬 or 億 that is not read (_large()) becomes "#" and gives no number; it is added to `unread`."""
+
+    def large(m: re.Match[str]) -> str:
+        if (value := _large(m)) is not None:
+            return value
+        if unread is not None:
+            unread.append(m.group())
+        return "#"
+
+    text = _ARABIC_LARGE.sub(large, _ZH_SPACED.sub("", _close_gaps(text)))  # before 萬 alone can be read as 10000
     text = _NOT_NUMBERS.sub(lambda m: "#" * len(m.group()), text)
 
     def number(m: re.Match[str]) -> str:
@@ -250,7 +287,7 @@ def _arabic(text: str) -> str:
         return value + ("%" if percent else "")
 
     # 億 after a converted run ("二十億" -> "20億") is multiplied out too, as it is after an Arabic number.
-    return _ARABIC_LARGE.sub(_large, _TENTHS.sub(r"\g<1>0", _ZH_NUMBER.sub(number, text)))
+    return _ARABIC_LARGE.sub(large, _TENTHS.sub(r"\g<1>0", _ZH_NUMBER.sub(number, text)))
 
 
 def _numeral_text(text: str) -> str:
@@ -283,16 +320,25 @@ def _quantities(text: str) -> list[str]:
     return found
 
 
+def _east_asian(c: str) -> float:
+    """A combining mark (Mn) or format character (Cf) is 0, an East Asian wide or full-width character 1, any other
+    0.5."""
+    if unicodedata.category(c) in ("Mn", "Cf"):
+        return 0
+    return 1 if unicodedata.east_asian_width(c) in ("W", "F") else 0.5
+
+
 def width(text: str) -> float:
-    """Display width on the page, as the length limit counts it: after NFKC, without hidden and blank characters,
-    a combining mark (Mn) or format character (Cf) is 0, an East Asian wide or full-width character (CJK, emoji) is
-    1 and any other character 0.5."""
+    """Display width on the page, as the length limit counts it, per original character without hidden and blank
+    characters: _east_asian() of the character, or of its NFKC expansion if that is wider ("™" is "TM", 1; "㈱" is
+    "(株)", 2). A full-width colon or letter is 1. An emoji presentation sequence, a character followed by U+FE0F,
+    is 1 in all: "❤" alone is 0.5, "❤️" is 1."""
     total = 0.0
-    for c in unicodedata.normalize("NFKC", text):
-        category = unicodedata.category(c)
-        if category in _HIDDEN or c in _HIDDEN_CHARS or c in _BLANK or category == "Mn":
+    for i, c in enumerate(text):
+        if unicodedata.category(c) in _HIDDEN or c in _HIDDEN_CHARS or c in _BLANK:
             continue
-        total += 1 if unicodedata.east_asian_width(c) in ("W", "F") else 0.5
+        wide = max(_east_asian(c), sum(_east_asian(x) for x in unicodedata.normalize("NFKC", c)))
+        total += max(wide, 1) if wide and text.startswith("️", i + 1) else wide
     return total
 
 
@@ -381,7 +427,8 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
     folded, source_folded = _fold(text), _fold(sources)
     if unsafe := [mark for mark in _UNSAFE if mark in folded]:
         found.append(f"markup or a link: {' '.join(unsafe)}")
-    counted, source_counted = _arabic(folded), _arabic(source_folded)
+    unread: list[str] = []  # a quantity with 萬 or 億 that is not read is refused whatever the source says
+    counted, source_counted = _arabic(folded, unread), _arabic(source_folded)
     if _N_EQUALS.search(counted):
         found.append("contains n=")
     if _CASE_COUNT.search(_tight(counted)):
@@ -404,7 +451,7 @@ def problems(title: str | None, sources: str, journal: str | None = None) -> lis
     if vague:
         found.append(f"a share not in the source: {', '.join(vague)}")
     allowed = numbers(source_counted) | spelled(source_counted)
-    if missing := sorted(numbers(counted) - allowed):
+    if missing := sorted((numbers(counted) - allowed) | set(unread)):
         found.append(f"numbers not in the source: {', '.join(missing)}")
     # The sources are read for quantities only when the title has one: a long source is scanned character by character.
     if quantities := _quantities(_numeral_text(text)):

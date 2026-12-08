@@ -6,6 +6,7 @@ rolled-back transaction.
 """
 
 import os
+import unicodedata
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -146,10 +147,10 @@ def test_thirty_characters_and_display_width_22_are_the_limits() -> None:
     assert problems("肝" * 22, "") == []
     assert problems("肝" * 23, "") == ["display width 23, more than 22"]
     assert problems("肝" * 30, "") == ["display width 30, more than 22"]
-    assert len(GOOD) == 30 and display_title.width(GOOD) == 21.5 and problems(GOOD, paper_text(PAPER)[1]) == []
+    assert len(GOOD) == 30 and display_title.width(GOOD) == 22 and problems(GOOD, paper_text(PAPER)[1]) == []
     assert problems(GOOD + "。", paper_text(PAPER)[1]) == [
         "31 characters, more than 30",
-        "display width 22.5, more than 22",
+        "display width 23, more than 22",
     ]
 
 
@@ -397,6 +398,90 @@ def test_words_made_of_numerals_still_pass_with_an_empty_source(title: str) -> N
 )
 def test_arabic_numbers_with_wan_or_yi_compare_by_value(title: str, sources: str, found: list[str]) -> None:
     assert problems(title, sources) == found
+
+
+# --- PR #450 review (Codex P2): a mixed-unit quantity is one number, never the expansion joined to the digits after it
+
+
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [
+        ("1萬2000", "12000"),
+        ("1萬2千", "12000"),
+        ("3萬5千", "35000"),
+        ("1萬5千5百", "15500"),
+        ("1萬0500", "10500"),
+        ("12萬3456", "123456"),
+        ("1億2000萬", "120000000"),
+        ("1億2千萬", "120000000"),
+        ("1億200萬", "102000000"),
+        ("1億2000萬3000", "120003000"),
+        ("3萬", "30000"),
+        ("1.2萬", "12000"),
+        ("2億", "200000000"),
+        ("一萬二千", "12000"),
+    ],
+)
+def test_a_mixed_unit_quantity_is_read_as_one_number(written: str, value: str) -> None:
+    assert display_title._arabic(written) == value
+
+
+@pytest.mark.parametrize(
+    ("title", "sources"),
+    [
+        ("肝轉移12000人", "共1萬2000人"),
+        ("肝轉移1萬2000人", "共12000人"),
+        ("肝轉移1萬2千人", "共12000人"),
+        ("肝轉移1萬2000人", "共一萬二千人"),
+        ("肝轉移35000人", "共3萬5千人"),
+        ("醫療支出120000000元", "共1億2000萬元"),
+        ("醫療支出1億2千萬元", "120000000"),
+        ("肝轉移3萬人", "30000 patients"),
+        ("肝轉移30000人", "共3萬人"),
+        ("肝轉移1.2萬人", "12000 patients"),
+        ("肝轉移12000人", "共1.2萬人"),
+        ("醫療支出2億元", "200000000"),
+        ("醫療支出200000000元", "共2億元"),
+    ],
+)
+def test_a_mixed_unit_quantity_matches_its_value_either_way(title: str, sources: str) -> None:
+    assert problems(title, sources) == []
+
+
+@pytest.mark.parametrize(
+    ("title", "sources", "joined"),
+    [
+        ("肝轉移100002000人", "共1萬2000人", "100002000"),
+        ("肝轉移1000021000人", "共1萬2千人", "1000021000"),
+        ("醫療支出10000000020000000元", "共1億2000萬元", "10000000020000000"),
+    ],
+)
+def test_an_expansion_joined_to_the_digits_after_it_is_refused(title: str, sources: str, joined: str) -> None:
+    assert problems(title, sources) == [f"numbers not in the source: {joined}"]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "1萬2",  # spoken for 12000, or 10002
+        "3萬5",
+        "1萬200",  # 10200, or 12000 with the zeros dropped
+        "1.2萬3000",  # a decimal before the rest
+        "1億2000",  # no 萬 under 億
+        "2000萬1億",  # units in the wrong order
+        "1萬2萬",
+        "1萬二千",  # Arabic and Chinese numerals in one quantity
+    ],
+)
+def test_a_mixed_unit_quantity_that_is_not_read_is_refused_and_never_joined(written: str) -> None:
+    assert display_title._arabic(written) == "#"  # no number at all, so nothing joined
+    # Refused even when the source writes it the same way: it is not guessed.
+    assert problems(f"肝轉移{written}人", f"共{written}人") == [f"numbers not in the source: {written}"]
+
+
+def test_a_source_quantity_that_is_not_read_allows_no_number() -> None:
+    assert problems("肝轉移100002人", "共1萬2人") == ["numbers not in the source: 100002"]  # what joining made
+    assert problems("肝轉移12000人", "共1萬2人") == ["numbers not in the source: 12000"]  # not guessed either
 
 
 # --- #447 review item 5: shares and counts with no number in them ---------------------------------------------------
@@ -1261,8 +1346,8 @@ def test_a_share_is_at_most_twenty_numerals_on_either_side() -> None:
 
 # --- display width 22 and 30 code points; one rewrite, then the original title, never a cut -----------------------------
 
-MIXED_22 = "術後 PPOI：alvimopan 未縮短住院天數與再入院率"  # 30 code points, display width 22
-TOO_WIDE = "PPOI 預防：alvimopan 縮短住院天數未達顯著差異之外"  # 32 code points, display width 24
+MIXED_22 = "術後 PPOI：alvimopan 未縮短住院天數/再入院率"  # 30 code points, display width 22
+TOO_WIDE = "PPOI 預防：alvimopan 縮短住院天數未達顯著差異之外"  # 32 code points, display width 24.5
 SHORT = "PPOI：術後腸麻痺預防"
 ENGLISH = "Alvimopan shortens postoperative ileus"  # display width 19, but 38 code points
 
@@ -1271,12 +1356,28 @@ def test_display_width_counts_wide_characters_and_emoji_as_one_and_others_as_hal
     width = display_title.width
     assert width("肝" * 22) == 22
     assert width(MIXED_22) == 22 and len(MIXED_22) == 30
-    assert width(SHORT) == 9.5  # PPOI 2, the full-width colon 0.5 after NFKC, seven CJK 7
+    assert width(SHORT) == 10  # PPOI 2, the full-width colon 1 as written, seven CJK 7
     assert width("肝轉移🎯轉化手術") == 8  # the emoji is East Asian wide
     assert width("肝️") == 1 and width("é") == 0.5  # combining marks are 0
-    assert width("ｏｐｔ") == 1.5  # full-width letters are ASCII after NFKC
+    assert width("ｏｐｔ") == 3  # full-width letters are 1 each as written, though NFKC makes them ASCII
     assert width("肝​\n轉") == 2  # hidden characters are not counted (and are refused anyway)
     assert width(ENGLISH) == 19 and len(ENGLISH) == 38
+
+
+def test_display_width_counts_each_character_as_written() -> None:
+    """PR #450 review: full-width punctuation is 1 as written, not 0.5 after NFKC."""
+    width = display_title.width
+    assert width("，") == 1 and width("：") == 1 and width("（") == 1 and width("）") == 1
+    assert width("❤️") == 1 and width("❤") == 0.5  # U+2764 U+FE0F, an emoji presentation sequence, is 1 in all
+    assert width("肝❤️轉") == 3
+    assert width("™") == 1 and width("㈱") == 2  # the NFKC expansion when it is wider: TM, (株)
+
+
+def test_a_title_narrow_only_after_nfkc_is_refused() -> None:
+    title = "肝轉移切除後輔助化療，無病存活較長，總存活相近"  # 21 CJK characters and two full-width commas
+    as_nfkc = sum(display_title._east_asian(c) for c in unicodedata.normalize("NFKC", title))
+    assert len(title) == 23 and as_nfkc == 22 and display_title.width(title) == 23
+    assert problems(title, "") == ["display width 23, more than 22"]
 
 
 def test_a_title_of_display_width_22_passes() -> None:
@@ -1300,7 +1401,7 @@ def test_a_rewrite_still_too_long_falls_back_to_the_original_title() -> None:
     assert len(calls) == 2  # no third call
     # An original that is too long as well: nothing, never a cut title.
     title, found = generate(scripted(TOO_WIDE, TOO_WIDE, calls=[]), "item", "", original=TOO_WIDE)
-    assert title is None and found == ["32 characters, more than 30", "display width 24, more than 22"]
+    assert title is None and found == ["32 characters, more than 30", "display width 24.5, more than 22"]
     # The original must pass the other rules too.
     assert generate(scripted(TOO_WIDE, TOO_WIDE, calls=[]), "item", "", original="2026 年 PPOI：術後腸麻痺")[0] is None
     # A rewrite refused for another rule is not replaced by the original.
@@ -1347,7 +1448,7 @@ def test_the_newsroom_hook_falls_back_to_the_event_headline() -> None:
     conn = FakeConn()
     assert write_display_title(conn, lambda p, s: (long_reply, 0.001), "e1", draft, "") == (True, 0.002)
     assert [params for _, params in conn.updates] == [["PERIQxA：抗生素未減少瘻管", "e1", "rev-1"]]
-    # EVENT_DRAFT's own headline is display width 23.5: nothing is stored.
+    # EVENT_DRAFT's own headline is display width 24: nothing is stored.
     conn = FakeConn()
     assert write_display_title(conn, lambda p, s: (long_reply, 0.001), "e1", EVENT_DRAFT, "") == (False, 0.002)
     assert conn.updates == []
