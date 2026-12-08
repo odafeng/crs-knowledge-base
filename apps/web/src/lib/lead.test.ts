@@ -51,6 +51,14 @@ describe("chooseLead", () => {
     });
   });
 
+  it("cleans the title it carries, so a title-only headline equals it (#443 L2)", () => {
+    const lead = chooseLead(
+      news,
+      pick({ title: "\u200b 原題\u3164\u202e ", conclusion: "" }),
+    );
+    expect(lead).toMatchObject({ headline: "原題", title: "原題" });
+  });
+
   it("labels a regulatory or safety item 給付·安全性", () => {
     const lead = chooseLead(
       news,
@@ -157,26 +165,18 @@ describe("leadHeadline", () => {
   const FALLBACK =
     "回溯性 241 位 RAS-wt mCRC：一線 panitumumab 組 ORR 69.7%、轉化手術率 34.2% 最高";
 
-  it("uses a display_title of exactly 30 characters, counted by code point after cleaning", () => {
-    // 29 BMP characters plus 𩸽 (outside the BMP, two UTF-16 units): 30 code points, .length 31.
-    const thirty = `${"一".repeat(29)}𩸽`;
-    expect([...thirty]).toHaveLength(30);
-    expect(thirty.length).toBe(31);
-    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: thirty }))).toBe(
-      thirty,
+  it("uses a display_title longer than 30 characters, uncut (no frontend length cap)", () => {
+    const long =
+      "大腸直腸癌術後 PPOI 預測模型：外部驗證少，品質待改善，臨床使用前仍需前瞻驗證";
+    expect([...long].length).toBeGreaterThan(30);
+    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: long }))).toBe(
+      long,
     );
-    // Zero-width and bidi characters do not count toward the 30.
-    const padded = `\u200b${thirty.slice(0, 10)}\u200d\u202e${thirty.slice(10)}\ufeff`;
-    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: padded }))).toBe(
-      thirty,
+    // Code points outside the BMP and invisible padding change nothing either.
+    const wide = `\u200b${"一".repeat(40)}𩸽\ufeff`;
+    expect(leadHeadline(pick({ ...PANITUMUMAB, display_title: wide }))).toBe(
+      `${"一".repeat(40)}𩸽`,
     );
-  });
-
-  it("falls back to the conclusion, uncut, when display_title has 31 characters", () => {
-    const display_title = "一".repeat(31);
-    const headline = leadHeadline(pick({ ...PANITUMUMAB, display_title }));
-    expect(headline).toBe(FALLBACK);
-    expect(headline).not.toContain("一一");
   });
 
   it.each([
@@ -187,8 +187,9 @@ describe("leadHeadline", () => {
     "\u00ad\u{e0001}\u{e0041}",
     "\n\t\r\u2028\u2029\u0085",
     "\ue000\uf8ff\u{f0000}\u0378\uffff",
+    "\u3164\u115f\u1160\uffa0\u2800\ufffc",
   ])(
-    "falls back to the conclusion when display_title is only format, control, line-break, private-use or unassigned characters (%j)",
+    "falls back to the conclusion when display_title is only format, control, line-break, private-use, unassigned or blank-looking characters (%j)",
     (display_title) => {
       expect(leadHeadline(pick({ ...PANITUMUMAB, display_title }))).toBe(
         FALLBACK,
@@ -297,6 +298,28 @@ describe("cleanText", () => {
   it("removes unassigned code points (Cn)", () => {
     // U+0378 (a gap in the Greek block), U+FFFF and U+10FFFF (noncharacters).
     expect(cleanText("直\u0378腸\uffff癌\u{10ffff}")).toBe("直腸癌");
+  });
+
+  it("removes characters that look blank but are not Cf, Co or Cn (#443 L1)", () => {
+    // Hangul fillers U+3164, U+115F, U+1160, U+FFA0; blank Braille U+2800; object replacement U+FFFC.
+    for (const ch of [
+      "\u3164",
+      "\u115f",
+      "\u1160",
+      "\uffa0",
+      "\u2800",
+      "\ufffc",
+    ]) {
+      expect(cleanText(`直${ch}腸癌`), ch).toBe("直腸癌");
+      expect(cleanText(ch), ch).toBe("");
+    }
+  });
+
+  it("keeps VS16 in an emoji (not Default_Ignorable_Code_Point stripping)", () => {
+    expect(cleanText("術後照護\u2764\ufe0f")).toBe("術後照護\u2764\ufe0f");
+    expect(cleanText("\u26a0\ufe0f 安全性警訊")).toBe(
+      "\u26a0\ufe0f 安全性警訊",
+    );
   });
 
   it("cuts a Zalgo run of 10 combining marks down to 2 per base character", () => {
