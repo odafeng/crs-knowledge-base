@@ -1,6 +1,7 @@
 // Labels, paths and presentation rules shared by the reading pages. Values mirror sitegen/config.py, urls.py and
 // render.py so the Next.js pages keep the current site's URLs, wording and ordering.
 import type { components } from "./api.generated";
+import { safeExternalUrl } from "./safe-href";
 import {
   TAXONOMY_DOMAINS,
   TAXONOMY_SUBTOPICS,
@@ -311,8 +312,11 @@ export function latestCoverage(topics: Topic[]) {
                   nhi: row.nhi,
                   clause: row.nhiClause,
                   effective: row.nhiEffective,
-                  rule: (row.sources ?? []).find((s) =>
-                    s.includes("DurgFileName="),
+                  // Linked only when the rule source is a plain https URL.
+                  rule: safeExternalUrl(
+                    (row.sources ?? []).find((s) =>
+                      s.includes("DurgFileName="),
+                    ),
                   ),
                 },
               ]
