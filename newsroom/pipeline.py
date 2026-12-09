@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sys
 import urllib.parse
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -87,6 +88,14 @@ EVIDENCE_STATUSES = frozenset(
 type Fetcher = Callable[[str], bytes]
 type Collector = Callable[[], tuple[list[CandidateEvent], list[SourceHealth]]]
 BASELINE_REASON = "baseline: listed before the source was first polled"
+# A direct-source item published more than this many days before the run's UTC date never becomes a candidate
+# (#460, ADR-0052): a feed that starts yielding a weeks-old item must not put it on the home page as news.
+CANDIDATE_MAX_AGE_DAYS = 14
+# HTML list pages that never carry a date; they rely on their baseline instead. Only a missing date is excused:
+# a dated item from these sources older than CANDIDATE_MAX_AGE_DAYS is still skipped (ADR-0052).
+UNDATED_ALLOWED_SOURCES = frozenset({"ascrs-escp", "eras-esge"})
+
+logger = logging.getLogger(__name__)
 
 
 def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry) -> dict[str, Any]:
@@ -148,14 +157,60 @@ def _fresh_on_first_poll(ev: CandidateEvent, today: date) -> bool:
     return 0 <= (today - published).days <= FRESH_DAYS
 
 
-def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> dict[str, Any]:
+def candidate_age_days(ev: CandidateEvent, now: datetime) -> int | None:
+    """Whole days from the event's published_at to now's UTC date; None when it has no readable date.
+
+    published_at is the calendar day in the source's own offset (#455), so it is read as a date and never shifted."""
+    try:
+        published = date.fromisoformat((ev.published_at or "")[:10])
+    except ValueError:
+        return None
+    return (now.astimezone(UTC).date() - published).days
+
+
+def drop_old_candidates(
+    events: list[CandidateEvent], now: datetime
+) -> tuple[list[CandidateEvent], dict[str, dict[str, int]]]:
+    """Keep events at most CANDIDATE_MAX_AGE_DAYS old; skip older ones and undated ones outside
+    UNDATED_ALLOWED_SOURCES. Returns the kept events and, per source, how many were skipped as stale or undated.
+
+    The log line names only the source and the age, never a title or URL."""
+    kept: list[CandidateEvent] = []
+    skipped: dict[str, dict[str, int]] = {}
+    for ev in events:
+        age = candidate_age_days(ev, now)
+        if age is None and ev.source_id not in UNDATED_ALLOWED_SOURCES:
+            reason = "undated"
+            logger.info("newsroom candidate skipped: source=%s undated", ev.source_id)
+        elif age is not None and age > CANDIDATE_MAX_AGE_DAYS:
+            reason = "stale"
+            logger.info("newsroom candidate skipped: source=%s stale age_days=%d", ev.source_id, age)
+        else:
+            kept.append(ev)
+            continue
+        counts = skipped.setdefault(ev.source_id, {"stale": 0, "undated": 0})
+        counts[reason] += 1
+    return kept, skipped
+
+
+def _source_stats(ok: bool = True, items: int = 0) -> dict[str, Any]:
+    return {"ok": ok, "items": items, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0}
+
+
+def collect_direct(
+    conn: Any, collect: Collector, today: date | None = None, now: datetime | None = None
+) -> dict[str, Any]:
     """Insert new direct-source events as candidates beside the inbox ones and record each source's health."""
     from psycopg.types.json import Jsonb
 
     today = today or datetime.now(TAIPEI).date()
+    now = now or datetime.now(UTC)
 
     sync_source_registry(conn)
     events, health = collect()
+    # Before merging: a merged story keeps its most authoritative member, which may be the old one, and dropping it
+    # afterwards would drop the fresh outlet with it.
+    events, skipped = drop_old_candidates(events, now)
     # A source with an earlier successful poll has its baseline; one that listed nothing then still counts, so a
     # first FDA colorectal approval after an empty first poll is news, not baseline.
     polled_before = {
@@ -174,9 +229,9 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
     }
     existing = load_existing_stories(conn, today)
     events = merge_story_events(events)
-    per_source: dict[str, dict[str, Any]] = {
-        h.source_id: {"ok": h.ok, "items": h.items_collected, "new": 0, "baseline": 0, "known": 0} for h in health
-    }
+    per_source: dict[str, dict[str, Any]] = {h.source_id: _source_stats(h.ok, h.items_collected) for h in health}
+    for sid, counts in skipped.items():
+        per_source.setdefault(sid, _source_stats()).update(counts)
     for h in health:
         if h.last_error:
             per_source[h.source_id]["error"] = h.last_error
@@ -186,7 +241,7 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
             (h.last_success_at, h.last_error, h.last_error_at, h.source_id),
         )
     for ev in events:
-        stats = per_source.setdefault(ev.source_id, {"ok": True, "items": 0, "new": 0, "baseline": 0, "known": 0})
+        stats = per_source.setdefault(ev.source_id, _source_stats())
         ev_urls = [canonicalize_url(ev.canonical_url), *[canonicalize_url(u) for u in _story_urls(ev.raw_metadata)]]
         if any(u in known for u in ev_urls):
             hit = match_existing(ev, existing)
@@ -687,6 +742,8 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "new": _count(s.get("new")),
             "baseline": _count(s.get("baseline")),
             "known": _count(s.get("known")),
+            "stale": _count(s.get("stale")),
+            "undated": _count(s.get("undated")),
         }
         for sid, s in sorted(_dict(direct.get("sources")).items())
     }
@@ -761,6 +818,7 @@ def run(
     registry: TaxonomyRegistry | None = None,
     collect: Collector | None = None,
     title_caller: Callable[[], ModelCaller] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Run every enabled stage, then store and print one numbers-only summary, also when a stage raised."""
     out: dict[str, Any] = {
@@ -782,6 +840,7 @@ def run(
             registry=registry,
             collect=collect,
             title_caller=title_caller,
+            now=now,
         )
     except BaseException:
         _emit_summary(conn, run_summary(out, "failed"))
@@ -805,6 +864,7 @@ def _run(
     registry: TaxonomyRegistry | None,
     collect: Collector | None,
     title_caller: Callable[[], ModelCaller] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     reg = registry or load_registry()
     if not flags.collect_enabled:
@@ -822,7 +882,7 @@ def _run(
     out["intake"] = intake_summary
     if collect is not None:
         try:
-            direct = collect_direct(conn, collect, today)
+            direct = collect_direct(conn, collect, today, now)
         except Exception as exc:
             # The inbox path must keep working when the direct sources cannot even be set up.
             direct = {"error": f"{type(exc).__name__}: {exc}"[:500]}
