@@ -1,6 +1,8 @@
 """Main entry point: orchestrate Layer 1 → 2 → 3 pipeline."""
 
 import argparse
+import json
+import os
 import sys
 from datetime import date, datetime
 
@@ -20,13 +22,14 @@ from config import (
     tracking_key,
 )
 from congress_abstracts import CongressAbstractError, load_congress_paper
-from content_store import content_session
+from content_store import DATABASE_ENV, content_session
 from create_issues import create_issues
 from digest import accepted_digests, finish, picked
 from fetch_pubmed import efetch, fetch_backfill, fetch_pubmed, resolve_dois
 from fetch_rss import AllFeedsFailedError, fetch_rss
 from news_writer import write_news_for_new
 from notify_line import notify_papers
+from paper_summary import run as run_summaries
 from paper_summary import summarize_new
 from provenance import abstract_status, evaluate_commentary_gate, evaluate_paper_gate
 from publish import AUTO_PUBLISH_TOPICS, PublishError, publish_commentary, publish_paper
@@ -438,6 +441,26 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
     return len(published)
 
 
+def summarize_missing(dry_run: bool = False) -> int:
+    """Write the Chinese summary of every paper with a DOI that has none (I6 #469).
+
+    Papers published from an accepted review issue went through the content-requests job, which did not summarise
+    them until #469, so the site listed them with their English title and result. paper_summary's number check
+    still decides what is kept; what it refuses is reported, not retried."""
+    url = os.environ.get(DATABASE_ENV)
+    if not url or not ANTHROPIC_API_KEY:
+        print(f"[Summary] {DATABASE_ENV} and ANTHROPIC_API_KEY are required", file=sys.stderr)
+        return 1
+    report = run_summaries(url, dry_run=dry_run)
+    print(json.dumps({"job": "summarize-missing", **report}, ensure_ascii=False))
+    if report["written"] and not dry_run:
+        from display_title import fill_new  # imports paper_summary, so not at the top
+
+        fill_new("paper", report["written"])
+        revalidate_site()
+    return 0
+
+
 def fill_domains() -> None:
     """Give the new papers their specialty domains now, instead of at the next deploy (ADR-0030)."""
     import os
@@ -471,6 +494,7 @@ Examples:
   python main.py --review 42811047 --topic generic-CRS  # Send a tracked paper to review again
   python main.py --review-doi 10.1016/j.annonc.2026.08.1044 --topic mCRC-RAS-wt  # Congress abstract
   python main.py --backfill 12 --topic endoscopy       # Fill a thin specialty with up to 12 older papers
+  python main.py --summarize-missing                   # Chinese summaries for papers that have none
         """,
     )
     parser.add_argument("--topic", help="Single topic to process (default: all)")
@@ -492,7 +516,15 @@ Examples:
     )
     parser.add_argument("--since", type=int, help="--backfill: earliest publication year (default: 5 years back)")
     parser.add_argument("--max-candidates", type=int, help="--backfill: most candidates to classify (default: 4 x N)")
+    parser.add_argument(
+        "--summarize-missing",
+        action="store_true",
+        help="Write the Chinese summary of every paper with a DOI that has none, then stop",
+    )
     args = parser.parse_args()
+
+    if args.summarize_missing:
+        sys.exit(summarize_missing(dry_run=args.dry_run))
 
     if args.backfill:
         if not args.topic:

@@ -26,9 +26,10 @@
 - 數字比對只能擋住「原文沒有的數字」，擋不住「數字對、但歸錯組別或解讀錯誤」。所以速覽一律先標 AI 未審，靠維護者在待審清單確認，53 篇回填後待審清單會一次多出幾十筆。
 - 沒有 DOI 或 PubMed 沒有摘要的文獻（目前 3 篇沒有 DOI）寫不出速覽，頁面沿用原本的欄位。
 - 每篇要呼叫一次 Claude，回填 53 篇與之後每篇新文獻都會產生 API 費用（每篇約幾分錢），與 Paper Watch 共用同一把金鑰與帳單。
+- 2026-12-10 補充（I6 #469）：經 `accepted` label 收錄的文獻由 content-requests job 發布，這條路徑原本不寫速覽，job 也沒有 API 金鑰，正式站因此有 18 篇沒有速覽，列表退回顯示英文。現在發布後同樣呼叫 `summarize_new`，既有缺漏用 `main.py --summarize-missing` 補寫一次。數字比對擋下的文獻仍然不會有速覽，只會留在報告裡。
 - 只有新增，沒有自動重寫：已有速覽的文獻不會被覆蓋，要重寫得加 `--redo`。文獻內容更新後，速覽可能過時，目前沒有自動偵測。
 
 ## References
 
-- [I1 #190](https://github.com/odafeng/crs-knowledge-base/issues/190)、[I2 #191](https://github.com/odafeng/crs-knowledge-base/issues/191)、[I3 #192](https://github.com/odafeng/crs-knowledge-base/issues/192)
+- [I1 #190](https://github.com/odafeng/crs-knowledge-base/issues/190)、[I2 #191](https://github.com/odafeng/crs-knowledge-base/issues/191)、[I3 #192](https://github.com/odafeng/crs-knowledge-base/issues/192)、[I6 #469](https://github.com/odafeng/crs-knowledge-base/issues/469)
 - [ADR-0013](0013-gated-auto-publish.md)、[ADR-0021](0021-single-content-writer-and-cutover.md)
