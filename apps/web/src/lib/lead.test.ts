@@ -4,9 +4,11 @@ import {
   chooseLead,
   cleanText,
   leadHeadline,
+  leadRef,
   loadPick,
   moreNews,
   type Pick,
+  withoutLead,
 } from "./lead";
 import type { News } from "./site";
 
@@ -365,5 +367,33 @@ describe("loadPick", () => {
         item: news[0],
       });
     }
+  });
+});
+
+describe("withoutLead (#466)", () => {
+  const items = ["/a/", "/b/", "/c/", "/d/"].map((url) => ({ url }));
+
+  it("leaves out the plain lead's own story and keeps the order", () => {
+    const lead = chooseLead([], pick({ url: "/b/" }));
+    expect(withoutLead(items, lead, 5).map((i) => i.url)).toEqual([
+      "/a/",
+      "/c/",
+      "/d/",
+    ]);
+  });
+
+  it("leaves out a press release lead by its news path", () => {
+    const lead = chooseLead(news, null)!;
+    const url = leadRef(lead).url;
+    const withLead = [{ url }, ...items];
+    expect(withoutLead(withLead, lead, 5)).toEqual(items);
+    expect(leadRef(lead).date).toBe(news[0].publishedAt);
+  });
+
+  it("cuts to the limit after leaving the lead out", () => {
+    expect(withoutLead(items, null, 2).map((i) => i.url)).toEqual([
+      "/a/",
+      "/b/",
+    ]);
   });
 });

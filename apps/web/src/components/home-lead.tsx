@@ -48,7 +48,9 @@ export function HomeLead({
       </svg>
       <div className="container">
         <p className="lead__dateline">
-          <time dateTime={lastUpdated}>{longDate(lastUpdated)}</time>
+          <span>
+            更新於 <time dateTime={lastUpdated}>{longDate(lastUpdated)}</time>
+          </span>
           <span>{weekSummary}</span>
         </p>
         {lead.type === "press" ? (
@@ -65,7 +67,8 @@ export function HomeLead({
                 <Link href={lead.url}>{lead.headline}</Link>
               </h2>
               <p className="lead__dek">{lead.conclusion}</p>
-              {lead.title !== lead.headline && (
+              {/* A paper's structured English title names the study and journal; a news title only restates the headline. */}
+              {lead.label === "文獻" && lead.title !== lead.headline && (
                 <p
                   className="lead__source"
                   lang={HAN.test(lead.title) ? undefined : "en"}

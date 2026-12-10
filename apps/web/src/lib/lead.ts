@@ -132,3 +132,20 @@ export function moreNews(news: readonly News[], lead: Lead | null): News[] {
     ? news.filter((n) => n.id !== lead.item.id)
     : [...news];
 }
+
+/** The lead's own page and date: the dateline never shows a day older than the lead, and the ticker leaves it out. */
+export function leadRef(lead: Lead): { url: string; date: string } {
+  return lead.type === "press"
+    ? { url: newsPath(lead.item), date: lead.item.publishedAt }
+    : { url: lead.url, date: lead.date };
+}
+
+/** Ticker items without the story already shown as the lead, at most `limit` of them. */
+export function withoutLead<T extends { url: string }>(
+  items: readonly T[],
+  lead: Lead | null,
+  limit: number,
+): T[] {
+  const url = lead ? leadRef(lead).url : null;
+  return items.filter((item) => item.url !== url).slice(0, limit);
+}
