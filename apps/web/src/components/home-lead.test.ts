@@ -72,10 +72,26 @@ describe("HomeLead", () => {
     },
   );
 
-  it("renders the title as text, not markup", () => {
-    const html = plain({});
+  it("renders a paper's title as text, not markup", () => {
+    const html = plain({ kind: "paper", url: "/papers/verdict-lancet/" });
     expect(html).toContain("&lt;b&gt;今日頭條&lt;/b&gt;");
     expect(html).not.toContain("<b>今日頭條</b>");
+  });
+
+  it.each(["news", "regulatory"] as const)(
+    "does not repeat a %s pick's title under the dek (#466)",
+    (kind) => {
+      const html = plain({ kind, display_title: "短標題" });
+      expect(html).not.toContain("lead__source");
+      expect(html).not.toContain("今日頭條");
+    },
+  );
+
+  it("labels the dateline as the last update (#466)", () => {
+    const html = plain({});
+    expect(html).toContain(
+      '<span>更新於 <time dateTime="2026-12-08">2026 年 12 月 8 日</time></span>',
+    );
   });
 
   const PAPER_TITLE =
@@ -132,6 +148,8 @@ describe("HomeLead", () => {
 
   it("renders display_title, title and conclusion as text, not markup", () => {
     const html = plain({
+      kind: "paper",
+      url: "/papers/verdict-lancet/",
       display_title: "<i>短標題</i>",
       conclusion: "<em>重點</em>",
     });

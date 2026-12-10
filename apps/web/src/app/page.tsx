@@ -29,7 +29,13 @@ import {
 } from "@/lib/content";
 import { dateRange, loadConferences, upcoming } from "@/lib/conferences";
 import { buildRecentTicker } from "@/lib/daily";
-import { chooseLead, loadPick, moreNews } from "@/lib/lead";
+import {
+  chooseLead,
+  leadRef,
+  loadPick,
+  moreNews,
+  withoutLead,
+} from "@/lib/lead";
 import { dayAfter, taipeiToday } from "@/lib/today";
 import { drugCounts, drugPath } from "@/lib/drugs";
 import {
@@ -88,7 +94,12 @@ export default async function Home() {
       : allUpdates;
   const allDrugs = drugCounts(papers);
   const topDrugs = allDrugs.slice(0, 12);
-  const tickerItems = buildRecentTicker(news, papers, topics, daily, 5, events);
+  // One more than shown, so the ticker still has five after the lead's own story is left out.
+  const tickerItems = withoutLead(
+    buildRecentTicker(news, papers, topics, daily, 6, events),
+    lead,
+    5,
+  );
   // The browser picks the insight and the meetings for its own date; the cached page may be from yesterday.
   const today = taipeiToday();
   const insights = [today, dayAfter(today)]
@@ -114,7 +125,10 @@ export default async function Home() {
           lead={lead}
           papers={papers}
           topics={topics}
-          lastUpdated={stats.lastUpdated}
+          lastUpdated={
+            [stats.lastUpdated, leadRef(lead).date].sort().at(-1) ??
+            stats.lastUpdated
+          }
           weekSummary={formatWeekSummary(stats)}
         />
       )}
