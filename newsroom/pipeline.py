@@ -87,6 +87,10 @@ EVIDENCE_STATUSES = frozenset(
 type Fetcher = Callable[[str], bytes]
 type Collector = Callable[[], tuple[list[CandidateEvent], list[SourceHealth]]]
 BASELINE_REASON = "baseline: listed before the source was first polled"
+STALE_REASON = "stale: published long before it was collected"
+# A direct source's item older than this when it is first seen is a backlog, not news (N17 #475): the FDA feed,
+# working again after #454, still listed an approval from seven weeks earlier, which became the day's lead.
+STALE_AFTER_DAYS = 14
 
 
 def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry) -> dict[str, Any]:
@@ -148,6 +152,23 @@ def _fresh_on_first_poll(ev: CandidateEvent, today: date) -> bool:
     return 0 <= (today - published).days <= FRESH_DAYS
 
 
+def _day(value: str | None) -> date | None:
+    try:
+        return date.fromisoformat(value[:10]) if value else None
+    except ValueError:
+        return None
+
+
+def _stale(ev: CandidateEvent, today: date) -> bool:
+    """Published more than `STALE_AFTER_DAYS` before today, unless it takes effect within that window or later: a
+    regulatory change is news on the day it takes effect. An item with no date is not judged here."""
+    published = _day(ev.published_at) or _day(ev.event_date)
+    if published is None or (today - published).days <= STALE_AFTER_DAYS:
+        return False
+    effective = _day(ev.effective_date)
+    return effective is None or (today - effective).days > STALE_AFTER_DAYS
+
+
 def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> dict[str, Any]:
     """Insert new direct-source events as candidates beside the inbox ones and record each source's health."""
     from psycopg.types.json import Jsonb
@@ -201,7 +222,9 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
             stats["known"] += 1
             known.update(ev_urls)
             continue
-        baseline = ev.source_id not in polled_before and not _fresh_on_first_poll(ev, today)
+        stale = _stale(ev, today)
+        # Both are kept, so the item is known next time, and counted as baseline; only the reason tells them apart.
+        baseline = stale or (ev.source_id not in polled_before and not _fresh_on_first_poll(ev, today))
         story = event_story_key(ev)
         meta = {
             **ev.raw_metadata,
@@ -233,7 +256,7 @@ def collect_direct(conn: Any, collect: Collector, today: date | None = None) -> 
                 list(ev.secondary_domain_hints),
                 Jsonb(meta),
                 "rejected" if baseline else "new",
-                BASELINE_REASON if baseline else None,
+                (STALE_REASON if stale else BASELINE_REASON) if baseline else None,
                 story,
             ),
         )

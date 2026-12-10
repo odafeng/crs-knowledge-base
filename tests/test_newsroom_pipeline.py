@@ -664,6 +664,67 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
         assert rows == {fresh: "new:press_release", old: "rejected:press_release"}
 
 
+def _fda(published: str | None, effective: str | None = None) -> Any:
+    from newsroom.sources import CandidateEvent, make_dedup_key
+
+    url = f"https://www.fda.gov/news-events/press-announcements/approval-{published}-{effective}"
+    return CandidateEvent(
+        source_id="fda-oncology",
+        title="FDA Approves Immunotherapy for Certain Patients with Rectal Cancer",
+        canonical_url=url,
+        event_type="regulatory",
+        milestone_stage="approval",
+        dedup_key=make_dedup_key(canonical_url=url, event_type="regulatory", milestone_stage="approval"),
+        published_at=published,
+        effective_date=effective,
+        geography="us",
+    )
+
+
+@pytest.mark.parametrize(
+    ("published", "effective", "stale"),
+    [
+        ("2026-10-19", None, True),  # the FDA backlog that became the 12/10 lead (N17 #475)
+        ("2026-11-26", None, True),  # 15 days
+        ("2026-11-27", None, False),  # 14 days
+        ("2026-12-10", None, False),
+        (None, None, False),  # no date: not judged here
+        ("2026-10-19", "2026-12-10", False),  # an old notice taking effect today is news
+        ("2026-10-19", "2026-11-01", True),
+    ],
+)
+def test_a_direct_item_published_long_before_it_is_collected_is_stale(
+    published: str | None, effective: str | None, stale: bool
+) -> None:
+    assert pipeline._stale(_fda(published, effective), date(2026, 12, 11)) is stale
+
+
+@needs_db
+def test_a_backlog_item_from_a_source_polled_before_is_kept_but_not_drafted() -> None:
+    from newsroom.sources import SourceHealth
+
+    backlog, fresh = _fda("2026-10-19"), _fda("2026-12-10")
+
+    def collect():
+        health = [SourceHealth(source_id="fda-oncology", ok=True, items_collected=2,
+                               last_success_at="2026-12-11T00:00:00+00:00")]  # fmt: skip
+        return [backlog, fresh], health
+
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        pipeline.sync_source_registry(conn)  # the registry rows exist only once seeded
+        conn.execute("update app.news_source_registry set last_success_at = now() where id = 'fda-oncology'")
+        out = pipeline.collect_direct(conn, collect, date(2026, 12, 11))
+        assert out["sources"]["fda-oncology"] == {"ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0}
+        rows = dict(
+            conn.execute(
+                "select canonical_url, status || ':' || coalesce(rejection_reason, '') from app.news_candidates"
+                " where canonical_url in (%s, %s)",
+                (backlog.canonical_url, fresh.canonical_url),
+            ).fetchall()
+        )
+        assert rows == {backlog.canonical_url: f"rejected:{pipeline.STALE_REASON}", fresh.canonical_url: "new:"}
+
+
 @needs_db
 def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
     from newsroom.pipeline import collect_direct
