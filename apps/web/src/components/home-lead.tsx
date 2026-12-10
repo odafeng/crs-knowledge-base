@@ -25,13 +25,18 @@ export function HomeLead({
   topics,
   lastUpdated,
   weekSummary,
+  week,
 }: {
   lead: Lead;
   papers: readonly Paper[];
   topics: readonly Topic[];
   lastUpdated: string;
   weekSummary: string;
+  /** This week's new papers and news; a text lead shows them beside the story on a desktop. */
+  week?: { papers: number; news: number };
 }) {
+  const showWeek =
+    lead.type === "plain" && week !== undefined && week.papers + week.news > 0;
   return (
     <section className="lead on-field" aria-labelledby="lead-title">
       <svg
@@ -47,7 +52,11 @@ export function HomeLead({
         <path d="M0 8h70v14h80v12h110v10h140v8h400" />
       </svg>
       <div className="container">
-        <p className="lead__dateline">
+        <p
+          className={
+            showWeek ? "lead__dateline lead__dateline--week" : "lead__dateline"
+          }
+        >
           <span>
             更新於 <time dateTime={lastUpdated}>{longDate(lastUpdated)}</time>
           </span>
@@ -56,7 +65,13 @@ export function HomeLead({
         {lead.type === "press" ? (
           <PressLead item={lead.item} papers={papers} topics={topics} />
         ) : (
-          <div className="lead__grid lead__grid--text">
+          <div
+            className={
+              showWeek
+                ? "lead__grid lead__grid--text lead__grid--week"
+                : "lead__grid lead__grid--text"
+            }
+          >
             <div>
               <p className="eyebrow">
                 <span className="eyebrow__flag">頭條</span>
@@ -84,6 +99,7 @@ export function HomeLead({
                 {lead.event && <AiChip label="AI 快訊" />}
               </div>
             </div>
+            {showWeek && week && <WeekPlate week={week} />}
           </div>
         )}
       </div>
@@ -153,6 +169,24 @@ function PressLead({
           <p className="lead__plate-label">{item.key.label}</p>
         </div>
       )}
+    </div>
+  );
+}
+
+/** What arrived this week, as a figure beside a text lead: papers lead, news follow. */
+function WeekPlate({ week }: { week: { papers: number; news: number } }) {
+  const [value, unit, rest] =
+    week.papers > 0
+      ? [week.papers, "篇文獻", week.news > 0 ? `另有 ${week.news} 則消息` : ""]
+      : [week.news, "則消息", ""];
+  return (
+    <div className="lead__plate lead__week">
+      <span className="lead__plate-kicker">本週新增</span>
+      <p className="lead__plate-value num">
+        {value}
+        <span className="stat__unit">{unit}</span>
+      </p>
+      {rest && <p className="lead__plate-label">{rest}</p>}
     </div>
   );
 }

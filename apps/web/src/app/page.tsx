@@ -130,6 +130,7 @@ export default async function Home() {
             stats.lastUpdated
           }
           weekSummary={formatWeekSummary(stats)}
+          week={{ papers: stats.weekPapers, news: stats.weekNews }}
         />
       )}
       <AskSite />
@@ -165,7 +166,7 @@ export default async function Home() {
           })}
         />
         <div className="band home-split">
-          <section aria-labelledby="log-title">
+          <section className="home-main" aria-labelledby="log-title">
             <div className="section-head">
               <h2 id="log-title">新收錄文獻</h2>
               <Link href="/updates/">全部 {papers.length} 篇</Link>
@@ -299,13 +300,13 @@ export default async function Home() {
                 </ul>
               </section>
             )}
-            <section className="rail-section" aria-labelledby="feedback-title">
-              <h2 className="rail-title" id="feedback-title">
-                意見反應
-              </h2>
-              <FeedbackForm />
-            </section>
           </aside>
+          <section className="home-feedback" aria-labelledby="feedback-title">
+            <h2 className="rail-title" id="feedback-title">
+              意見反應
+            </h2>
+            <FeedbackForm />
+          </section>
         </div>
       </div>
     </>
