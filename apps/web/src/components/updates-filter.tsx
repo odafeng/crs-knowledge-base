@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
+  entryLine,
   paperLead,
   paperPath,
   SOURCE_LABELS,
@@ -220,10 +221,7 @@ export function UpdatesFilter({
                   </Link>
                 </h2>
                 {update.kind === "paper" ? (
-                  <>
-                    <p className="entry__result">{paperLead(paper).result}</p>
-                    <p className="entry__line">{paper.bottomLine}</p>
-                  </>
+                  <p className="entry__result">{entryLine(paper)}</p>
                 ) : (
                   <p className="entry__line">{update.summary}</p>
                 )}

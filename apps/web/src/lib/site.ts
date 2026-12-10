@@ -225,6 +225,14 @@ export const paperLead = (
   result: paper.summary?.takeaway ?? paper.result,
 });
 
+/**
+ * The one line under a paper in a list: the Chinese takeaway when the paper has a summary, else the Chinese bottom
+ * line. The takeaway and the bottom line mostly say the same thing, and `result` is often an English abstract
+ * extract, so a list shows one of them; the paper page keeps all three.
+ */
+export const entryLine = (paper: Pick<Paper, "bottomLine" | "summary">) =>
+  paper.summary?.takeaway ?? paper.bottomLine;
+
 /** When a paper entered the KB: the bot's publish date, else the Paper Watch issue date, else the review date. */
 export const publishedAt = (paper: Paper) =>
   paper.review?.publishedAt?.slice(0, 10) ?? paper.addedAt ?? paper.reviewedAt;

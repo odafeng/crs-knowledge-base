@@ -18,6 +18,7 @@ import {
   findingText,
   otherNews,
   paperTitle,
+  entryLine,
   paperLead,
   publishedAt,
   latestCoverage,
@@ -139,6 +140,20 @@ describe("presentation rules mirrored from sitegen", () => {
       title: "BREAKWATER：一線 EC + mFOLFOX6",
       result: "中位存活從 15.1 延長到 30.3 個月",
     });
+  });
+
+  it("gives a list entry one Chinese line, never the English result (#468)", () => {
+    const plain = paper("bw", "mCRC-BRAF-V600E", 2025);
+    expect(entryLine(plain)).toBe(plain.bottomLine);
+    expect(entryLine(plain)).not.toBe(plain.result);
+    const summarised = {
+      ...plain,
+      summary: {
+        title: "BREAKWATER",
+        takeaway: "中位存活從 15.1 延長到 30.3 個月",
+      },
+    } as Paper;
+    expect(entryLine(summarised)).toBe("中位存活從 15.1 延長到 30.3 個月");
   });
 
   it("titles papers and joins regulatory notes like the site", () => {

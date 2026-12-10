@@ -7,6 +7,7 @@ import lineStyles from "./line-card.module.css";
 import {
   headline,
   newsPath,
+  entryLine,
   paperLead,
   paperPath,
   SOURCE_LABELS,
@@ -250,10 +251,7 @@ export function Entry({
         </Link>
       </Heading>
       {update.kind === "paper" ? (
-        <>
-          <p className="entry__result">{paperLead(paper).result}</p>
-          <p className="entry__line">{paper.bottomLine}</p>
-        </>
+        <p className="entry__result">{entryLine(paper)}</p>
       ) : (
         <p className="entry__line">{update.summary}</p>
       )}
