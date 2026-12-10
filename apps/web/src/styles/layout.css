@@ -326,6 +326,10 @@ body {
   font-size: var(--text-sm);
   line-height: 1.5;
 }
+/* This week's count beside a text lead: a desktop figure only; a phone keeps it in the dateline. */
+.lead__week {
+  display: none;
+}
 @media (min-width: 1024px) {
   .lead {
     padding-block: var(--space-8) var(--space-12);
@@ -344,6 +348,15 @@ body {
   /* Daily-pick lead without a figure: text only, no empty second column */
   .lead__grid--text {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .lead__grid--week {
+    grid-template-columns: minmax(0, 8fr) minmax(14rem, 3fr);
+  }
+  .lead__week {
+    display: grid;
+  }
+  .lead__dateline--week > span:last-child {
+    display: none;
   }
 }
 
@@ -389,11 +402,31 @@ body {
   padding-block-start: var(--space-5);
   border-block-start: 1px solid var(--line);
 }
+.home-feedback {
+  max-width: var(--measure);
+  padding-block-start: var(--space-5);
+  border-block-start: 1px solid var(--line);
+}
 @media (min-width: 1024px) {
+  /* The feedback form sits under the papers, not at the foot of the rail, so neither column ends in a long empty
+     stretch. On a phone it stays last, after the rail. */
   .home-split {
     grid-template-columns: minmax(0, 1fr) minmax(20rem, 25rem);
+    grid-template-rows: auto 1fr;
+    grid-template-areas:
+      "main rail"
+      "feedback rail";
     column-gap: var(--space-12);
     align-items: start;
+  }
+  .home-main {
+    grid-area: main;
+  }
+  .home-rail {
+    grid-area: rail;
+  }
+  .home-feedback {
+    grid-area: feedback;
   }
 }
 

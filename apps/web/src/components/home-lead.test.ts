@@ -94,6 +94,57 @@ describe("HomeLead", () => {
     );
   });
 
+  const withWeek = (week: { papers: number; news: number }, lead?: Lead) =>
+    renderToStaticMarkup(
+      createElement(HomeLead, {
+        lead:
+          lead ??
+          chooseLead([], {
+            kind: "news",
+            title: "今日頭條",
+            conclusion: "一兩句的重點。",
+            url: "/news/events/nccn-update/",
+            date: "2026-12-08",
+            display_title: null,
+            journal: null,
+          })!,
+        papers: [],
+        topics: [],
+        lastUpdated: "2026-12-08",
+        weekSummary: "本週新增 24 篇文獻、6 則消息",
+        week,
+      }),
+    );
+
+  it("shows this week's papers and news beside a text lead (#467)", () => {
+    const html = withWeek({ papers: 24, news: 6 });
+    expect(html).toContain("lead__grid--week");
+    expect(html).toContain("lead__dateline--week");
+    expect(html).toMatch(
+      /<div class="lead__plate lead__week"><span class="lead__plate-kicker">本週新增<\/span><p class="lead__plate-value num">24<span class="stat__unit">篇文獻<\/span><\/p><p class="lead__plate-label">另有 6 則消息<\/p><\/div>/,
+    );
+  });
+
+  it("leads the week plate with news when no paper arrived (#467)", () => {
+    const html = withWeek({ papers: 0, news: 3 });
+    expect(html).toContain('3<span class="stat__unit">則消息</span>');
+    expect(html).not.toContain("lead__plate-label");
+  });
+
+  it("leaves the text lead in one column when nothing arrived this week (#467)", () => {
+    const html = withWeek({ papers: 0, news: 0 });
+    expect(html).not.toContain("lead__week");
+    expect(html).not.toContain("lead__dateline--week");
+  });
+
+  it("never adds the week plate to a press release lead (#467)", () => {
+    const html = withWeek(
+      { papers: 24, news: 6 },
+      chooseLead([pressRelease], null)!,
+    );
+    expect(html).not.toContain("lead__week");
+  });
+
   const PAPER_TITLE =
     "First-line chemotherapy + panitumumab (n=76) vs cetuximab (n=80) vs bevacizumab (n=85), RAS-wt mCRC, 2016-2024（Oncol Res 2026）";
   const PAPER_CONCLUSION =
