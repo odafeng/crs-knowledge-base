@@ -13,8 +13,7 @@
 .title {
   color: var(--ink-3);
   font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-weight: 600;
   padding-block-end: var(--space-2);
   border-block-end: 1px solid var(--line);
 }

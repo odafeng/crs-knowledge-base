@@ -28,7 +28,7 @@
 }
 .comment__author {
   color: var(--ink);
-  font-weight: 700;
+  font-weight: 600;
 }
 .comment__body {
   white-space: pre-wrap;
@@ -144,8 +144,7 @@
 .forum-gate__kicker {
   color: var(--brand);
   font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-weight: 600;
 }
 .forum-gate__action {
   display: flex;
@@ -177,15 +176,15 @@
   border-radius: var(--radius-chip);
   background: var(--sunken);
   color: var(--brand);
-  font-size: 0.72rem;
-  font-weight: 700;
+  font-size: 0.75rem;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .forum-gate__steps strong {
   display: block;
   color: var(--ink);
   font-size: var(--text-sm);
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.45;
 }
 .forum-gate__steps span {
@@ -209,7 +208,7 @@
 }
 .forum-thread__title {
   font-size: var(--text-base);
-  font-weight: 700;
+  font-weight: 600;
   color: var(--ink);
   text-decoration: none;
   overflow-wrap: anywhere;
@@ -658,7 +657,7 @@
 }
 .feed-card__latest-meta strong {
   color: var(--ink);
-  font-weight: 700;
+  font-weight: 600;
 }
 .feed-card__latest-text {
   color: var(--ink-2);
@@ -752,7 +751,7 @@
 .forum-tips h2 {
   color: var(--ink);
   font-size: var(--text-sm);
-  font-weight: 700;
+  font-weight: 600;
 }
 .forum-tips ul {
   display: grid;
@@ -837,7 +836,7 @@
   background: var(--sunken);
   color: var(--ink-2);
   font-size: var(--text-xs);
-  font-weight: 700;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .thread-replies__empty {

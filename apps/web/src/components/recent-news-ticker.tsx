@@ -98,7 +98,7 @@ export function RecentNewsTicker({ items }: { items: readonly TickerItem[] }) {
               aria-label="上一則近期新聞"
               onClick={() => step(-1)}
             >
-              ‹
+              <CtrlIcon d="m14.5 6-6 6 6 6" />
             </button>
             <span className={styles.counter} aria-hidden="true">
               {safeIndex + 1}/{count}
@@ -109,20 +109,29 @@ export function RecentNewsTicker({ items }: { items: readonly TickerItem[] }) {
               aria-label="下一則近期新聞"
               onClick={() => step(1)}
             >
-              ›
+              <CtrlIcon d="m9.5 6 6 6-6 6" />
             </button>
             <button
               type="button"
-              className={`${styles.ctrl} ${styles.ctrlPause}`}
+              className={styles.ctrl}
               aria-label={paused ? "繼續輪播" : "暫停輪播"}
               aria-pressed={paused}
               onClick={() => setPaused((p) => !p)}
             >
-              {paused ? "▶" : "❚❚"}
+              <CtrlIcon d={paused ? "M8 5.5v13l10-6.5z" : "M9 6v12M15 6v12"} />
             </button>
           </div>
         )}
       </div>
     </section>
+  );
+}
+
+/** Line icons for the controls; text glyphs like ▶ turn into colour emoji on some phones. */
+function CtrlIcon({ d }: { d: string }) {
+  return (
+    <svg className={styles.ctrlIcon} viewBox="0 0 24 24" aria-hidden="true">
+      <path d={d} />
+    </svg>
   );
 }

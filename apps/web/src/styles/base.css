@@ -44,7 +44,7 @@ h2,
 h3,
 h4 {
   margin: 0;
-  font-weight: 700;
+  font-weight: 600;
   line-height: var(--leading-tight);
   text-wrap: balance;
 }
@@ -165,7 +165,7 @@ button {
 /* Figures in running text and large numerals: Archivo, narrowed and heavy, tabular alignment. */
 .num {
   font-stretch: 86%;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.015em;
   font-variant-numeric: lining-nums tabular-nums;
 }
@@ -228,9 +228,8 @@ button {
 .ask-site__group {
   margin-block: var(--space-4) var(--space-2);
   font-size: var(--text-xs);
-  font-weight: 700;
+  font-weight: 600;
   color: var(--ink-3);
-  letter-spacing: 0.05em;
 }
 
 /* A paper with a summary carries a full Chinese title; set cleanly above the clinical abstract. */
@@ -246,7 +245,7 @@ mark.hl {
   border-block-end: 2px solid color-mix(in srgb, var(--mark) 55%, transparent);
   color: inherit;
   font-variant-numeric: tabular-nums;
-  font-weight: 700;
+  font-weight: 600;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
@@ -261,7 +260,7 @@ mark.hl {
   cursor: pointer;
   list-style-position: inside;
   font-size: var(--text-base);
-  font-weight: 700;
+  font-weight: 600;
 }
 .source-details[open] > summary {
   margin-block-end: var(--space-4);

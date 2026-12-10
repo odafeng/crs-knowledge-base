@@ -328,7 +328,7 @@ export function AccountSettings({
       )}
       {firstTime && (
         <p className="callout">
-          歡迎！請先設定公開顯示名稱。署名留言會顯示這個名稱；也可以選擇匿名留言，其他讀者看不到你的名稱。
+          歡迎加入。請先設定公開顯示名稱。署名留言會顯示這個名稱；也可以選擇匿名留言，其他讀者看不到你的名稱。
         </p>
       )}
       <form className="sign-in__form" onSubmit={save}>

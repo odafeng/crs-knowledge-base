@@ -217,7 +217,6 @@
 }
 .profile-hero__admin-label {
   color: var(--ink-3);
-  letter-spacing: 0.04em;
 }
 .profile-hero__admin a {
   color: var(--brand);
@@ -251,13 +250,12 @@
 .dash-stat__label {
   color: var(--ink-3);
   font-size: var(--text-xs);
-  font-weight: 700;
-  letter-spacing: 0.04em;
+  font-weight: 600;
 }
 .dash-stat__value {
   color: var(--ink);
   font-size: var(--text-2xl);
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.15;
 }
 .dash-stat__hint {
@@ -375,7 +373,7 @@
 }
 .activity-item__title {
   font-size: var(--text-sm);
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -493,7 +491,7 @@
   list-style: none;
 }
 .followed__list a {
-  font-weight: 700;
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 .followed__meta {
@@ -518,7 +516,7 @@
   vertical-align: middle;
 }
 .activity tr[aria-current] th {
-  font-weight: 700;
+  font-weight: 600;
 }
 
 /* Colorectal surgeon membership (H5 #127) & following papers for the daily comment digest (G8 #119) */
