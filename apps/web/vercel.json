@@ -1,0 +1,4 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "ignoreCommand": "sh \"$(git rev-parse --show-toplevel)/apps/web/scripts/vercel-ignore-build.sh\""
+}
