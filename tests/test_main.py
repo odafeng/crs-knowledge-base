@@ -332,3 +332,43 @@ def test_pipeline_opens_no_issues_for_score_three_or_unpublishable_papers():
     issues.assert_not_called()
     notify.assert_not_called()
     tracking.assert_called_once()
+
+
+# --- --summarize-missing (I6 #469) ----------------------------------------------------------------------------------
+
+
+def _summarize_missing(monkeypatch, report: dict, dry_run: bool = False):
+    import main
+
+    filled: list[tuple[str, list[str]]] = []
+    revalidated: list[bool] = []
+    monkeypatch.setenv(main.DATABASE_ENV, "postgresql://example")
+    monkeypatch.setattr(main, "ANTHROPIC_API_KEY", "key")
+    monkeypatch.setattr(main, "run_summaries", lambda url, dry_run: report)
+    monkeypatch.setattr("display_title.fill_new", lambda kind, ids: filled.append((kind, ids)))
+    monkeypatch.setattr(main, "revalidate_site", lambda: revalidated.append(True))
+    return main.summarize_missing(dry_run=dry_run), filled, revalidated
+
+
+def test_summarize_missing_titles_the_written_papers_and_purges_the_site(monkeypatch):
+    code, filled, revalidated = _summarize_missing(monkeypatch, {"written": ["a", "b"], "skipped": {"c": "no DOI"}})
+    assert code == 0
+    assert filled == [("paper", ["a", "b"])]
+    assert revalidated == [True]
+
+
+def test_summarize_missing_leaves_the_site_alone_when_nothing_was_written(monkeypatch):
+    code, filled, revalidated = _summarize_missing(monkeypatch, {"written": [], "skipped": {"c": "numbers"}})
+    assert code == 0 and filled == [] and revalidated == []
+
+
+def test_summarize_missing_writes_nothing_on_a_dry_run(monkeypatch):
+    code, filled, revalidated = _summarize_missing(monkeypatch, {"written": ["a"], "skipped": {}}, dry_run=True)
+    assert code == 0 and filled == [] and revalidated == []
+
+
+def test_summarize_missing_needs_the_database_and_the_key(monkeypatch):
+    import main
+
+    monkeypatch.delenv(main.DATABASE_ENV, raising=False)
+    assert main.summarize_missing() == 1

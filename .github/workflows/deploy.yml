@@ -418,7 +418,8 @@ jobs:
           REVALIDATE: ${{ vars.REVALIDATE_ENABLED }}
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
         run: |
-          SECRETS=GUTHUB_CONTENT_DATABASE_URL=guthub-content-database-url:latest,GH_TOKEN=paper-watch-github-token:latest
+          # ANTHROPIC_API_KEY: a paper accepted from a review issue gets its Chinese summary, as in Paper Watch (#469).
+          SECRETS=GUTHUB_CONTENT_DATABASE_URL=guthub-content-database-url:latest,GH_TOKEN=paper-watch-github-token:latest,ANTHROPIC_API_KEY=anthropic-api-key:latest
           ENV="GITHUB_REPOSITORY=${GITHUB_REPOSITORY}"
           if [ "$REVALIDATE" = true ]; then
             SECRETS="$SECRETS,GUTHUB_REVALIDATE_SECRET=revalidate-secret:latest"

@@ -22,6 +22,7 @@ failed, so the job-failure alert reports it.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -41,6 +42,7 @@ from accept_issue import accept  # noqa: E402
 from content_store import DATABASE_ENV, content_session  # noqa: E402
 from digest import is_digest  # noqa: E402
 from issue_data import extract  # noqa: E402
+from paper_summary import summarize_new  # noqa: E402
 from publish import PublishError, mark_reviewed, unpublish, unpublish_story  # noqa: E402
 from revalidate_site import revalidate_site  # noqa: E402
 
@@ -96,6 +98,16 @@ def pending(issues: list[Issue], owner: str) -> tuple[list[Issue], list[Issue]]:
     return accepts, unpublishes
 
 
+# accept_issue.accept reports a paper as "publish <id> (<file>)"; a retry returns the same line from the session.
+_PUBLISHED_PAPER = re.compile(r"^publish (\S+) \(")
+
+
+def published_paper(summary: str) -> str | None:
+    """The paper ID in accept's report, or None for commentary."""
+    match = _PUBLISHED_PAPER.match(summary)
+    return match.group(1) if match else None
+
+
 def accept_request(issue: Issue, today: str, gh: Gh, repo: str, conn: Any = None) -> bool:
     number, body = str(issue["number"]), issue["body"] or ""
     action = "publish_paper" if extract(body, "paper") else "publish_commentary"
@@ -111,6 +123,10 @@ def accept_request(issue: Issue, today: str, gh: Gh, repo: str, conn: Any = None
     gh("issue", "comment", number, "--repo", repo, "--body",
        f"已發布：{summary}。網站最多 5 分鐘後更新；要撤下請到 Actions 執行 Unpublish。")  # fmt: skip
     gh("issue", "close", number, "--repo", repo, "--reason", "completed")
+    # As Paper Watch does after publishing (I6 #469): the Chinese summary and display title. Never fatal; without
+    # ANTHROPIC_API_KEY it does nothing, and `main.py --summarize-missing` catches up later.
+    if paper_id := published_paper(summary):
+        summarize_new([paper_id])
     return True
 
 

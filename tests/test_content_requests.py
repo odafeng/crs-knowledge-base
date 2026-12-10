@@ -227,3 +227,41 @@ def test_digests_are_left_to_paper_watch():
     body = format_digest_body([{"pmid": "1", "topic": "generic-CRS", "title": "x"}], "2026-11-20")
     accepts, _ = content_requests.pending([issue(5, "owner", ["accepted", "paper-digest"], body=body)], "owner")
     assert accepts == []
+
+
+# --- the Chinese summary after an accepted paper (I6 #469) ----------------------------------------------------------
+
+
+def test_the_paper_id_is_read_from_accepts_report():
+    assert content_requests.published_paper("publish chiang-liver-limited (data/papers.json)") == "chiang-liver-limited"
+    assert content_requests.published_paper("publish commentary on bw-2025") is None
+
+
+class _Session:
+    done = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def record(self, summary: str) -> str:
+        return summary
+
+    kb = None
+
+
+@pytest.mark.parametrize(
+    ("report", "summarised"),
+    [("publish chiang-liver-limited (data/papers.json)", [["chiang-liver-limited"]]), ("publish commentary on bw", [])],
+)
+def test_an_accepted_paper_is_summarised_after_the_issue_is_closed(monkeypatch, report, summarised):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(content_requests, "content_session", lambda *a, **k: _Session())
+    monkeypatch.setattr(content_requests, "accept", lambda body, today, kb: report)
+    monkeypatch.setattr(content_requests, "summarize_new", calls.append)
+    gh = FakeGh([])
+    assert content_requests.accept_request(issue(12, "owner", ["accepted"], body="x"), TODAY, gh, REPO)
+    assert gh.did("issue", "close", "12")
+    assert calls == summarised
