@@ -226,12 +226,17 @@ describe("HomeLead", () => {
     expect(html).not.toMatch(/<script/i);
   });
 
-  it("headlines with the conclusion, not an over-long display_title, as escaped text", () => {
+  it("headlines with a display_title over 30 characters, as escaped text", () => {
     const display_title = `<b>${"長".repeat(28)}</b>`;
     const html = plain({ display_title, conclusion: "<em>重點</em>。其餘" });
-    expect(headlineOf(html)).toBe("&lt;em&gt;重點&lt;/em&gt;");
-    expect(html).not.toContain("長".repeat(28));
+    expect(headlineOf(html)).toBe(`&lt;b&gt;${"長".repeat(28)}&lt;/b&gt;`);
     expect(html).not.toMatch(/<(b|em)>/);
+  });
+
+  it("shows a title that only differs by invisible characters once (#443 L2)", () => {
+    const html = plain({ title: "\u200b原題\u3164 ", conclusion: "" });
+    expect(headlineOf(html)).toBe("原題");
+    expect(html).not.toContain("lead__source");
   });
 
   it("renders a display_title with zero-width and bidi characters without them", () => {
@@ -261,7 +266,7 @@ describe("HomeLead", () => {
     expect(headlineOf(html)).toBe("一兩句的重點");
   });
 
-  it("clamps the text lead's headline to two lines and dek to three, never the small title", () => {
+  it("clamps the text lead's headline and dek to three lines each, never the small title", () => {
     const css = readFileSync(
       new URL("../styles/layout.css", import.meta.url),
       "utf8",
@@ -271,7 +276,7 @@ describe("HomeLead", () => {
         new RegExp(`\n${selector.replace(/\./g, "\\.")} \\{([^}]*)\\}`),
       )?.[1] ?? "";
     for (const [selector, lines] of [
-      [".lead__grid--text .lead__headline", 2],
+      [".lead__grid--text .lead__headline", 3],
       [".lead__grid--text .lead__dek", 3],
     ] as const) {
       const body = rule(selector);

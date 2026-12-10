@@ -258,14 +258,14 @@ body {
   font-size: var(--text-base);
   line-height: 1.72;
 }
-/* Daily-pick text lead: a short headline of at most two lines on a phone, a three-line dek and the pick's own
+/* Daily-pick text lead: a short headline of at most three lines on a phone, a three-line dek and the pick's own
    title in small type. The press-release lead (.lead__grid without --text) keeps its look. */
 .lead__grid--text .lead__headline {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
   font-size: clamp(
     1.5rem,
     1.2rem + 1.3vw,

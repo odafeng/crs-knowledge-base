@@ -52,8 +52,12 @@ export async function loadPick(
  * Co, Cn and an Mn limit to `_HIDDEN`; `MAX_MARKS` = 2 is provisional, to be aligned with Ben's
  * display-title-coverage PR. Which code points count as Cn follows the JS engine's Unicode version, which may lag or
  * lead Python's.
+ *
+ * Also removed: characters that render blank but are not Cf, Co or Cn (#443 L1, aligned with `_BLANK` in #450): the
+ * Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the blank Braille pattern U+2800 and the object replacement
+ * character U+FFFC. Not `\p{Default_Ignorable_Code_Point}`: that would also strip VS16 (U+FE0F) from emoji.
  */
-const INVISIBLE = /[\p{Cf}\p{Co}\p{Cn}]/gu;
+const INVISIBLE = /[\p{Cf}\p{Co}\p{Cn}\u115F\u1160\u2800\u3164\uFFA0\uFFFC]/gu;
 const BREAKS = /[\p{Cc}\p{Zl}\p{Zp}]/gu;
 const MAX_MARKS = 2;
 const EXTRA_MARKS = new RegExp(`(\\p{Mn}{${MAX_MARKS}})\\p{Mn}+`, "gu");
@@ -71,21 +75,14 @@ export function cleanText(text: string): string {
 }
 
 /**
- * The most characters (code points, after `cleanText`) a `display_title` may have to be used as the headline; the
- * same limit as `MAX_CHARS` in scripts/display_title.py (#447), which also counts code points.
- */
-const DISPLAY_TITLE_MAX = 30;
-
-/**
- * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when it has 1 to 30
- * characters, else the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only
- * when that is empty. All three go through `cleanText` first. Length only decides whether `display_title` is used;
- * nothing is cut here, the CSS line clamp handles the rest.
+ * The large headline of a plain lead, for every kind of pick: Newsroom's `display_title` when it is not empty, else
+ * the conclusion's first sentence (up to its first "；", "。", "！" or "？"); the pick's title only when that is empty.
+ * All three go through `cleanText` first. No length check here: the backend owns the length, and the CSS line clamp
+ * (three lines) handles whatever is left.
  */
 export function leadHeadline(pick: Pick): string {
   const display = cleanText(pick.display_title ?? "");
-  const length = [...display].length;
-  if (length >= 1 && length <= DISPLAY_TITLE_MAX) return display;
+  if (display) return display;
   const sentence = cleanText(pick.conclusion.split(/[；。！？]/)[0] ?? "");
   return sentence || cleanText(pick.title);
 }
@@ -117,7 +114,7 @@ export function chooseLead(
       label: labelOf(pick),
       event: url.startsWith("/news/events/"),
       headline: leadHeadline(pick),
-      title: pick.title,
+      title: cleanText(pick.title),
       conclusion: pick.conclusion,
       url,
       date: pick.date,
