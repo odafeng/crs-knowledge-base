@@ -24,6 +24,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import logging
 import re
 import socket
 import ssl
@@ -34,8 +35,11 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from html import escape, unescape
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard response cap
 MAX_REDIRECTS = 5
@@ -511,17 +515,31 @@ def _strip_html(raw: str) -> str:
     return re.sub(r"\s+", " ", unescape(_TAG_RE.sub(" ", raw))).strip()
 
 
-def _parse_iso_date(raw: str | None) -> str | None:
-    if not raw:
+def _parse_iso_date(raw: str | None, source_id: str | None = None) -> str | None:
+    """Return the YYYY-MM-DD calendar date written in ``raw``, or None.
+
+    RFC 822 dates (RSS pubDate, e.g. ``Mon, 19 Oct 2026 12:19:38 EDT``) keep the day in their own offset: no
+    conversion to UTC, Asia/Taipei or the machine's zone (#455). A naive parse (unknown zone, ``-0000``) is not
+    trusted. When ``source_id`` is given, an unparseable date is logged with only the id and the string's length.
+    """
+    if not raw or not raw.strip():
         return None
     m = re.search(r"(\d{4}-\d{2}-\d{2})", raw)
     if m:
         return m.group(1)
-    for fmt in ("%a, %d %b %Y %H:%M:%S %Z", "%a, %d %b %Y %H:%M:%S %z", "%Y/%m/%d"):
+    try:
+        parsed = parsedate_to_datetime(raw.strip())
+        if parsed.tzinfo is not None:
+            return parsed.date().isoformat()
+    except (TypeError, ValueError):
+        pass
+    for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%Y/%m/%d"):
         try:
             return datetime.strptime(raw.strip(), fmt).date().isoformat()
         except ValueError:
             continue
+    if source_id is not None:
+        logger.warning("unparseable date from source %s (length %d); keeping the item undated", source_id, len(raw))
     return None
 
 
@@ -600,11 +618,11 @@ def parse_fda_oncology_feed(xml_bytes: bytes) -> list[CandidateEvent]:
         title = _strip_html(item.findtext("title") or "")
         link = _https_fda_link((item.findtext("link") or "").strip())
         desc = _strip_html(item.findtext("description") or "")
-        pub_date = _parse_iso_date(item.findtext("pubDate"))
         if not title or link is None:
             continue
         if not _CRC_RE.search(f"{title} {desc}"):
             continue
+        pub_date = _parse_iso_date(item.findtext("pubDate"), source_id="fda-oncology")
         canon = canonicalize_url(link)
         doi, nct = _extract_identifiers(f"{title} {desc}")
         stage = "safety" if "safety" in title.lower() or "warning" in title.lower() else "approval"
