@@ -201,7 +201,8 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
     assert summary["sources_fetched"] == 1 and summary["sources_with_items"] == 1
     assert summary["draft"] == {
         "status": "budget_stopped", "candidates": 5, "drafted": 2, "published": 1, "stored_draft": 0, "held": 1,
-        "rejected": 1, "budget_stopped": 2, "not_selected": 0, "budget_cap": "daily_drafts", "drafts_today": 3,
+        "rejected": 1, "budget_stopped": 2, "not_selected": 0, "no_valid_short_title": 0,
+        "budget_cap": "daily_drafts", "drafts_today": 3,
     }  # fmt: skip
     assert summary["auto_publish"] == 1
 
