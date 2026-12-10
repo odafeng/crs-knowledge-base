@@ -711,6 +711,7 @@ def test_a_backlog_item_from_a_source_polled_before_is_kept_but_not_drafted() ->
         return [backlog, fresh], health
 
     with _connect() as conn, conn.transaction(force_rollback=True):
+        pipeline.sync_source_registry(conn)  # the registry rows exist only once seeded
         conn.execute("update app.news_source_registry set last_success_at = now() where id = 'fda-oncology'")
         out = pipeline.collect_direct(conn, collect, date(2026, 12, 11))
         assert out["sources"]["fda-oncology"] == {"ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0}
