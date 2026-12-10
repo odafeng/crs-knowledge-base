@@ -84,7 +84,7 @@ let browser;
   await device.goto(linkA);
   await device.waitForURL(/\/account\/\?welcome=1/);
   check(!device.url().includes('token_hash'), 'callback: token left in the address bar');
-  await device.getByText('歡迎！請先設定公開顯示名稱').waitFor();
+  await device.getByText('歡迎加入。請先設定公開顯示名稱').waitFor();
   check((await device.getByRole('textbox', { name: '顯示名稱' }).inputValue()) === '', 'account A: name field not empty for a new reader');
   await setName(device, '   ');
   await device.getByText('請填寫顯示名稱').waitFor();
