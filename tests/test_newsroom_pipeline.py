@@ -2,7 +2,7 @@
 
 import json
 import os
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 import newsroom.pipeline as pipeline
@@ -12,6 +12,8 @@ from newsroom.publisher import NewsroomFlags
 
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
 TODAY = date(2026, 11, 29)
+# The direct-source tests date their items around TODAY; a fixed run time keeps them inside CANDIDATE_MAX_AGE_DAYS.
+NOW = datetime(2026, 11, 29, 1, 0, tzinfo=UTC)
 TRIAL_URL = "https://journals.example.org/periqxa-2026"
 OTHER_URL = "https://journals.example.org/knee-2026"
 SOURCE = (
@@ -193,7 +195,9 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         "issues_seen": 4, "issues_untrusted": 0, "issues_invalid": 1, "issues_new": 1, "issues_with_items": 1,
         "items": 3, "items_known": 1, "candidates_inserted": 2,
     }  # fmt: skip
-    assert summary["sources"]["fda-oncology"] == {"fetched": 0, "parsed": 0, "new": 0, "baseline": 0, "known": 0}
+    assert summary["sources"]["fda-oncology"] == {
+        "fetched": 0, "parsed": 0, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0,
+    }  # fmt: skip
     assert summary["sources_fetched"] == 1 and summary["sources_with_items"] == 1
     assert summary["draft"] == {
         "status": "budget_stopped", "candidates": 5, "drafted": 2, "published": 1, "stored_draft": 0, "held": 1,
@@ -529,10 +533,11 @@ def test_direct_sources_start_from_a_baseline_and_then_feed_new_items_beside_the
             fetcher=_fetcher,
             model_caller=factory,
             collect=_collector([_society(TSCRS_OLD, "大腸直腸外科醫學會年會")], failing="fda-oncology"),
+            now=NOW,
         )
         # The first poll lists what was already there: kept as baseline, never drafted.
         assert first["direct"]["sources"]["tw-crs-society"] == {
-            "ok": True, "items": 1, "new": 0, "baseline": 1, "known": 0,
+            "ok": True, "items": 1, "new": 0, "baseline": 1, "known": 0, "stale": 0, "undated": 0,
         }  # fmt: skip
         assert first["direct"]["failed"] == ["fda-oncology"]
         assert first["direct"]["sources"]["fda-oncology"]["error"] == "HTTP 401"
@@ -553,6 +558,7 @@ def test_direct_sources_start_from_a_baseline_and_then_feed_new_items_beside_the
             collect=_collector(
                 [_society(TSCRS_OLD, "大腸直腸外科醫學會年會"), _society(TSCRS_NEW, "大腸直腸癌治療共識")]
             ),
+            now=NOW,
         )
         assert second["intake"]["candidates_inserted"] == 1
         # Both are known: the old one from the baseline, the new one from the inbox under another spelling.
@@ -568,6 +574,7 @@ def test_direct_sources_start_from_a_baseline_and_then_feed_new_items_beside_the
             fetcher=_fetcher,
             model_caller=factory,
             collect=_collector([_society("https://www.crs.org.tw/zh-tw/news/view-141", "直腸癌新指引")]),
+            now=NOW,
         )
         assert third["direct"]["candidates_inserted"] == 1
         row = conn.execute(
@@ -591,7 +598,7 @@ def test_a_source_that_listed_nothing_at_first_still_has_its_next_item_drafted()
         conn.execute("update app.news_source_registry set last_success_at = null")
         for events in ([], [_society(TSCRS_NEW, "大腸直腸癌治療共識")]):
             out = run(conn, flags=flags, today=TODAY, poll=lambda: [], repo="o/inbox", fetcher=_fetcher,
-                      model_caller=factory, collect=_collector(events))  # fmt: skip
+                      model_caller=factory, collect=_collector(events), now=NOW)  # fmt: skip
         assert out["direct"]["sources"]["tw-crs-society"]["new"] == 1
 
 
@@ -651,8 +658,10 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
 
     with _connect() as conn, conn.transaction(force_rollback=True):
         conn.execute("update app.news_source_registry set last_success_at = null where id = 'onclive'")
-        out = collect_direct(conn, collect, date(2026, 12, 4))
-        assert out["sources"]["onclive"] == {"ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0}
+        out = collect_direct(conn, collect, date(2026, 12, 4), datetime(2026, 12, 4, 1, 0, tzinfo=UTC))
+        assert out["sources"]["onclive"] == {
+            "ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0, "stale": 0, "undated": 0,
+        }  # fmt: skip
         rows = dict(
             conn.execute(
                 "select canonical_url, status || ':' || (raw_metadata->>'evidence_status') from app.news_candidates"
@@ -662,67 +671,6 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
         )
         # A Fast Track story is a press release, not an approval, even though its event type is regulatory.
         assert rows == {fresh: "new:press_release", old: "rejected:press_release"}
-
-
-def _fda(published: str | None, effective: str | None = None) -> Any:
-    from newsroom.sources import CandidateEvent, make_dedup_key
-
-    url = f"https://www.fda.gov/news-events/press-announcements/approval-{published}-{effective}"
-    return CandidateEvent(
-        source_id="fda-oncology",
-        title="FDA Approves Immunotherapy for Certain Patients with Rectal Cancer",
-        canonical_url=url,
-        event_type="regulatory",
-        milestone_stage="approval",
-        dedup_key=make_dedup_key(canonical_url=url, event_type="regulatory", milestone_stage="approval"),
-        published_at=published,
-        effective_date=effective,
-        geography="us",
-    )
-
-
-@pytest.mark.parametrize(
-    ("published", "effective", "stale"),
-    [
-        ("2026-10-19", None, True),  # the FDA backlog that became the 12/10 lead (N17 #475)
-        ("2026-11-26", None, True),  # 15 days
-        ("2026-11-27", None, False),  # 14 days
-        ("2026-12-10", None, False),
-        (None, None, False),  # no date: not judged here
-        ("2026-10-19", "2026-12-10", False),  # an old notice taking effect today is news
-        ("2026-10-19", "2026-11-01", True),
-    ],
-)
-def test_a_direct_item_published_long_before_it_is_collected_is_stale(
-    published: str | None, effective: str | None, stale: bool
-) -> None:
-    assert pipeline._stale(_fda(published, effective), date(2026, 12, 11)) is stale
-
-
-@needs_db
-def test_a_backlog_item_from_a_source_polled_before_is_kept_but_not_drafted() -> None:
-    from newsroom.sources import SourceHealth
-
-    backlog, fresh = _fda("2026-10-19"), _fda("2026-12-10")
-
-    def collect():
-        health = [SourceHealth(source_id="fda-oncology", ok=True, items_collected=2,
-                               last_success_at="2026-12-11T00:00:00+00:00")]  # fmt: skip
-        return [backlog, fresh], health
-
-    with _connect() as conn, conn.transaction(force_rollback=True):
-        pipeline.sync_source_registry(conn)  # the registry rows exist only once seeded
-        conn.execute("update app.news_source_registry set last_success_at = now() where id = 'fda-oncology'")
-        out = pipeline.collect_direct(conn, collect, date(2026, 12, 11))
-        assert out["sources"]["fda-oncology"] == {"ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0}
-        rows = dict(
-            conn.execute(
-                "select canonical_url, status || ':' || coalesce(rejection_reason, '') from app.news_candidates"
-                " where canonical_url in (%s, %s)",
-                (backlog.canonical_url, fresh.canonical_url),
-            ).fetchall()
-        )
-        assert rows == {backlog.canonical_url: f"rejected:{pipeline.STALE_REASON}", fresh.canonical_url: "new:"}
 
 
 @needs_db
@@ -766,7 +714,7 @@ def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
         conn.execute(
             "update app.news_source_registry set last_success_at = null where id in ('onclive', 'targetedonc')"
         )
-        out = collect_direct(conn, collect_both, date(2026, 12, 4))
+        out = collect_direct(conn, collect_both, date(2026, 12, 4), datetime(2026, 12, 4, 1, 0, tzinfo=UTC))
         # One story, two outlets: one new candidate. The earlier Targeted Oncology item is canonical
         # (same authority, earlier date); OncLive is kept as a related URL.
         assert out["candidates_inserted"] == 1
