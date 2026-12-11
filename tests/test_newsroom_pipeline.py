@@ -119,6 +119,7 @@ def test_collect_flag_off_reads_nothing() -> None:
         repo="o/inbox",
         fetcher=_fetcher,
         model_caller=factory,
+        now=NOW,
     )
     assert out["intake"] == "disabled"
     assert polled == [] and calls == []
@@ -143,7 +144,7 @@ def test_a_run_ends_with_one_numbers_only_summary_row_and_log_line(capsys: pytes
     conn = RecordingConn()
     factory, _ = _caller(_draft())
     out = run(conn, flags=NewsroomFlags(), today=TODAY, poll=lambda: [], repo="o/inbox", fetcher=_fetcher,
-              model_caller=factory)  # fmt: skip
+              model_caller=factory, now=NOW)  # fmt: skip
     assert [(stage, status) for stage, status, _ in conn.runs] == [("intake", "disabled"), ("summary", "disabled")]
     (line,) = capsys.readouterr().out.splitlines()
     logged = json.loads(line)
@@ -193,10 +194,11 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         assert leaked not in text
     assert summary["intake"] == {
         "issues_seen": 4, "issues_untrusted": 0, "issues_invalid": 1, "issues_new": 1, "issues_with_items": 1,
-        "items": 3, "items_known": 1, "candidates_inserted": 2,
+        "items": 3, "items_known": 1, "items_stale": 0, "items_undated": 0, "items_future": 0,
+        "candidates_inserted": 2,
     }  # fmt: skip
     assert summary["sources"]["fda-oncology"] == {
-        "fetched": 0, "parsed": 0, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0,
+        "fetched": 0, "parsed": 0, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "future": 0,
     }  # fmt: skip
     assert summary["sources_fetched"] == 1 and summary["sources_with_items"] == 1
     assert summary["draft"] == {
@@ -230,7 +232,7 @@ def test_a_summary_row_that_cannot_be_stored_does_not_stop_the_run(capsys: pytes
     conn = RecordingConn(fail_on="summary")
     factory, _ = _caller(_draft())
     out = run(conn, flags=NewsroomFlags(), today=TODAY, poll=lambda: [], repo="o/inbox", fetcher=_fetcher,
-              model_caller=factory)  # fmt: skip
+              model_caller=factory, now=NOW)  # fmt: skip
     assert out["intake"] == "disabled"
     logged = json.loads(capsys.readouterr().out)
     assert logged["summary_row"] == "not stored: RuntimeError" and "secret.example" not in json.dumps(logged)
@@ -284,6 +286,7 @@ def test_shadow_run_stores_a_gated_event_as_a_draft_and_publishes_nothing() -> N
             repo="o/inbox",
             fetcher=_fetcher,
             model_caller=factory,
+            now=NOW,
         )
         assert out["intake"]["candidates_inserted"] == 2
         assert out["intake"]["outcomes"] == {"ingested": 1, "isolated_test": 1}
@@ -317,6 +320,7 @@ def test_shadow_run_stores_a_gated_event_as_a_draft_and_publishes_nothing() -> N
             repo="o/inbox",
             fetcher=_fetcher,
             model_caller=factory,
+            now=NOW,
         )
         assert again["intake"]["outcomes"] == {"duplicate_noop": 2}
         assert again["draft"]["candidates"] == 0 and len(calls) == 1
@@ -340,6 +344,7 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             fetcher=_fetcher,
             model_caller=factory,
             revalidate_fn=lambda: published_revalidations.append(True),
+            now=NOW,
         )
         event = out["draft"]["events"][0]
         assert event["published"] is True and published_revalidations == [True]
@@ -363,6 +368,7 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             repo="o/inbox",
             fetcher=_fetcher,
             model_caller=factory,
+            now=NOW,
         )
         assert noop["draft"]["candidates"] == 0
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
@@ -397,6 +403,7 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
             repo="o/inbox",
             fetcher=lambda url: SOURCE.encode() if url in (TRIAL_URL, other_url) else OTHER_SOURCE.encode(),
             model_caller=bad,
+            now=NOW,
         )
         assert blocked["draft"]["counts"] == {"gate_hold": 1}
         (stopped,) = blocked["draft"]["rejections"]
@@ -432,6 +439,7 @@ def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budge
             repo="o/inbox",
             fetcher=_fetcher,
             model_caller=paid_factory,
+            now=NOW,
         )
         assert outsider["intake"]["candidates_inserted"] == 0
         assert "untrusted author" in outsider["intake"]["invalid"][0]
@@ -447,6 +455,7 @@ def test_an_outsider_issue_is_skipped_and_a_failed_draft_still_charges_the_budge
                 repo="o/inbox",
                 fetcher=_fetcher,
                 model_caller=paid_factory,
+                now=NOW,
             )
         failed = conn.execute(
             "select estimated_cost_usd, drafts_created from app.news_runs where stage = 'draft' and status = 'failed'"
@@ -478,6 +487,7 @@ def test_a_source_that_cannot_be_fetched_is_logged_with_its_reason() -> None:
             repo="o/inbox",
             fetcher=blocked,
             model_caller=factory,
+            now=NOW,
         )
         assert out["draft"]["counts"] == {"rejected": 1} and calls == []
         (stopped,) = out["draft"]["rejections"]
@@ -538,7 +548,7 @@ def test_direct_sources_start_from_a_baseline_and_then_feed_new_items_beside_the
         )
         # The first poll lists what was already there: kept as baseline, never drafted.
         assert first["direct"]["sources"]["tw-crs-society"] == {
-            "ok": True, "items": 1, "new": 0, "baseline": 1, "known": 0, "stale": 0, "undated": 0,
+            "ok": True, "items": 1, "new": 0, "baseline": 1, "known": 0, "stale": 0, "undated": 0, "future": 0,
         }  # fmt: skip
         assert first["direct"]["failed"] == ["fda-oncology"]
         assert first["direct"]["sources"]["fda-oncology"]["error"] == "HTTP 401"
@@ -612,7 +622,7 @@ def test_direct_sources_that_cannot_start_leave_the_inbox_path_running() -> None
     with _connect() as conn, conn.transaction(force_rollback=True):
         out = run(conn, flags=NewsroomFlags(collect_enabled=True, draft_enabled=False), today=TODAY,
                   poll=lambda: [{"number": 22, "body": _body(ITEMS[:1], batch_id="b-22"), "author_association": "OWNER"}],
-                  repo="o/inbox", fetcher=_fetcher, model_caller=factory, collect=broken)  # fmt: skip
+                  repo="o/inbox", fetcher=_fetcher, model_caller=factory, collect=broken, now=NOW)  # fmt: skip
         assert out["intake"]["candidates_inserted"] == 1
         assert out["direct"] == {"error": "RuntimeError: registry unavailable"}
 
@@ -661,7 +671,7 @@ def test_a_new_news_source_keeps_recent_items_on_its_first_poll_and_its_evidence
         conn.execute("update app.news_source_registry set last_success_at = null where id = 'onclive'")
         out = collect_direct(conn, collect, date(2026, 12, 4), datetime(2026, 12, 4, 1, 0, tzinfo=UTC))
         assert out["sources"]["onclive"] == {
-            "ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0, "stale": 0, "undated": 0,
+            "ok": True, "items": 2, "new": 1, "baseline": 1, "known": 0, "stale": 0, "undated": 0, "future": 0,
         }  # fmt: skip
         rows = dict(
             conn.execute(
@@ -739,6 +749,9 @@ def test_two_outlets_reporting_arr217_become_one_candidate() -> None:
 def test_a_news_radar_delivery_is_counted_in_the_summary_and_the_alert_view() -> None:
     from test_newsroom_intake import RADAR_ITEMS, radar_body
 
+    # The radar items are dated 2026-12-05..07, so the run is pinned to the day after the delivery (#462).
+    radar_now = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
+
     issues = [
         {"number": 31, "body": radar_body(RADAR_ITEMS, batch_id="guthub-radar-2026-12-08-0700"),
          "author_association": "OWNER"},
@@ -749,10 +762,11 @@ def test_a_news_radar_delivery_is_counted_in_the_summary_and_the_alert_view() ->
     flags = NewsroomFlags(collect_enabled=True, draft_enabled=False)
     with _connect() as conn, conn.transaction(force_rollback=True):
         out = run(conn, flags=flags, today=TODAY, poll=lambda: issues, repo="o/inbox", fetcher=_fetcher,
-                  model_caller=factory)  # fmt: skip
+                  model_caller=factory, now=radar_now)  # fmt: skip
         assert out["summary"]["intake"] == {
             "issues_seen": 3, "issues_untrusted": 1, "issues_invalid": 0, "issues_new": 2, "issues_with_items": 1,
-            "items": 3, "items_known": 0, "candidates_inserted": 3,
+            "items": 3, "items_known": 0, "items_stale": 0, "items_undated": 0, "items_future": 0,
+            "candidates_inserted": 3,
         }  # fmt: skip
         assert out["summary"]["status"] == "partial" and out["summary"]["draft"]["status"] == "disabled"
         stored = conn.execute(
@@ -761,7 +775,7 @@ def test_a_news_radar_delivery_is_counted_in_the_summary_and_the_alert_view() ->
         assert stored is not None and "http" not in stored[0] and "Fast Track" not in stored[0]
         # The second delivery of the same inbox is all duplicates: nothing new, so nothing for the alert to see.
         again = run(conn, flags=flags, today=TODAY, poll=lambda: issues, repo="o/inbox", fetcher=_fetcher,
-                    model_caller=factory)  # fmt: skip
+                    model_caller=factory, now=radar_now)  # fmt: skip
         assert again["summary"]["intake"]["issues_new"] == 0 and again["summary"]["intake"]["items"] == 0
         row = conn.execute(
             "select issues_with_items, items, candidates_inserted, draft_status, auto_publish, budget_cap"
@@ -783,6 +797,7 @@ def test_held_and_gate_stopped_candidates_are_marked_for_the_admin_list() -> Non
             repo="o/inbox",
             fetcher=_fetcher,
             model_caller=bad,
+            now=NOW,
         )
         assert out["draft"]["counts"] == {"gate_hold": 1, "not_selected": 1}
         assert out["summary"]["draft"]["held"] == 1
