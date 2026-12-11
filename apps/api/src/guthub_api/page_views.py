@@ -75,6 +75,9 @@ def record_page_view(body: PageView, db: Db, request: Request) -> Response:
         raise HTTPException(status_code=429, detail="Too many page views; try again in a minute")
     day = datetime.now(TAIPEI).date()
     with db.transaction():
+        # One lock for the site, so instances cannot all pass the daily count at the limit (as feedback does). Views
+        # are a few hundred a day, so waiting on it costs nothing a reader notices.
+        db.execute("select pg_advisory_xact_lock(hashtext('app.page_views'))")
         today = db.execute("select count(*) as n from app.page_views where day = %s", (day,)).fetchone()
         if today is not None and today["n"] >= request.app.state.settings.page_view_daily_limit:
             return _done()
