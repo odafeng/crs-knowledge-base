@@ -1,7 +1,7 @@
 """How old, or how far ahead, a candidate's date may be: one rule for the direct sources and the inbox.
 
-ADR-0052 (#460, #475) set it for collect_direct; #462 applies the same rule to the inbox's ingest_batch and adds the
-future-date limit to both. It lives here, not in pipeline.py, because intake.py cannot import pipeline.py (pipeline
+ADR-0052 (#460, #475) set it for collect_direct; #462 (ADR-0054) applies the same rule to the inbox's ingest_batch,
+without the effective-date exception, and adds the future-date limit to both. It lives here, not in pipeline.py, because intake.py cannot import pipeline.py (pipeline
 imports intake).
 """
 
@@ -21,6 +21,9 @@ CANDIDATE_MAX_AGE_DAYS = 14
 # An item dated more than this many days after the run's UTC date is a bad date, not news from the future (#462).
 # Two days covers a source a day ahead of UTC and an item stamped for the next morning.
 CANDIDATE_MAX_FUTURE_DAYS = 2
+# The effective-date exception (#475) holds for an effective date no more than this many days after the run's UTC
+# date (ADR-0054). A date like 9999-12-31 is a bad date, not a rule that takes effect some day.
+EFFECTIVE_DATE_MAX_AHEAD_DAYS = 365
 # HTML list pages that never carry a date; they rely on their baseline instead. Only a missing date is excused:
 # a dated item from these sources older than CANDIDATE_MAX_AGE_DAYS is still skipped (ADR-0052). The match is
 # exact: no case folding or trimming, and the inbox's empty source id is never on it (#462).
@@ -63,24 +66,32 @@ def candidate_age_days(ev: CandidateEvent, now: datetime) -> int | None:
     return (require_aware(now).astimezone(UTC).date() - published).days
 
 
-def takes_effect_soon(ev: CandidateEvent, now: datetime) -> bool:
-    """Its effective date is no more than CANDIDATE_MAX_AGE_DAYS past, or still ahead (#475): a regulatory change
-    is news on the day it takes effect, however long ago it was announced."""
+def effective_date_excuses_age(ev: CandidateEvent, now: datetime) -> bool:
+    """The item is kept for its effective date (#475): a regulatory change is news on the day it takes effect,
+    however long ago it was announced.
+
+    Only when both dates can be trusted (ADR-0054): published_at must be readable, and the effective date must be
+    readable, no more than CANDIDATE_MAX_AGE_DAYS past and no more than EFFECTIVE_DATE_MAX_AHEAD_DAYS ahead of the
+    run's UTC date. An undated item, or one "taking effect" on 9999-12-31, falls back to the ordinary rule."""
+    if read_date(ev.published_at) is None:
+        return False
     effective = read_date(ev.effective_date)
     if effective is None:
         return False
-    return (require_aware(now).astimezone(UTC).date() - effective).days <= CANDIDATE_MAX_AGE_DAYS
+    days_past = (require_aware(now).astimezone(UTC).date() - effective).days
+    return -EFFECTIVE_DATE_MAX_AHEAD_DAYS <= days_past <= CANDIDATE_MAX_AGE_DAYS
 
 
-def skip_reason(ev: CandidateEvent, now: datetime) -> str | None:
+def skip_reason(ev: CandidateEvent, now: datetime, *, allow_effective_date_exception: bool) -> str | None:
     """Why the event may not become a candidate ("future", "undated" or "stale"), or None to keep it.
 
-    A published_at more than CANDIDATE_MAX_FUTURE_DAYS ahead is skipped even when the effective date is near: the
-    date is wrong, so nothing else about the item's timing can be trusted."""
+    allow_effective_date_exception is True for the direct sources and False for the inbox, whose items are judged
+    by published_at alone (ADR-0054). A published_at more than CANDIDATE_MAX_FUTURE_DAYS ahead is skipped even when
+    the effective date is near: the date is wrong, so nothing else about the item's timing can be trusted."""
     age = candidate_age_days(ev, now)
     if age is not None and -age > CANDIDATE_MAX_FUTURE_DAYS:
         return "future"
-    if takes_effect_soon(ev, now):
+    if allow_effective_date_exception and effective_date_excuses_age(ev, now):
         return None
     if age is None:
         return None if ev.source_id in UNDATED_ALLOWED_SOURCES else "undated"

@@ -51,7 +51,7 @@ SUPPORTED_SCHEMA_VERSIONS = frozenset({"1.0", "1.1"})
 VALID_EVENT_TYPES = frozenset({"regulatory", "guideline", "trial", "society", "device", "safety", "clinical"})
 _FENCED_JSON_RE = re.compile(r"```json[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
 _HTTPS_URL_RE = re.compile(r"^https://[^\s<>\"']+$")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def _item_event(item: dict[str, Any]) -> CandidateEvent:
@@ -146,7 +146,7 @@ def canonical_payload_hash(payload: dict[str, Any]) -> str:
 def _validate_optional_date(value: Any, field: str) -> str | None:
     if value is None or value == "":
         return None
-    if not isinstance(value, str) or not _DATE_RE.match(value):
+    if not isinstance(value, str) or not _DATE_RE.fullmatch(value):
         raise IntakeValidationError(f"{field} must be YYYY-MM-DD, got {value!r}")
     return value
 
@@ -272,7 +272,8 @@ def ingest_batch(
     Items go through the same age gate as collect_direct (ADR-0052, #462): an item with no date, one more than
     CANDIDATE_MAX_AGE_DAYS old, or one dated more than CANDIDATE_MAX_FUTURE_DAYS ahead is left out of
     app.news_candidates and counted under "stale", "undated" or "future". The inbox has no source_id, so no item is
-    excused for being undated. The batch row itself is still recorded with its full item_count.
+    excused for being undated, and its items are judged by published_at alone: the effective-date exception of the
+    direct sources does not apply (ADR-0054). The batch row itself is still recorded with its full item_count.
     """
     now = require_aware(now or datetime.now(UTC))
     from psycopg.types.json import Jsonb
@@ -353,7 +354,7 @@ def ingest_batch(
             existing = load_existing_stories(conn, today)
             fresh = []
             for item in batch.items:
-                reason = skip_reason(_item_event(item), now)
+                reason = skip_reason(_item_event(item), now, allow_effective_date_exception=False)
                 if reason is None:
                     fresh.append(item)
                     continue

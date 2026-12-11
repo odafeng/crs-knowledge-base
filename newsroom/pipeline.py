@@ -177,7 +177,8 @@ def _fresh_on_first_poll(ev: CandidateEvent, today: date) -> bool:
 def drop_old_candidates(
     events: list[CandidateEvent], now: datetime
 ) -> tuple[list[CandidateEvent], dict[str, dict[str, int]]]:
-    """Keep events at most CANDIDATE_MAX_AGE_DAYS old, and any that take effect within that window or later; skip
+    """Keep events at most CANDIDATE_MAX_AGE_DAYS old, and dated ones that take effect within that window or up to
+    EFFECTIVE_DATE_MAX_AHEAD_DAYS ahead (ADR-0054); skip
     older ones, undated ones outside UNDATED_ALLOWED_SOURCES and ones dated more than CANDIDATE_MAX_FUTURE_DAYS
     ahead (newsroom.freshness). Returns the kept events and, per source, how many were skipped for each reason.
 
@@ -185,7 +186,7 @@ def drop_old_candidates(
     kept: list[CandidateEvent] = []
     skipped: dict[str, dict[str, int]] = {}
     for ev in events:
-        reason = skip_reason(ev, now)
+        reason = skip_reason(ev, now, allow_effective_date_exception=True)
         if reason is None:
             kept.append(ev)
             continue
