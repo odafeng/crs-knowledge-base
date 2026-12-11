@@ -1506,6 +1506,24 @@ paths:
         '503': {$ref: '#/components/responses/Unavailable'}
       description: 'No session needed; none is stored with the message, nor any IP address. Limited per client per
         minute and per Taiwan day across the site. Set Cache-Control: no-store.'
+  /page-views:
+    post:
+      operationId: recordPageView
+      summary: One page view on the production site, counted for the maintainer's daily report (ADR-0053).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PageViewRequest'}
+      responses:
+        '204': {description: 'Counted, or dropped: a page that is not counted, a known crawler, or past the daily limit.'}
+        '422': {$ref: '#/components/responses/InvalidRequest'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+      description: 'No session needed; none is stored, nor any IP address or browser string. The visitor is a hash of
+        the address and browser string with a salt kept only for that Taiwan day. Limited per client per minute and per
+        Taiwan day across the site. Set Cache-Control: no-store.'
   /admin/feedback:
     get:
       operationId: listFeedback
@@ -1979,6 +1997,17 @@ components:
       required: [status]
       properties:
         status: {type: string, enum: [received]}
+    PageViewRequest:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^/[^\s?#]*$'
+          description: The page's path, without query string or fragment.
     FeedbackHandled:
       type: object
       additionalProperties: false
