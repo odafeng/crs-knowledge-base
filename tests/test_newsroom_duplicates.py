@@ -4,7 +4,7 @@ against the test database (skipped without GUTHUB_TEST_DATABASE_URL unless GUTHU
 import json
 import os
 import re
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +111,7 @@ def test_the_dedupe_migrations_never_delete_or_drop_data() -> None:
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
 needs_db = pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
 TODAY = date(2026, 11, 29)
+NOW = datetime(2026, 11, 29, 1, 0, tzinfo=UTC)
 TRIAL_URL = "https://journals.example.org/periqxa-2026"
 SOURCE = (
     "<html><body><h1>PERIQxA trial</h1><p>In this multicentre randomised double-blind trial after perianal abscess "
@@ -157,6 +158,7 @@ def _run(conn: Any, issues: list[dict[str, Any]] | None = None) -> dict[str, Any
         repo="o/inbox",
         fetcher=lambda url: SOURCE.encode(),
         model_caller=factory,
+        now=NOW,
     )
 
 

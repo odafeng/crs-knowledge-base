@@ -1536,7 +1536,7 @@ def test_the_newsroom_run_titles_an_event_before_publishing_and_a_revision_clear
     from newsroom.pipeline import run
     from newsroom.publisher import NewsroomFlags, apply_review_action
 
-    from test_newsroom_pipeline import ITEMS, TODAY, _body, _caller, _draft, _fetcher
+    from test_newsroom_pipeline import ITEMS, NOW, TODAY, _body, _caller, _draft, _fetcher
 
     factory, draft_calls = _caller(_draft())
     title_calls: list[str] = []
@@ -1558,6 +1558,7 @@ def test_the_newsroom_run_titles_an_event_before_publishing_and_a_revision_clear
             fetcher=_fetcher,
             model_caller=factory,
             title_caller=title_factory,
+            now=NOW,
         )
         event = out["draft"]["events"][0]
         assert event["published"] is True and event["display_title"] is True
@@ -1584,7 +1585,7 @@ def test_a_refused_title_leaves_the_published_event_with_null() -> None:
     from newsroom.pipeline import run
     from newsroom.publisher import NewsroomFlags
 
-    from test_newsroom_pipeline import ITEMS, TODAY, _body, _caller, _draft, _fetcher
+    from test_newsroom_pipeline import ITEMS, NOW, TODAY, _body, _caller, _draft, _fetcher
 
     factory, _ = _caller(_draft())
 
@@ -1601,6 +1602,7 @@ def test_a_refused_title_leaves_the_published_event_with_null() -> None:
             fetcher=_fetcher,
             model_caller=factory,
             title_caller=raw_factory,
+            now=NOW,
         )
         event = out["draft"]["events"][0]
         assert event["published"] is True and event["display_title"] is False
@@ -1615,7 +1617,7 @@ def _published_event(conn: Any) -> str:
     from newsroom.pipeline import run
     from newsroom.publisher import NewsroomFlags
 
-    from test_newsroom_pipeline import ITEMS, TODAY, _body, _caller, _draft, _fetcher
+    from test_newsroom_pipeline import ITEMS, NOW, TODAY, _body, _caller, _draft, _fetcher
 
     factory, _ = _caller(_draft())
     out = run(
@@ -1626,6 +1628,7 @@ def _published_event(conn: Any) -> str:
         repo="o/inbox",
         fetcher=_fetcher,
         model_caller=factory,
+        now=NOW,
     )
     event = out["draft"]["events"][0]
     assert event["published"] is True and event["display_title"] is False
