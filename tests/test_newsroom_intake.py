@@ -408,17 +408,30 @@ def test_the_inbox_leaves_out_undated_stale_and_future_items() -> None:
     undated = {key: value for key, value in RADAR_ITEMS[1].items() if key != "published_at"}
     undated["canonical_url"] = "https://www.thelancet.com/journals/lanonc/article/undated/fulltext"
     undated["external_id"] = "undated-462"
+    # ADR-0054, A: a near effective_date excuses nothing in the inbox, with or without a published date.
+    old_effective_today = {
+        **RADAR_ITEMS[2],
+        "published_at": "2026-10-18",  # 52 days before NOW
+        "effective_date": "2026-12-09",
+        "canonical_url": "https://www.nhi.gov.tw/ch/cp-12345-old-effective.html",
+        "external_id": "old-effective-462",
+    }
+    undated_effective_today = {key: value for key, value in RADAR_ITEMS[2].items() if key != "published_at"}
+    undated_effective_today.update(
+        effective_date="2026-12-09",
+        canonical_url="https://www.nhi.gov.tw/ch/cp-12345-undated-effective.html",
+        external_id="undated-effective-462",
+    )
+    items = [fresh, stale, future, undated, old_effective_today, undated_effective_today]
     with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
-        out = ingest_batch(
-            conn, parse_intake_body(radar_body([fresh, stale, future, undated], batch_id="guthub-radar-462")), now=NOW
-        )
+        out = ingest_batch(conn, parse_intake_body(radar_body(items, batch_id="guthub-radar-462")), now=NOW)
         assert out["outcome"] == "ingested"
         assert (out["candidates_inserted"], out["items"], out["items_known"]) == (1, 1, 0)
-        assert (out["stale"], out["undated"], out["future"]) == (1, 1, 1)
+        assert (out["stale"], out["undated"], out["future"]) == (2, 2, 1)
         urls = [row[0] for row in conn.execute("select canonical_url from app.news_candidates").fetchall()]
         assert urls == [GLOBENEWSWIRE_URL]
         # The batch row still records everything that was delivered.
         count = conn.execute(
             "select item_count from app.news_ingest_batches where batch_id = 'guthub-radar-462'"
         ).fetchone()
-        assert count == (4,)
+        assert count == (6,)
