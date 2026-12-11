@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,8 @@ from newsroom.intake import (  # noqa: E402
 )
 
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
+# Every dated fixture below is from late Nov/early Dec 2026; ingest_batch ages items against this run time (#462).
+NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 
 LIVE_ISSUE_280_BODY = """\
 PoC test issue from ChatGPT News Radar.
@@ -180,7 +183,7 @@ def test_newsroom_db_isolation_idempotency_conflict_and_rls() -> None:
     with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
         # 1. Live #280 test_mode=true batch is isolated and creates 0 candidates.
         poc_batch = parse_intake_body(LIVE_ISSUE_280_BODY)
-        res_poc = ingest_batch(conn, poc_batch, source_repo="odafeng/guthub-news-inbox", source_issue_number=1)
+        res_poc = ingest_batch(conn, poc_batch, source_repo="odafeng/guthub-news-inbox", source_issue_number=1, now=NOW)
         assert res_poc["outcome"] == "isolated_test"
         assert res_poc["candidates_inserted"] == 0
         count = conn.execute("select count(*) from app.news_candidates").fetchone()
@@ -188,16 +191,16 @@ def test_newsroom_db_isolation_idempotency_conflict_and_rls() -> None:
 
         # 2. Non-empty v1.1 batch ingests once, re-ingest is idempotent no-op, edited hash isolates conflict.
         v11 = parse_intake_body(SYNTHETIC_V11_BODY)
-        first = ingest_batch(conn, v11, source_repo="odafeng/guthub-news-inbox", source_issue_number=2)
+        first = ingest_batch(conn, v11, source_repo="odafeng/guthub-news-inbox", source_issue_number=2, now=NOW)
         assert first["outcome"] == "ingested"
         assert first["candidates_inserted"] == 1
 
-        again = ingest_batch(conn, v11, source_repo="odafeng/guthub-news-inbox", source_issue_number=2)
+        again = ingest_batch(conn, v11, source_repo="odafeng/guthub-news-inbox", source_issue_number=2, now=NOW)
         assert again["outcome"] == "duplicate_noop"
         assert again["candidates_inserted"] == 0
 
         edited = parse_intake_body(SYNTHETIC_V11_BODY.replace("novel BRAF regimen", "edited title"))
-        conflict = ingest_batch(conn, edited, source_repo="odafeng/guthub-news-inbox", source_issue_number=2)
+        conflict = ingest_batch(conn, edited, source_repo="odafeng/guthub-news-inbox", source_issue_number=2, now=NOW)
         assert conflict["outcome"] == "conflict"
         assert conflict["candidates_inserted"] == 0
 
@@ -373,11 +376,13 @@ def test_news_radar_batches_are_ingested_with_their_counts() -> None:
     import psycopg
 
     with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
-        empty = ingest_batch(conn, parse_intake_body(radar_body([], batch_id="guthub-radar-2026-12-08-0700")))
+        empty = ingest_batch(conn, parse_intake_body(radar_body([], batch_id="guthub-radar-2026-12-08-0700")), now=NOW)
         assert empty["outcome"] == "ingested"
         assert (empty["candidates_inserted"], empty["items"], empty["items_known"]) == (0, 0, 0)
 
-        full = ingest_batch(conn, parse_intake_body(radar_body(RADAR_ITEMS, batch_id="guthub-radar-2026-12-08-1200")))
+        full = ingest_batch(
+            conn, parse_intake_body(radar_body(RADAR_ITEMS, batch_id="guthub-radar-2026-12-08-1200")), now=NOW
+        )
         assert full["outcome"] == "ingested"
         assert (full["candidates_inserted"], full["items"], full["items_known"]) == (3, 3, 0)
         urls = {row[0] for row in conn.execute("select canonical_url from app.news_candidates").fetchall()}
@@ -385,6 +390,35 @@ def test_news_radar_batches_are_ingested_with_their_counts() -> None:
 
         # The next delivery repeats one item under a new batch id: known, not inserted again.
         again = ingest_batch(
-            conn, parse_intake_body(radar_body(RADAR_ITEMS[:1], batch_id="guthub-radar-2026-12-08-1800"))
+            conn, parse_intake_body(radar_body(RADAR_ITEMS[:1], batch_id="guthub-radar-2026-12-08-1800")), now=NOW
         )
         assert (again["candidates_inserted"], again["items"], again["items_known"]) == (0, 1, 1)
+
+
+@pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
+def test_the_inbox_leaves_out_undated_stale_and_future_items() -> None:
+    """#462: the inbox gets collect_direct's age rule. Its source id is empty, so no undated item is excused."""
+    if not DB_URL:
+        pytest.fail("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    import psycopg
+
+    fresh, *_ = RADAR_ITEMS
+    stale = {**RADAR_ITEMS[1], "published_at": "2026-11-20"}  # 19 days before NOW
+    future = {**RADAR_ITEMS[2], "published_at": "2026-12-20"}  # 11 days after NOW
+    undated = {key: value for key, value in RADAR_ITEMS[1].items() if key != "published_at"}
+    undated["canonical_url"] = "https://www.thelancet.com/journals/lanonc/article/undated/fulltext"
+    undated["external_id"] = "undated-462"
+    with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
+        out = ingest_batch(
+            conn, parse_intake_body(radar_body([fresh, stale, future, undated], batch_id="guthub-radar-462")), now=NOW
+        )
+        assert out["outcome"] == "ingested"
+        assert (out["candidates_inserted"], out["items"], out["items_known"]) == (1, 1, 0)
+        assert (out["stale"], out["undated"], out["future"]) == (1, 1, 1)
+        urls = [row[0] for row in conn.execute("select canonical_url from app.news_candidates").fetchall()]
+        assert urls == [GLOBENEWSWIRE_URL]
+        # The batch row still records everything that was delivered.
+        count = conn.execute(
+            "select item_count from app.news_ingest_batches where batch_id = 'guthub-radar-462'"
+        ).fetchone()
+        assert count == (4,)

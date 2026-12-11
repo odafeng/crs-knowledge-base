@@ -25,6 +25,7 @@ import sys
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from newsroom.freshness import SKIP_REASONS, log_skip, require_aware, skip_reason  # noqa: E402
 from newsroom.sources import CandidateEvent, make_dedup_key  # noqa: E402
 from newsroom.story import (  # noqa: E402
     ExistingStory,
@@ -263,9 +265,19 @@ def ingest_batch(
     source_repo: str | None = None,
     source_issue_number: int | None = None,
     source_author: str | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Persist one validated batch idempotently with fail-closed test isolation and hash-conflict detection."""
+    """Persist one validated batch idempotently with fail-closed test isolation and hash-conflict detection.
+
+    Items go through the same age gate as collect_direct (ADR-0052, #462): an item with no date, one more than
+    CANDIDATE_MAX_AGE_DAYS old, or one dated more than CANDIDATE_MAX_FUTURE_DAYS ahead is left out of
+    app.news_candidates and counted under "stale", "undated" or "future". The inbox has no source_id, so no item is
+    excused for being undated. The batch row itself is still recorded with its full item_count.
+    """
+    now = require_aware(now or datetime.now(UTC))
     from psycopg.types.json import Jsonb
+
+    skipped = dict.fromkeys(SKIP_REASONS, 0)
 
     with conn.transaction(), conn.cursor() as cur:
         existing = cur.execute(
@@ -283,6 +295,7 @@ def ingest_batch(
                     "candidates_inserted": 0,
                     "items": len(batch.items),
                     "items_known": 0,
+                    **skipped,
                 }
             cur.execute(
                 "update app.news_ingest_batches"
@@ -300,6 +313,7 @@ def ingest_batch(
                 "candidates_inserted": 0,
                 "items": len(batch.items),
                 "items_known": 0,
+                **skipped,
             }
 
         status = "isolated_test" if batch.is_isolated_test else "ingested"
@@ -333,12 +347,19 @@ def ingest_batch(
         items = len(batch.items)
         known = 0
         if status == "ingested":
-            from datetime import datetime
             from zoneinfo import ZoneInfo
 
-            today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+            today = now.astimezone(ZoneInfo("Asia/Taipei")).date()
             existing = load_existing_stories(conn, today)
-            merged = _merge_intake_items(list(batch.items))
+            fresh = []
+            for item in batch.items:
+                reason = skip_reason(_item_event(item), now)
+                if reason is None:
+                    fresh.append(item)
+                    continue
+                skipped[reason] += 1
+                log_skip("", reason, _item_event(item), now)
+            merged = _merge_intake_items(fresh)
             items = len(merged)
             for item in merged:
                 ev = _item_event(item)
@@ -397,6 +418,7 @@ def ingest_batch(
             "candidates_inserted": inserted,
             "items": items,
             "items_known": known,
+            **skipped,
         }
 
 

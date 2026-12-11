@@ -5,6 +5,7 @@ Proposed (2026-12-08). Amends ADR-0034, which removed the admin review page for 
 
 - Update 2026-12-08 (ADR-0050): the same morning run also mails per-source freshness and liveness alerts (`source_health`), read from a new view over the summary rows' `sources`, and stored in `app.newsroom_alert_mail` like these alerts.
 - Update 2026-12-09 (ADR-0052, #460): each source in the summary also counts `stale` (items more than 14 days old, skipped) and `undated` (items without a date, skipped).
+- Update 2026-12-11 (ADR-0053, #462): each source also counts `future` (items dated more than 2 days ahead, skipped), and the inbox counts `items_stale`, `items_undated` and `items_future`.
 
 ## Context
 Newsroom events published on 12/5 and 12/6 (Taipei) did not appear in `/daily-brief` or `/daily-pick` for either day. The daily views filtered on `app.news_events.published_at`, which the pipeline sets to the source's own date (12/3 and 12/4 here), not to the day GutHub published the event. The LINE morning digest (`collect_window`) already used `first_published_at`.

@@ -48,6 +48,16 @@ from newsroom.editorial import (  # noqa: E402
     run_editorial_batch,
 )
 from newsroom.event_gate import EventContext, evaluate_event_gate  # noqa: E402
+from newsroom.freshness import (  # noqa: E402, F401  (the constants and candidate_age_days are re-exported)
+    CANDIDATE_MAX_AGE_DAYS,
+    CANDIDATE_MAX_FUTURE_DAYS,
+    SKIP_REASONS,
+    UNDATED_ALLOWED_SOURCES,
+    candidate_age_days,
+    log_skip,
+    require_aware,
+    skip_reason,
+)
 from newsroom.intake import IntakeValidationError, ingest_batch, parse_intake_body, poll_inbox_issues  # noqa: E402
 from newsroom.publisher import NewsroomFlags, apply_review_action  # noqa: E402
 from newsroom.sources import (  # noqa: E402
@@ -88,25 +98,26 @@ EVIDENCE_STATUSES = frozenset(
 type Fetcher = Callable[[str], bytes]
 type Collector = Callable[[], tuple[list[CandidateEvent], list[SourceHealth]]]
 BASELINE_REASON = "baseline: listed before the source was first polled"
-# A direct-source item published more than this many days before the run's UTC date never becomes a candidate
-# (#460, ADR-0052): a feed that starts yielding a weeks-old item must not put it on the home page as news.
-CANDIDATE_MAX_AGE_DAYS = 14
-# HTML list pages that never carry a date; they rely on their baseline instead. Only a missing date is excused:
-# a dated item from these sources older than CANDIDATE_MAX_AGE_DAYS is still skipped (ADR-0052).
-UNDATED_ALLOWED_SOURCES = frozenset({"ascrs-escp", "eras-esge"})
+# CANDIDATE_MAX_AGE_DAYS, CANDIDATE_MAX_FUTURE_DAYS, UNDATED_ALLOWED_SOURCES and candidate_age_days live in
+# newsroom.freshness, shared with the inbox (ADR-0052, #462), and are re-exported by the import above.
 
 logger = logging.getLogger(__name__)
 
 
-def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry) -> dict[str, Any]:
+def intake(
+    conn: Any, issues: list[dict[str, Any]], repo: str, registry: TaxonomyRegistry, now: datetime | None = None
+) -> dict[str, Any]:
     """Ingest every inbox issue; a malformed one is counted and skipped, never fatal.
 
     Inbox issues are never closed, so every run sees the old ones again as duplicate no-ops. Only a batch new to
-    this run counts toward issues_new, issues_with_items, items and items_known (ADR-0048)."""
+    this run counts toward issues_new, issues_with_items, items, items_known and the skip counts (ADR-0048, #462).
+    """
+    now = require_aware(now or datetime.now(UTC))
     outcomes: dict[str, int] = {}
     invalid: list[str] = []
     inserted = 0
     untrusted = rejected = new_issues = with_items = items = known = 0
+    skipped = dict.fromkeys(SKIP_REASONS, 0)
     for issue in issues:
         if issue.get("author_association") not in TRUSTED_AUTHORS:
             invalid.append(f"#{issue.get('number')}: untrusted author ({issue.get('author_association')})")
@@ -124,6 +135,7 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
             source_repo=repo,
             source_issue_number=issue.get("number"),
             source_author=(issue.get("user") or {}).get("login"),
+            now=now,
         )
         outcomes[result["outcome"]] = outcomes.get(result["outcome"], 0) + 1
         inserted += result["candidates_inserted"]
@@ -132,6 +144,8 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
             with_items += 1 if batch.items else 0
             items += result["items"]
             known += result["items_known"]
+            for reason in SKIP_REASONS:
+                skipped[reason] += result[reason]
     return {
         "issues": len(issues),
         "outcomes": outcomes,
@@ -143,6 +157,9 @@ def intake(conn: Any, issues: list[dict[str, Any]], repo: str, registry: Taxonom
         "issues_with_items": with_items,
         "items": items,
         "items_known": known,
+        "items_stale": skipped["stale"],
+        "items_undated": skipped["undated"],
+        "items_future": skipped["future"],
     }
 
 
@@ -157,58 +174,29 @@ def _fresh_on_first_poll(ev: CandidateEvent, today: date) -> bool:
     return 0 <= (today - published).days <= FRESH_DAYS
 
 
-def candidate_age_days(ev: CandidateEvent, now: datetime) -> int | None:
-    """Whole days from the event's published_at to now's UTC date; None when it has no readable date.
-
-    published_at is the calendar day in the source's own offset (#455), so it is read as a date and never shifted."""
-    try:
-        published = date.fromisoformat((ev.published_at or "")[:10])
-    except ValueError:
-        return None
-    return (now.astimezone(UTC).date() - published).days
-
-
-def _takes_effect_soon(ev: CandidateEvent, now: datetime) -> bool:
-    """Its effective date is no more than CANDIDATE_MAX_AGE_DAYS past, or still ahead (#475): a regulatory change
-    is news on the day it takes effect, however long ago it was announced."""
-    try:
-        effective = date.fromisoformat((ev.effective_date or "")[:10])
-    except ValueError:
-        return False
-    return (now.astimezone(UTC).date() - effective).days <= CANDIDATE_MAX_AGE_DAYS
-
-
 def drop_old_candidates(
     events: list[CandidateEvent], now: datetime
 ) -> tuple[list[CandidateEvent], dict[str, dict[str, int]]]:
     """Keep events at most CANDIDATE_MAX_AGE_DAYS old, and any that take effect within that window or later; skip
-    older ones and undated ones outside UNDATED_ALLOWED_SOURCES. Returns the kept events and, per source, how many
-    were skipped as stale or undated.
+    older ones, undated ones outside UNDATED_ALLOWED_SOURCES and ones dated more than CANDIDATE_MAX_FUTURE_DAYS
+    ahead (newsroom.freshness). Returns the kept events and, per source, how many were skipped for each reason.
 
     The log line names only the source and the age, never a title or URL."""
     kept: list[CandidateEvent] = []
     skipped: dict[str, dict[str, int]] = {}
     for ev in events:
-        age = candidate_age_days(ev, now)
-        if _takes_effect_soon(ev, now):
+        reason = skip_reason(ev, now)
+        if reason is None:
             kept.append(ev)
             continue
-        if age is None and ev.source_id not in UNDATED_ALLOWED_SOURCES:
-            reason = "undated"
-            logger.info("newsroom candidate skipped: source=%s undated", ev.source_id)
-        elif age is not None and age > CANDIDATE_MAX_AGE_DAYS:
-            reason = "stale"
-            logger.info("newsroom candidate skipped: source=%s stale age_days=%d", ev.source_id, age)
-        else:
-            kept.append(ev)
-            continue
-        counts = skipped.setdefault(ev.source_id, {"stale": 0, "undated": 0})
+        log_skip(ev.source_id, reason, ev, now)
+        counts = skipped.setdefault(ev.source_id, dict.fromkeys(SKIP_REASONS, 0))
         counts[reason] += 1
     return kept, skipped
 
 
 def _source_stats(ok: bool = True, items: int = 0) -> dict[str, Any]:
-    return {"ok": ok, "items": items, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0}
+    return {"ok": ok, "items": items, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "future": 0}
 
 
 def collect_direct(
@@ -218,7 +206,7 @@ def collect_direct(
     from psycopg.types.json import Jsonb
 
     today = today or datetime.now(TAIPEI).date()
-    now = now or datetime.now(UTC)
+    now = require_aware(now or datetime.now(UTC))
 
     sync_source_registry(conn)
     events, health = collect()
@@ -732,6 +720,9 @@ INTAKE_COUNTS = (
     "issues_with_items",
     "items",
     "items_known",
+    "items_stale",
+    "items_undated",
+    "items_future",
     "candidates_inserted",
 )
 
@@ -764,6 +755,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "known": _count(s.get("known")),
             "stale": _count(s.get("stale")),
             "undated": _count(s.get("undated")),
+            "future": _count(s.get("future")),
         }
         for sid, s in sorted(_dict(direct.get("sources")).items())
     }
@@ -892,7 +884,7 @@ def _run(
         record_run(conn, "intake", "disabled", {"reason": "NEWSROOM_COLLECT_ENABLED is off"})
         out["intake"] = "disabled"
         return out
-    intake_summary = intake(conn, poll(), repo, reg)
+    intake_summary = intake(conn, poll(), repo, reg, now)
     record_run(
         conn,
         "intake",

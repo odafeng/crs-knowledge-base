@@ -18,7 +18,7 @@ Most direct sources give each item a date, stored as `published_at` (`YYYY-MM-DD
 - An item whose `effective_date` is no more than 14 days past, or still ahead, is kept whatever its `published_at` (#475). A regulatory change is news on the day it takes effect, however long ago it was announced.
 - A skipped item is not written to `app.news_candidates`. Each one logs one `info` line on the `newsroom.pipeline` logger with the source id and either `stale age_days=N` or `undated`, and never the title, URL or description.
 - Each source's entry in the `collect_direct` result and in the run summary's `sources` gains `stale` (skipped for age) and `undated` (skipped for a missing date). ADR-0048's summary then holds, per source, fetched, parsed, new, baseline, known, stale and undated.
-- The inbox (`newsroom/intake.py`, `ingest_batch`) is not changed here. Its handling of dates is #462. `scripts/nhi_auto_update.py` is not changed either: it sets `published_at` to the day it runs.
+- The inbox (`newsroom/intake.py`, `ingest_batch`) is not changed here. Its handling of dates is #462 (ADR-0053, which also skips dates more than two days ahead). `scripts/nhi_auto_update.py` is not changed either: it sets `published_at` to the day it runs.
 
 ## Consequences
 - The 2026-10-19 approval, and any other item more than 14 days old, stays out of the candidates even when its source was polled before. Items within 14 days become candidates as they did before.
