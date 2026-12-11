@@ -56,6 +56,7 @@ def test_pages_that_handle_tokens_or_private_data_are_not(path: str) -> None:
         "/api/health/",
         "/feed/papers.xml",
         "/topics/%E5%A4%A7%E8%85%B8/",
+        "/papers/" + "a" * 192,  # 200 characters, so 201 with the slash: longer than the column allows
     ],
 )
 def test_paths_outside_the_public_pages_are_not_counted(path: str) -> None:

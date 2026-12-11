@@ -65,6 +65,7 @@ PUBLIC_PAGES = (
 # (forum threads).
 SEGMENT = "[a-z0-9][a-z0-9-]*"
 COUNTED = re.compile("|".join(re.sub(r"\[\w+\]", SEGMENT, page) for page in PUBLIC_PAGES))
+PATH_MAX = 200  # app.page_views.path allows as many
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 CRAWLER = re.compile(r"bot|crawl|spider|slurp|headless|lighthouse", re.IGNORECASE)
 
@@ -81,7 +82,7 @@ class PageView(BaseModel):
 
     path: Annotated[
         str,
-        StringConstraints(min_length=1, max_length=200, pattern=r"^/[^\s?#]*$"),
+        StringConstraints(min_length=1, max_length=PATH_MAX, pattern=r"^/[^\s?#]*$"),
         AfterValidator(no_control_characters),
     ]
 
@@ -90,9 +91,10 @@ def counted(path: str) -> str | None:
     """The path to store for a view, with the trailing slash the site's URLs have, or None when it is not counted.
 
     usePathname() drops the trailing slash on pages Vercel prerendered (apps/web/src/lib/auth.ts), so both forms come in.
+    A path at the length limit without its slash would be one character too long to store, so it is not counted.
     """
     page = path if path.endswith("/") else f"{path}/"
-    if any(page.startswith(prefix) for prefix in NOT_COUNTED) or not COUNTED.fullmatch(page):
+    if len(page) > PATH_MAX or page.startswith(NOT_COUNTED) or not COUNTED.fullmatch(page):
         return None
     return page
 

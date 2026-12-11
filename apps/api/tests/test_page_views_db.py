@@ -93,6 +93,7 @@ def test_uncounted_pages_and_crawlers_are_dropped_quietly(client: TestClient) ->
     assert view(client, "/account/") == 204
     assert view(client, "/wp-login.php") == 204
     assert view(client, "/papers/KEYNOTE-177/") == 204
+    assert view(client, "/papers/" + "a" * 192) == 204  # 201 characters once the slash is added
     assert view(client, "/", **{"User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1)"}) == 204
     assert views() == []
     assert drops() == []  # not counted at all, so not a dropped view either
