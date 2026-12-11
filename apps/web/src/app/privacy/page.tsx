@@ -5,7 +5,7 @@ import { CONTACT_EMAIL, pageJsonLd, pageMetadata } from "@/lib/seo";
 import { HOME } from "@/lib/site";
 
 // Every statement here must match what the code does (C6 #110); update this page in the same change as the code.
-const UPDATED = "2026-12-01";
+const UPDATED = "2026-12-11";
 const CONTACT = CONTACT_EMAIL;
 const TITLE = "隱私權政策";
 const DESCRIPTION =
@@ -34,7 +34,7 @@ export default function PrivacyPage() {
         <p>
           閱讀文獻、消息與主題頁都不需要帳號。網站沒有安裝廣告或追蹤
           cookie，也不使用第三方分析服務；頁面瀏覽次數由網站主機 Vercel
-          內建的統計功能計算，見下方「使用統計」。主機與資料庫服務商（見下方「資料存放在哪裡」）會依各自的政策保留連線紀錄，
+          內建的統計功能和網站自己的計數計算，見下方「使用統計」。主機與資料庫服務商（見下方「資料存放在哪裡」）會依各自的政策保留連線紀錄，
           例如 IP 位址與瀏覽器版本，用於維運與防止濫用。
         </p>
 
@@ -152,6 +152,13 @@ export default function PrivacyPage() {
           維護者只看得到彙總數字，例如各頁的瀏覽次數。
         </p>
         <p>
+          網站也自己記一份頁面瀏覽次數，存在我們的資料庫，讓維護者每天看到彙總數字。每次瀏覽只記日期、頁面路徑（同樣去掉查詢字串與
+          #
+          之後的內容，上述頁面不計入），以及一個用來區分當天訪客的雜湊值。這個雜湊值由連線位址與瀏覽器資訊加上當天的隨機值算出；
+          隨機值隔天就刪除，之後無法再算出同一個值，也無法跨日連到同一個人。位址與瀏覽器資訊本身不保存，也不使用
+          cookie 或連到帳號。這些紀錄保存到維護者刪除為止。
+        </p>
+        <p>
           另外，維護者看得到每週的彙總數字：當週有留言、按讚或檢舉的帳號數，以及新帳號、留言與讚的數量。
           這些數字從既有的留言與按讚紀錄即時計算，也不列出是誰。
         </p>
@@ -175,8 +182,8 @@ export default function PrivacyPage() {
         <h2>資料存放在哪裡</h2>
         <ul>
           <li>
-            Supabase（資料庫與登入，東京區域）：帳號、顯示名稱、留言、論壇貼文、按讚、檢舉、審核紀錄、意見反應與
-            LINE 好友名單。
+            Supabase（資料庫與登入，東京區域）：帳號、顯示名稱、留言、論壇貼文、按讚、檢舉、審核紀錄、意見反應、
+            LINE 好友名單，以及網站自己記的頁面瀏覽次數。
           </li>
           <li>
             Google Cloud（東京區域）：處理留言與帳號請求的 API

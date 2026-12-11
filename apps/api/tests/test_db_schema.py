@@ -75,6 +75,8 @@ TABLES = [
     "reviewer_auth_failures",
     "reviewer_auth_alerts",
     "reviewer_auth_skips",
+    "page_views",
+    "page_view_salts",
 ]
 VIEWS = [
     "public_papers",

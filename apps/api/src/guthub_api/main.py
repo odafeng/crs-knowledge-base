@@ -23,6 +23,7 @@ from guthub_api.line import LINE_API
 from guthub_api.line_webhook import router as line_webhook_router
 from guthub_api.moderation import router as moderation_router
 from guthub_api.newsroom_admin import router as newsroom_admin_router
+from guthub_api.page_views import router as page_views_router
 from guthub_api.push import router as push_router
 from guthub_api.reviewer_alerts import flush_at_shutdown
 from guthub_api.semantic import PerMinute, voyage
@@ -64,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.embed = voyage(voyage_key.get_secret_value()) if voyage_key else None
     app.state.search_limiter = PerMinute(app.state.settings.search_per_minute)
     app.state.feedback_limiter = PerMinute(app.state.settings.feedback_per_minute)
+    app.state.page_view_limiter = PerMinute(app.state.settings.page_views_per_minute)
     anthropic_key = app.state.settings.anthropic_api_key
     app.state.avatar_check = anthropic_check(anthropic_key.get_secret_value()) if anthropic_key else None
     app.state.google_picture = google_picture  # tests replace both with stand-ins
@@ -123,6 +125,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(semantic_router, prefix=API_PREFIX)
     app.include_router(forum_router, prefix=API_PREFIX)
     app.include_router(feedback_router, prefix=API_PREFIX)
+    app.include_router(page_views_router, prefix=API_PREFIX)
     app.include_router(corrections_router, prefix=API_PREFIX)
     app.include_router(newsroom_admin_router, prefix=API_PREFIX)
     app.include_router(line_webhook_router, prefix=API_PREFIX)
