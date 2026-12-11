@@ -109,6 +109,10 @@ class Settings(BaseSettings):
     # Messages per Taiwan day mailed to the maintainers the moment they arrive; the rest wait for the 07:30 email. Resend
     # sends at most 100 emails a day on our plan, sign-in links included, so a flood must not use them up.
     feedback_instant_limit: int = Field(default=10, ge=0)
+    # Self-counted page views (ADR-0053): per client address per minute on one instance (429 beyond), and per Taiwan day
+    # across the site, beyond which views are dropped silently so a flood cannot fill the table.
+    page_views_per_minute: int = Field(default=60, ge=1)
+    page_view_daily_limit: int = Field(default=20000, ge=1)
     # The site's on-demand revalidation route (K3 #253), called after a correction is written or removed (Q2 #397), as
     # https://guthub.tw/api/revalidate/, and its shared Bearer secret (Secret Manager revalidate-secret, the web's
     # GUTHUB_REVALIDATE_SECRET). Either unset: no call is made, and pages pick the change up within their cache TTL.

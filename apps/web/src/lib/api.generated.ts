@@ -1154,6 +1154,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/page-views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * One page view on the production site, counted for the maintainer's daily report (ADR-0053).
+         * @description No session needed; none is stored, nor any IP address or browser string. The visitor is a hash of the address and browser string with a salt kept only for that Taiwan day. Limited per client per minute and per Taiwan day across the site. Set Cache-Control: no-store.
+         */
+        post: operations["recordPageView"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/feedback": {
         parameters: {
             query?: never;
@@ -1461,6 +1481,10 @@ export interface components {
         FeedbackReceived: {
             /** @enum {string} */
             status: "received";
+        };
+        PageViewRequest: {
+            /** @description The page's path, without query string or fragment. */
+            path: string;
         };
         FeedbackHandled: {
             handled: boolean;
@@ -4478,6 +4502,31 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FeedbackReceived"];
                 };
+            };
+            422: components["responses"]["InvalidRequest"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    recordPageView: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageViewRequest"];
+            };
+        };
+        responses: {
+            /** @description Counted, or dropped: a page that is not counted, a known crawler, or past the daily limit. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             422: components["responses"]["InvalidRequest"];
             429: components["responses"]["RateLimited"];

@@ -141,8 +141,16 @@ def test_comment_requests_cannot_choose_an_author_or_moderation_state():
 # Writes that need no sign-in, each on purpose: a push subscription names a browser, never an account (C5 #95).
 # POSTs that need no session: a browser push subscription, a search whose query belongs in the body (H3), and the
 # digest's unsubscribe link, which carries the account's digest token instead of a session (G8), and home-page
-# feedback, which most readers send without an account (G15), and LINE's webhook, signed by LINE instead (G17).
-ANONYMOUS_WRITES = {"/push/subscription", "/semantic-search", "/digest/unsubscribe", "/feedback", "/line/webhook"}
+# feedback, which most readers send without an account (G15), LINE's webhook, signed by LINE instead (G17), and the
+# site's own page-view count, which never carries a session (ADR-0053).
+ANONYMOUS_WRITES = {
+    "/push/subscription",
+    "/semantic-search",
+    "/digest/unsubscribe",
+    "/feedback",
+    "/line/webhook",
+    "/page-views",
+}
 # Public, but a session adds to the answer: semantic search returns forum threads to verified members (H8).
 OPTIONAL_SESSION = {"/semantic-search"}
 # Opened by the outside reviewer's own token, not the admin role (ADR-0022): read-only and de-identified.
