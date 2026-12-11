@@ -8,7 +8,8 @@ python -m guthub_api.maintenance comment-digest [--dry-run] [--date YYYY-MM-DD] 
 
 purge-deleted-authors clears the private author mapping of comments and forum posts deleted more than 90 days ago and removes
 accounts deleted that long ago (app.purge_deleted_authors, ADR-0017). The privacy policy promises this, so it runs
-daily. announce-news pushes stories published in the last two days to subscribed browsers, each story once
+daily. The same run deletes the page-view salts of earlier Taiwan days, also on days nobody visited, and page views and
+their drop counts older than 13 months (app.purge_page_views, ADR-0055); it prints the counts only. announce-news pushes stories published in the last two days to subscribed browsers, each story once
 (guthub_api.announce, C5 #95); it also needs GUTHUB_VAPID_PRIVATE_KEY and GUTHUB_VAPID_SUBJECT. Both connect as
 guthub_api through GUTHUB_DATABASE_URL, like the API. line-daily broadcasts the day's pick to the GutHub LINE account
 (guthub_api.line, G3 #114) with GUTHUB_LINE_CHANNEL_ACCESS_TOKEN; --dry-run prints it without sending. It runs at 07:00
@@ -76,6 +77,13 @@ def purge_deleted_authors(url: str) -> dict[str, int]:
         "clearedForumAuthors": posts[0] if posts else 0,
         "removedAccounts": accounts[0] if accounts else 0,
     }
+
+
+def purge_page_views(url: str) -> dict[str, int]:
+    with psycopg.connect(url, autocommit=True) as conn:
+        row = conn.execute("select salts, views, drops from app.purge_page_views()").fetchone()
+    assert row is not None
+    return {"deletedPageViewSalts": row[0], "deletedPageViews": row[1], "deletedPageViewDrops": row[2]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -158,7 +166,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         result = announce_news(url, web_push(settings.vapid_private_key.get_secret_value(), settings.vapid_subject))
     else:
-        result = purge_deleted_authors(url)
+        # Separate transactions: a page-view purge failure fails the job without undoing the author purge.
+        result = {**purge_deleted_authors(url), **purge_page_views(url)}
     # One JSON line, so Cloud Logging can parse it; no identifiers, only counts. Never a token.
     print(json.dumps({"job": args.job, **result}, ensure_ascii=False))
     # A digest that could not be sent stays claimed but unsent, so the job's retry sends it; fail to trigger that.

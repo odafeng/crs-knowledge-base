@@ -1,19 +1,88 @@
-"""Self-counted page views (ADR-0053): the rules that need no database."""
+"""Self-counted page views (ADR-0053, ADR-0055): the rules that need no database."""
+
+import re
+from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from guthub_api.page_views import PageView, counted, visitor_hash
+from guthub_api.db import get_conn
+from guthub_api.main import API_PREFIX, create_app
+from guthub_api.page_views import NOT_COUNTED, PUBLIC_PAGES, PageView, counted, visitor_hash
+from guthub_api.settings import Settings
+
+APP_DIR = Path(__file__).resolve().parents[3] / "apps/web/src/app"
+CONTROL_CHARACTERS = ["\x00", "\n", "\t", "\x1f", "\x7f"]
 
 
-@pytest.mark.parametrize("path", ["/", "/updates/", "/papers/keynote-177/", "/authors/", "/accounts-help"])
-def test_public_pages_are_counted(path: str) -> None:
-    assert counted(path)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/updates/",
+        "/papers/keynote-177/",
+        "/news/events/azur1-dostarlimab/",
+        "/forum/0b7e7f4e-3c1a-4d0e-9a52-7d1f0c2b6a11/",
+        "/specialties/colorectal-oncology/",
+    ],
+)
+def test_public_pages_are_counted_as_they_are(path: str) -> None:
+    assert counted(path) == path
+
+
+@pytest.mark.parametrize("path", ["/updates", "/papers/keynote-177", "/tumor-board/msi-h"])
+def test_a_page_without_its_trailing_slash_is_counted_with_it(path: str) -> None:
+    assert counted(path) == f"{path}/"
 
 
 @pytest.mark.parametrize("path", ["/auth/callback/", "/unsubscribe/", "/account", "/account/", "/admin/feedback/"])
 def test_pages_that_handle_tokens_or_private_data_are_not(path: str) -> None:
-    assert not counted(path)
+    assert counted(path) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/authors/",
+        "/accounts-help",
+        "/wp-login.php",
+        "/papers/",
+        "/papers/KEYNOTE-177/",
+        "/papers/keynote-177/extra/",
+        "/papers/-x/",
+        "/news/events/x/y/",
+        "/updates//",
+        "/api/health/",
+        "/feed/papers.xml",
+        "/topics/%E5%A4%A7%E8%85%B8/",
+    ],
+)
+def test_paths_outside_the_public_pages_are_not_counted(path: str) -> None:
+    assert counted(path) is None
+
+
+def app_pages() -> set[str]:
+    pages = set()
+    for page in APP_DIR.rglob("page.tsx"):
+        parts = page.parent.relative_to(APP_DIR).parts
+        # A catch-all, an optional segment or a route group would need a rule of its own here and in PUBLIC_PAGES.
+        assert not any(part.startswith(("[...", "[[", "(", "@")) for part in parts), page
+        pages.add("/" + "".join(f"{part}/" for part in parts))
+    return pages
+
+
+def test_public_pages_match_the_web_app() -> None:
+    pages = app_pages()
+    private = {page for page in pages if page.startswith(NOT_COUNTED)}
+    assert private  # the scan found the app directory
+    assert set(PUBLIC_PAGES) == pages - private
+
+
+def test_every_page_of_the_web_app_is_counted_or_left_out_on_purpose() -> None:
+    for page in app_pages():
+        sample = re.sub(r"\[\w+\]", "sample-1", page)
+        assert (counted(sample) == sample) is (not page.startswith(NOT_COUNTED)), page
 
 
 @pytest.mark.parametrize(
@@ -22,6 +91,23 @@ def test_pages_that_handle_tokens_or_private_data_are_not(path: str) -> None:
 def test_only_a_bare_path_is_accepted(path: str) -> None:
     with pytest.raises(ValidationError):
         PageView(path=path)
+
+
+@pytest.mark.parametrize("character", CONTROL_CHARACTERS)
+def test_control_characters_are_rejected(character: str) -> None:
+    with pytest.raises(ValidationError):
+        PageView(path=f"/updates/{character}")
+
+
+@pytest.mark.parametrize("character", CONTROL_CHARACTERS)
+def test_a_view_with_control_characters_is_a_422_before_the_database(character: str) -> None:
+    app = create_app(Settings(environment="test"))
+    app.dependency_overrides[get_conn] = lambda: None  # reaching the database would fail on None, as a 500
+    with TestClient(app) as client:
+        response = client.post(
+            f"{API_PREFIX}/page-views", json={"path": f"/papers/a{character}b/"}, headers={"User-Agent": "Mozilla/5.0"}
+        )
+    assert response.status_code == 422
 
 
 def test_extra_fields_are_rejected() -> None:

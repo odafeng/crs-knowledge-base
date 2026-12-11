@@ -5,7 +5,7 @@ import { CONTACT_EMAIL, pageJsonLd, pageMetadata } from "@/lib/seo";
 import { HOME } from "@/lib/site";
 
 // Every statement here must match what the code does (C6 #110); update this page in the same change as the code.
-const UPDATED = "2026-12-11";
+const UPDATED = "2026-12-12";
 const CONTACT = CONTACT_EMAIL;
 const TITLE = "隱私權政策";
 const DESCRIPTION =
@@ -152,11 +152,13 @@ export default function PrivacyPage() {
           維護者只看得到彙總數字，例如各頁的瀏覽次數。
         </p>
         <p>
-          網站也自己記一份頁面瀏覽次數，存在我們的資料庫，讓維護者每天看到彙總數字。每次瀏覽只記日期、頁面路徑（同樣去掉查詢字串與
+          網站也自己記一份頁面瀏覽次數，存在我們的資料庫，讓維護者每天看到彙總數字。只計入網站的公開頁面；每次瀏覽只記日期與幾點（不記分秒）、頁面路徑（同樣去掉查詢字串與
           #
           之後的內容，上述頁面不計入），以及一個用來區分當天訪客的雜湊值。這個雜湊值由連線位址與瀏覽器資訊加上當天的隨機值算出；
-          隨機值隔天就刪除，之後無法再算出同一個值，也無法跨日連到同一個人。位址與瀏覽器資訊本身不保存，也不使用
-          cookie 或連到帳號。這些紀錄保存到維護者刪除為止。
+          前一天的隨機值每天都會刪除，當天沒有人瀏覽也一樣，之後無法再算出同一個值，也無法跨日連到同一個人。位址與瀏覽器資訊本身不保存，也不使用
+          cookie
+          或連到帳號。同一位訪客或全站一天的瀏覽超過上限時，多出來的不記錄，只記當天略過了幾次。
+          這些紀錄保存 13 個月，較舊的每天自動刪除。
         </p>
         <p>
           另外，維護者看得到每週的彙總數字：當週有留言、按讚或檢舉的帳號數，以及新帳號、留言與讚的數量。

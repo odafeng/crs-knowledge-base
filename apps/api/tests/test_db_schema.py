@@ -77,6 +77,7 @@ TABLES = [
     "reviewer_auth_skips",
     "page_views",
     "page_view_salts",
+    "page_view_daily_drops",
 ]
 VIEWS = [
     "public_papers",
@@ -169,10 +170,11 @@ def test_client_roles_cannot_write_comments(cur: psycopg.Cursor, role: str) -> N
 
 
 @pytest.mark.parametrize("role", CLIENT_ROLES)
-def test_client_roles_cannot_run_purge(cur: psycopg.Cursor, role: str) -> None:
+@pytest.mark.parametrize("purge", ["purge_deleted_authors", "purge_page_views"])
+def test_client_roles_cannot_run_purge(cur: psycopg.Cursor, role: str, purge: str) -> None:
     as_role(cur, role)
     with pytest.raises(errors.InsufficientPrivilege):
-        cur.execute("select app.purge_deleted_authors()")
+        cur.execute(sql.SQL("select app.{}()").format(sql.Identifier(purge)))
 
 
 def test_rls_is_enabled_on_every_table(cur: psycopg.Cursor) -> None:
