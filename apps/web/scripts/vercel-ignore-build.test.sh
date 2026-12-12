@@ -56,6 +56,17 @@ expect() {
   fi
 }
 
+# expect_absent <path> <label>: the script must not have created <path>.
+expect_absent() {
+  if [ -e "$1" ]; then
+    fail=$((fail + 1))
+    printf 'FAIL  %s (%s exists)\n' "$2" "$1"
+  else
+    pass=$((pass + 1))
+    printf 'ok    %s\n' "$2"
+  fi
+}
+
 # --- Path rule with a known previous deployment -------------------------------
 r=$(new_repo paths)
 base=$(git -C "$r" rev-parse HEAD)
@@ -105,6 +116,32 @@ commit_file "$r" docs/b.md "b"
 git clone -q --depth=1 "file://$r" "$tmp/fetchable"
 expect 0 "$tmp/fetchable" "shallow clone, previous SHA fetchable, docs-only -> skip" \
   VERCEL_GIT_PREVIOUS_SHA="$old"
+
+# --- Previous SHA format: 7-40 hex characters, else build ------------------------
+# Docs-only since the base commit, so an accepted value skips (exit 0) and a rejected one builds.
+r=$(new_repo shafmt)
+sha=$(git -C "$r" rev-parse HEAD)
+commit_file "$r" docs/later.md "docs only"
+nl='
+'
+expect 0 "$r" "previous SHA, 7 hex chars, docs-only -> skip" \
+  VERCEL_GIT_PREVIOUS_SHA="$(printf '%.7s' "$sha")"
+expect 0 "$r" "previous SHA, 12 hex chars, docs-only -> skip" \
+  VERCEL_GIT_PREVIOUS_SHA="$(printf '%.12s' "$sha")"
+expect 0 "$r" "previous SHA, 40 hex chars, docs-only -> skip" VERCEL_GIT_PREVIOUS_SHA="$sha"
+expect 1 "$r" "previous SHA, 6 hex chars (too short) -> build" \
+  VERCEL_GIT_PREVIOUS_SHA="$(printf '%.6s' "$sha")"
+expect 1 "$r" "previous SHA, 41 hex chars (too long) -> build" VERCEL_GIT_PREVIOUS_SHA="${sha}0"
+expect 1 "$r" "previous SHA, 40 chars with non-hex 'g' -> build" \
+  VERCEL_GIT_PREVIOUS_SHA="$(printf '%.39s' "$sha")g"
+expect 1 "$r" "previous SHA starting with '-' (--output=...) -> build" \
+  VERCEL_GIT_PREVIOUS_SHA="--output=$tmp/should-not-exist"
+expect_absent "$tmp/should-not-exist" "previous SHA --output=... created no file"
+expect 1 "$r" "previous SHA with trailing space -> build" VERCEL_GIT_PREVIOUS_SHA="$sha "
+expect 1 "$r" "previous SHA with leading space -> build" VERCEL_GIT_PREVIOUS_SHA=" $sha"
+expect 1 "$r" "previous SHA with newline then --output=... -> build" \
+  VERCEL_GIT_PREVIOUS_SHA="$sha$nl--output=$tmp/nl-should-not-exist"
+expect_absent "$tmp/nl-should-not-exist" "previous SHA newline injection created no file"
 
 # --- guthub-prod preview rule and project-id fallback ---------------------------
 r=$(new_repo prod)
