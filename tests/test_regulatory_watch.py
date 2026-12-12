@@ -1,7 +1,10 @@
 """Coverage and approval watch (G5 #116): findings from fixed samples, deduplication and unreachable sources."""
 
+import io
 import json
+import re
 import sys
+import zipfile
 from datetime import date
 from pathlib import Path
 
@@ -310,8 +313,56 @@ def test_the_real_list_layout_still_parses() -> None:
         "9.27.": "20260501",
         "9.53.": "20260201",
     }
-    # The column alone makes it the list; one with no links at all names no chapter (see the report on #492).
-    assert watch.rule_versions(NHI.splitlines(keepends=True)[0]) == {}
+
+
+NO_CHAPTER = {
+    "header only": NHI.splitlines(keepends=True)[0],
+    "links empty": re.sub(rb",https://info\.nhi\.gov\.tw/[^\r\n]*", b",", NHI),
+    "link format changed": NHI.replace(b"DurgFileName=", b"FileName="),
+}
+
+
+@pytest.mark.parametrize("reply", NO_CHAPTER.values(), ids=NO_CHAPTER.keys())
+def test_an_nhi_list_that_links_no_chapter_is_an_unavailable_source(reply: bytes) -> None:
+    # The column is there, so it passes the column check; before #492's follow-up it named no chapter and every
+    # card's chapter came out "不在健保用藥品項中".
+    assert "給付規定章節連結".encode() in reply
+    with pytest.raises(watch.SourceUnavailableError, match="links a rule chapter"):
+        watch.rule_versions(reply)
+
+
+SPACED_COLUMN = {
+    "spaces around the name": NHI.replace(",給付規定章節連結".encode(), ", 給付規定章節連結 ".encode()),
+    "space after the BOM": (
+        "﻿ 給付規定章節連結 ,藥品代號\n" + RULE.format("9.27._20260501.pdf") + ",KC00877248\n"
+    ).encode(),
+}
+
+
+@pytest.mark.parametrize("reply", SPACED_COLUMN.values(), ids=SPACED_COLUMN.keys())
+def test_the_rule_column_is_found_and_read_with_spaces_around_its_name(reply: bytes) -> None:
+    versions = watch.rule_versions(reply)
+    assert versions["9.27."] == ("20260501", RULE.format("9.27._20260501.pdf"))
+
+
+def test_a_column_that_only_contains_the_rule_column_name_is_not_it() -> None:
+    renamed = NHI.replace(",給付規定章節連結".encode(), ",給付規定章節連結備註".encode())
+    with pytest.raises(watch.SourceUnavailableError, match="no 給付規定章節連結 column"):
+        watch.rule_versions(renamed)
+
+
+@pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
+@pytest.mark.parametrize("reply", NO_CHAPTER.values(), ids=NO_CHAPTER.keys())
+def test_an_nhi_list_that_links_no_chapter_opens_no_issue(
+    reply: bytes, defer: bool, status: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: reply, watch.TFDA_LICENCES: TFDA})
+    assert watch.run(CARDS, fetch, issues, defer_source_failure=defer) == status
+    assert issues.created == []
+    lines = json_lines(capsys.readouterr().out)
+    assert lines[0]["failedSources"] == [watch.NHI_LIST] and lines[0]["findings"] == 0
+    assert [line.get("deferred") for line in lines[1:]] == ([True] if defer else [])
 
 
 @pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
@@ -407,6 +458,59 @@ def test_the_tfda_export_is_read_from_its_zip(tmp_path: Path) -> None:
     with zipfile.ZipFile(archive, "w") as z:
         z.writestr("37_5.json", TFDA.decode())
     assert set(watch.licences(archive.read_bytes())) == {"衛署菌疫輸字第000877號", "衛署菌疫輸字第000941號"}
+
+
+def zipped(*members: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+        for i, member in enumerate(members):
+            z.writestr(f"37_{i}.json", member)
+    return buffer.getvalue()
+
+
+def corrupt_member(archive: bytes) -> bytes:
+    """The central directory is intact but the compressed data is not."""
+    start = archive.index(b"PK\x03\x04") + 30 + len("37_0.json")
+    return archive[:start] + b"\xff" * 16 + archive[start + 16 :]
+
+
+NOT_THE_EXPORT = {
+    "empty object": b"{}",
+    "object": json.dumps({"success": False, "message": "系統維護中"}, ensure_ascii=False).encode(),
+    "html": b"<!DOCTYPE html><html><body>maintenance</body></html>",
+    "not json": b"temporarily unavailable",
+    "not utf8": json.dumps([{"許可證字號": "衛署菌疫輸字第000877號"}], ensure_ascii=False).encode("big5"),
+    "items not objects": json.dumps(["衛署菌疫輸字第000877號"], ensure_ascii=False).encode(),
+    "empty list": b"[]",
+    "no licence field": json.dumps([{"license": "x", "異動日期": "2026/01/01"}]).encode(),
+    "broken zip": b"PK\x03\x04 not really a zip",
+    "empty zip": zipped(),
+    "zip not json": zipped(b"<html>maintenance</html>"),
+    "zip data corrupt": corrupt_member(zipped(TFDA * 4)),
+}
+
+
+@pytest.mark.parametrize("reply", NOT_THE_EXPORT.values(), ids=NOT_THE_EXPORT.keys())
+def test_a_tfda_reply_that_is_not_the_export_is_an_unavailable_source(reply: bytes) -> None:
+    with pytest.raises(watch.SourceUnavailableError, match=re.escape(watch.TFDA_LICENCES)):
+        watch.licences(reply)
+
+
+@pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
+@pytest.mark.parametrize(
+    "reply", [NOT_THE_EXPORT[k] for k in ("empty object", "html", "empty list")], ids=["{}", "html", "[]"]
+)
+def test_a_tfda_reply_that_is_not_the_export_opens_no_issue(
+    reply: bytes, defer: bool, status: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Before the check, "{}" or [] reported every card's licence as "已註銷或不在清單中"; HTML crashed the run.
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: reply})
+    assert watch.run(CARDS, fetch, issues, defer_source_failure=defer) == status
+    assert issues.created == []
+    lines = json_lines(capsys.readouterr().out)
+    assert lines[0]["failedSources"] == [watch.TFDA_LICENCES] and lines[0]["findings"] == 0
+    assert [line.get("deferred") for line in lines[1:]] == ([True] if defer else [])
 
 
 def test_licences_listed_after_a_shared_prefix_are_all_read() -> None:

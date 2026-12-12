@@ -13,8 +13,8 @@ A new NHI chapter version is applied to the cards it affects by nhi_auto_update.
 move to the new PDF, and a row whose colorectal coverage changed is rewritten from the new text after checks that do
 not trust the model. Only a chapter that cannot be applied that way, and every TFDA finding, becomes a review issue.
 Titles carry the chapter and version or the licence and change date, and an issue with the same title in any state is
-never opened again. A source that cannot be fetched, or an NHI reply that is not the drug list, is skipped for this
-run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
+never opened again. A source that cannot be fetched, or a reply that is not the NHI drug list or the TFDA export (or
+names no chapter or no licence at all), is skipped for this run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
 to read amended clauses, and GUTHUB_REVALIDATE_URL/SECRET to refresh the site after a card changes.
 
 Same-day retry (ADR-0057): the 09:00 run passes --defer-source-failure, so an unreachable source is logged as one
@@ -36,6 +36,7 @@ import sys
 import time
 import urllib.request
 import zipfile
+import zlib
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -105,35 +106,56 @@ def rule_versions(nhi_csv: bytes) -> dict[str, tuple[str, str]]:
     """Chapter -> (newest version, its PDF link) across the NHI drug list.
 
     A reply that is not the list (a JSON error, an HTML page served with 200, bytes that are not UTF-8) has no
-    給付規定章節連結 column. It is an unavailable source, not a list from which every card's chapter has gone."""
+    給付規定章節連結 column. It is an unavailable source, not a list from which every card's chapter has gone. So is a
+    list in which no row links a chapter (the column left empty, or the link format changed): it would report every
+    card's chapter as missing. Column names are compared after strip(), but whole: a column that only contains the
+    name is not it."""
     try:
         text = nhi_csv.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise SourceUnavailableError(f"{NHI_LIST}: reply is not UTF-8 ({error})") from error
     reader = csv.DictReader(io.StringIO(text))
+    if reader.fieldnames:
+        reader.fieldnames = [name.strip() for name in reader.fieldnames]  # rows are keyed by these names too
     if "給付規定章節連結" not in (reader.fieldnames or []):
         raise SourceUnavailableError(f"{NHI_LIST}: reply has no 給付規定章節連結 column, starts {text[:80]!r}")
     newest: dict[str, tuple[str, str]] = {}
+    rows = 0
     for item in reader:
+        rows += 1
         match = RULE.search(item.get("給付規定章節連結") or "")
         if match and match["version"] > newest.get(match["chapter"], ("", ""))[0]:
             newest[match["chapter"]] = (match["version"], item["給付規定章節連結"])
+    if not newest:
+        raise SourceUnavailableError(f"{NHI_LIST}: none of {rows} rows links a rule chapter (DurgFileName=…)")
     return newest
 
 
 def licences(tfda_export: bytes) -> dict[str, Licence]:
-    """Licence number -> latest state. The export is a zip holding one JSON file (or, in tests, the JSON itself)."""
-    if tfda_export[:2] == b"PK":
-        with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
-            tfda_export = archive.read(archive.namelist()[0])
+    """Licence number -> latest state. The export is a zip holding one JSON file (or, in tests, the JSON itself).
+
+    A reply that is not a JSON list of objects (an HTML page, "{}", a broken zip, bytes that are not UTF-8) is an
+    unavailable source, as is one that names no licence at all, [] included: either would report every card's licence
+    as gone from the open data."""
+    try:
+        if tfda_export[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
+                tfda_export = archive.read(archive.namelist()[0])
+        records = json.loads(tfda_export.decode("utf-8-sig"))
+    except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not the export ({error})") from error
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not a list of records, starts {tfda_export[:80]!r}")
     found: dict[str, Licence] = {}
-    for record in json.loads(tfda_export.decode("utf-8-sig")):
+    for record in records:
         number = record.get("許可證字號") or ""
         changed = (record.get("異動日期") or "").replace("/", "-")
         if number and changed >= found.get(number, Licence("", False, "", "")).changed:
             found[number] = Licence(
                 changed, bool(record.get("註銷狀態")), record.get("英文品名") or "", record.get("適應症") or ""
             )
+    if not found:
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records names a licence (許可證字號)")
     return found
 
 
