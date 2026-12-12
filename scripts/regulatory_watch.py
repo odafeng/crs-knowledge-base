@@ -14,7 +14,10 @@ move to the new PDF, and a row whose colorectal coverage changed is rewritten fr
 not trust the model. Only a chapter that cannot be applied that way, and every TFDA finding, becomes a review issue.
 Titles carry the chapter and version or the licence and change date, and an issue with the same title in any state is
 never opened again. A source that cannot be fetched, or a reply that is not the NHI drug list or the TFDA export (or
-names no chapter or no licence at all), is skipped for this run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
+names no chapter or no licence at all, or is a TFDA export with no 異動日期 or no 註銷狀態 field), is skipped for this
+run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. So is a reply that has none
+of the chapters, or none of the licences, the cards cite; one missing only some of them opens an issue for each.
+Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
 to read amended clauses, and GUTHUB_REVALIDATE_URL/SECRET to refresh the site after a card changes.
 
 Same-day retry (ADR-0057): the 09:00 run passes --defer-source-failure, so an unreachable source is logged as one
@@ -134,15 +137,26 @@ def rule_versions(nhi_csv: bytes) -> dict[str, tuple[str, str]]:
 def licences(tfda_export: bytes) -> dict[str, Licence]:
     """Licence number -> latest state. The export is a zip holding one JSON file (or, in tests, the JSON itself).
 
-    A reply that is not a JSON list of objects (an HTML page, "{}", a broken zip, bytes that are not UTF-8) is an
-    unavailable source, as is one that names no licence at all, [] included: either would report every card's licence
-    as gone from the open data."""
+    A reply that is not a JSON list of objects (an HTML page, "{}", a broken, encrypted or unsupported zip, bytes that
+    are not UTF-8) is an unavailable source, as is one that names no licence at all, [] included: either would report
+    every card's licence as gone from the open data. So is an export in which no record has a 異動日期 or none has a
+    註銷狀態 field (it is "" while a licence is valid): a renamed field would make every licence look unchanged or
+    unrevoked."""
     try:
         if tfda_export[:2] == b"PK":
             with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
                 tfda_export = archive.read(archive.namelist()[0])
         records = json.loads(tfda_export.decode("utf-8-sig"))
-    except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        IndexError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RuntimeError,  # an encrypted member
+        NotImplementedError,  # an unsupported compression method (a RuntimeError too; named for the reader)
+    ) as error:
         raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not the export ({error})") from error
     if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
         raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not a list of records, starts {tfda_export[:80]!r}")
@@ -156,6 +170,10 @@ def licences(tfda_export: bytes) -> dict[str, Licence]:
             )
     if not found:
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records names a licence (許可證字號)")
+    if not any(record.get("異動日期") for record in records):
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records has a change date (異動日期)")
+    if not any("註銷狀態" in record for record in records):
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records has a 註銷狀態 field")
     return found
 
 
@@ -208,12 +226,18 @@ def nhi_findings(
 
     `apply(chapter, checked, current, affected, text)` updates the cards itself (G14 #344); a chapter it applies
     raises no finding, and one it refuses (nhi_auto_update.AutoUpdateError) is reported with the reason.
+
+    A list that has none of the chapters the cards cite is an unavailable source, checked before anything is applied;
+    a list missing only some of them reports each missing one.
     """
     by_chapter: dict[tuple[str, str], list[Card]] = defaultdict(list)
     for card in cards:
         for source in card[1].get("sources", []):
             if match := RULE.search(source):
                 by_chapter[(match["chapter"], match["version"])].append(card)
+    cited = sorted({chapter for chapter, _ in by_chapter})
+    if cited and not any(chapter in versions for chapter in cited):
+        raise SourceUnavailableError(f"{NHI_LIST}: none of the cited chapters {', '.join(cited)} is in the list")
     findings = []
     for (chapter, checked), affected in sorted(by_chapter.items()):
         if chapter not in versions:
@@ -260,10 +284,16 @@ def nhi_findings(
 
 
 def tfda_findings(cards: list[Card], found: dict[str, Licence]) -> list[Finding]:
+    """An export that has none of the licences the cards cite is an unavailable source; one missing only some of them
+    reports each missing one."""
     by_licence: dict[str, list[Card]] = defaultdict(list)
     for card in cards:
         for number in licence_numbers(card[1].get("tfdaNote", "")):
             by_licence[number].append(card)
+    if by_licence and not any(number in found for number in by_licence):
+        raise SourceUnavailableError(
+            f"{TFDA_LICENCES}: none of the cited licences {', '.join(sorted(by_licence))} is in the export"
+        )
     findings = []
     for number, affected in sorted(by_licence.items()):
         licence = found.get(number)
