@@ -18,10 +18,12 @@ do $$ begin lock table app.page_views in access exclusive mode; end $$;
 --    depends on the database's locale. The second delete removes these rows as well (no public path has a control
 --    character); this one stays so the cleanup the new check needs does not hang on the allowlist.
 -- 2. Paths outside the site's public pages, which the #480 endpoint stored when they passed the pattern (/auth/...,
---    /wp-login.php, pages that do not exist). The expression is PUBLIC_PAGES in page_views.py with each [name] as
---    SEGMENT, and a path counts with or without its trailing slash, as counted() decides; test_page_views_upgrade_db
---    runs this file and compares the rows it keeps with counted(). Public paths stored without the slash are kept as
---    they are, not rewritten.
+--    /wp-login.php, pages that do not exist). This is a one-time cleanup of the rows #480 stored, not a lasting rule:
+--    the expression is the public pages as they were when this file was written (PUBLIC_PAGES in page_views.py then,
+--    each [name] as SEGMENT), with or without the trailing slash. From now on the path allowlist lives only in
+--    PUBLIC_PAGES in the code; the database refuses control characters but holds no list of pages, so a new page never
+--    needs a migration. test_page_views_upgrade_db checks this file against a frozen copy of the list, not against
+--    PUBLIC_PAGES. Public paths stored without the slash are kept as they are, not rewritten.
 delete from app.page_views where path ~ '[\u0001-\u001f\u007f-\u009f]';
 delete from app.page_views
 where (case when path like '%/' then path else path || '/' end) !~ (

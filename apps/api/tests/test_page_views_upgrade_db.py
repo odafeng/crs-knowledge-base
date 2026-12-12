@@ -20,8 +20,6 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
-from guthub_api.page_views import CONTROL, NOT_COUNTED, PUBLIC_PAGES, counted
-
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
 if not DB_URL:
     if os.environ.get("GUTHUB_REQUIRE_DB") == "1":
@@ -32,6 +30,39 @@ MIGRATIONS = Path(__file__).resolve().parents[3] / "supabase/migrations"
 ORIGINAL = MIGRATIONS / "20261211010000_page_views.sql"
 HARDENING = MIGRATIONS / "20261212010000_page_views_hardening.sql"
 VISITOR = "a" * 32
+
+# Frozen snapshot of the migration as written, do not update when PUBLIC_PAGES changes. These are the pages the
+# one-time cleanup in 20261212010000_page_views_hardening.sql keeps, [name] standing for MIGRATION_SEGMENT, and the
+# prefixes it was written to drop. From then on the path allowlist lives only in PUBLIC_PAGES (ADR-0055).
+MIGRATION_PAGES = (
+    "/",
+    "/about/",
+    "/conferences/",
+    "/corrections/",
+    "/drugs/",
+    "/drugs/[slug]/",
+    "/forum/",
+    "/forum/[id]/",
+    "/forum/new/",
+    "/login/",
+    "/mcrc/",
+    "/mcrc/[slug]/",
+    "/news/",
+    "/news/[id]/",
+    "/news/events/[id]/",
+    "/papers/[slug]/",
+    "/privacy/",
+    "/robotic/",
+    "/robotic/[slug]/",
+    "/specialties/[domain]/",
+    "/subscribe/",
+    "/topics/",
+    "/tumor-board/",
+    "/tumor-board/[slug]/",
+    "/updates/",
+)
+MIGRATION_SEGMENT = "[a-z0-9][a-z0-9-]*"
+MIGRATION_NOT_COUNTED = ("/auth/", "/unsubscribe/", "/account/", "/admin/")
 
 
 @pytest.fixture
@@ -103,18 +134,27 @@ def test_an_old_database_with_rows_the_new_checks_refuse_upgrades(old_database: 
     assert not store(conn, "/topics/")  # viewed_at to the microsecond
 
 
-def test_the_migration_keeps_exactly_the_paths_counted_keeps(old_database: psycopg.Connection[Any]) -> None:
-    """The migration's expression and PUBLIC_PAGES in page_views.py must agree on every public page.
+def test_the_migration_cleanup_matches_its_frozen_snapshot(old_database: psycopg.Connection[Any]) -> None:
+    """The one-time cleanup keeps the pages in MIGRATION_PAGES and deletes every other path, nothing more or less.
 
-    If this fails after a new page was added to PUBLIC_PAGES and the migration has already run in production, do not
-    edit the migration: keep this test to the pages the migration knew.
+    The snapshot is the migration as written, not PUBLIC_PAGES: adding a page to PUBLIC_PAGES must not touch the
+    migration or this test. The expression in the file must be the snapshot, and running it must keep exactly the
+    snapshot's pages (with or without the trailing slash) and delete the rest.
     """
+    alternatives = "|".join(re.sub(r"\[\w+\]", lambda _: MIGRATION_SEGMENT, page) for page in MIGRATION_PAGES)
+    statement = re.search(r"delete from app\.page_views\s+where \(case.*?\);", HARDENING.read_text(), re.DOTALL)
+    assert statement, "the cleanup of paths outside the public pages is gone"
+    # The literals after '%/' and '/' in the case expression, concatenated as SQL does.
+    assert "".join(re.findall(r"'([^']*)'", statement[0])[2:]) == f"^({alternatives})$"
+
     conn = old_database
-    samples = [re.sub(r"\[\w+\]", "sample-1", page) for page in PUBLIC_PAGES]
+    samples = [re.sub(r"\[\w+\]", "sample-1", page) for page in MIGRATION_PAGES]
+    bare = [page.rstrip("/") for page in samples if page != "/"]
+    outside = [*(f"{prefix}x/" for prefix in MIGRATION_NOT_COUNTED), "/wp-login.php", "/some-future-page/"]
     candidates = [
         *samples,
-        *(page.rstrip("/") for page in samples if page != "/"),
-        *(f"{prefix}x/" for prefix in NOT_COUNTED),
+        *bare,
+        *outside,
         *(f"{page}extra/" for page in samples),
         *(page.replace("sample-1", "Sample-1") for page in samples if "sample-1" in page),
         *(page.replace("sample-1", "-x") for page in samples if "sample-1" in page),
@@ -124,6 +164,32 @@ def test_the_migration_keeps_exactly_the_paths_counted_keeps(old_database: psyco
 
     upgrade(conn)
 
-    expected = [path for path in candidates if counted(path) is not None and not CONTROL.search(path)]
-    assert set(samples) <= set(expected)  # every public page is among them
+    snapshot = re.compile(f"^({alternatives})$")
+    expected = [path for path in candidates if snapshot.match(path if path.endswith("/") else f"{path}/")]
+    assert set(samples + bare) <= set(expected)  # every page in the snapshot, with or without the slash
+    assert not set(outside) & set(expected)
     assert paths(conn) == expected
+
+
+def test_the_database_holds_no_path_allowlist_after_the_upgrade(old_database: psycopg.Connection[Any]) -> None:
+    """The path allowlist lives only in PUBLIC_PAGES (ADR-0055): a new page never needs a migration.
+
+    The database keeps the length and format check from #480 and the control-character check, nothing that names pages.
+    """
+    conn = old_database
+    upgrade(conn)
+
+    checks = conn.execute(
+        "select conname from pg_constraint where conrelid = 'app.page_views'::regclass and contype = 'c' order by 1"
+    ).fetchall()
+    assert [name for (name,) in checks] == [
+        "page_views_path_check",
+        "page_views_path_no_control",
+        "page_views_viewed_at_hour",
+        "page_views_visitor_check",
+    ]
+    # Well-formed paths outside the public pages, up to the 200-character limit, are stored as they are.
+    outside = ["/some-future-page/", "/wp-login.php/", "/papers/KEYNOTE-177/", "/" + "x" * 199]
+    for path in outside:
+        assert store(conn, path, viewed_at="2026-12-11 11:00:00+00"), path
+    assert paths(conn) == outside
