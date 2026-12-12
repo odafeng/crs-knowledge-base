@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  dropSourceFromAddressBar,
   landingSource,
   pageViewPath,
   recordPageView,
@@ -125,5 +126,51 @@ describe("withoutSource", () => {
 
   it("leaves an address without the label alone", () => {
     expect(withoutSource(`${ORIGIN}/news/x/?q=1`)).toBeNull();
+  });
+
+  it("keeps an address that starts with slashes on this origin", () => {
+    const clean = withoutSource(`${ORIGIN}//evil.com/x?src=line`);
+    expect(clean).toBe("/evil.com/x");
+    expect(new URL(clean!, ORIGIN).origin).toBe(ORIGIN);
+    expect(withoutSource(`${ORIGIN}///x?src=line`)).toBe("/x");
+    expect(withoutSource(`${ORIGIN}//evil.com/x?q=1&src=line#top`)).toBe(
+      "/evil.com/x?q=1#top",
+    );
+  });
+});
+
+describe("dropSourceFromAddressBar", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("replaces the address with the cleaned one", () => {
+    const replace = vi.fn();
+    dropSourceFromAddressBar(replace, `${ORIGIN}//evil.com/x?src=line#top`);
+    expect(replace).toHaveBeenCalledExactlyOnceWith("/evil.com/x#top");
+  });
+
+  it("leaves an address without the label alone", () => {
+    const replace = vi.fn();
+    dropSourceFromAddressBar(replace, `${ORIGIN}/news/x/?q=1`);
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("still lets the view be counted when the browser refuses the new address", () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    const href = `${ORIGIN}/news/x/?src=line`;
+    const replace = vi.fn(() => {
+      throw new DOMException("refused", "SecurityError");
+    });
+    // The same order as SiteAnalytics: read the label, clean the address, then count.
+    const source = landingSource(href);
+    expect(() => dropSourceFromAddressBar(replace, href)).not.toThrow();
+    recordPageView("/news/x/", source);
+    expect(replace).toHaveBeenCalledOnce();
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+      path: "/news/x/",
+      source: "line",
+    });
   });
 });

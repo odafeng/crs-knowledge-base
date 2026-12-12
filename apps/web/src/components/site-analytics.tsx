@@ -7,10 +7,10 @@ import { usePathname } from "next/navigation";
 import { useEffect, useRef } from "react";
 import { analyticsUrl } from "@/lib/analytics";
 import {
+  dropSourceFromAddressBar,
   landingSource,
   pageViewPath,
   recordPageView,
-  withoutSource,
 } from "@/lib/page-views";
 
 export function SiteAnalytics() {
@@ -23,8 +23,10 @@ export function SiteAnalytics() {
     if (!landed.current) {
       landed.current = true;
       source = landingSource(window.location.href);
-      const clean = withoutSource(window.location.href);
-      if (clean !== null) window.history.replaceState(null, "", clean);
+      dropSourceFromAddressBar(
+        (url) => window.history.replaceState(null, "", url),
+        window.location.href,
+      );
     }
     const path = pageViewPath(window.location.origin, pathname);
     if (path !== null) recordPageView(path, source);
