@@ -269,7 +269,7 @@ done
 | 告警 | 觸發條件 | 先查什麼 |
 | --- | --- | --- |
 | GutHub API health check failing | `/api/v1/health` 每 5 分鐘檢查一次，超過一個區域失敗 | Cloud Run 的 `guthub-api` 日誌；health 在資料庫連不上時回 503，所以也要看 Supabase 狀態頁 |
-| GutHub Cloud Run job failed | 任何 Cloud Run job 執行失敗（每日清除作者對應、Paper Watch） | `gcloud run jobs executions list --job=<job>` 和該次執行的日誌；Paper Watch 失敗最常見的原因是 Anthropic 額度用完（見 `docs/維運筆記.md`）。`regulatory-watch-retry`（12:00）失敗代表健保署或 TFDA 當天 09:00 和 12:00 都抓不到；09:00 的 `regulatory-watch` 帶 `--defer-source-failure` 時，來源失敗只在日誌留一筆 `"deferred": true` 的 WARNING，不告警（ADR-0057）。重試 job 部署前，09:00 來源失敗仍會直接告警 |
+| GutHub Cloud Run job failed | 任何 Cloud Run job 執行失敗（每日清除作者對應、Paper Watch） | `gcloud run jobs executions list --job=<job>` 和該次執行的日誌；Paper Watch 失敗最常見的原因是 Anthropic 額度用完（見 `docs/維運筆記.md`）。`regulatory-watch-retry`（每天 12:00 都跑，不管 09:00 成功與否）失敗代表 12:00 那次抓不到健保署或 TFDA，09:00 可能已經成功；09:00 的 `regulatory-watch` 帶 `--defer-source-failure` 時，來源失敗只在日誌留一筆 `"deferred": true` 的 WARNING，不告警（ADR-0057）。重試 job 部署前，09:00 來源失敗仍會直接告警 |
 | regulatory-watch 開出的 issue（標題以「[G5 監測]」開頭） | 健保給付規定有新版、章節消失，或 TFDA 許可證在卡片查核日之後異動、註銷 | 對照 issue 裡的新條文或適應症全文更新卡片；job 不會自動改卡片 |
 | 預算 50%／90%／100% | 每月花費（staging 320 TWD、prod 960 TWD） | Billing 報表，看是哪個服務 |
 

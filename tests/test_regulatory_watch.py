@@ -285,6 +285,121 @@ def test_main_defers_only_with_the_flag(
     assert len(deferred) == (1 if flags else 0)
 
 
+NOT_THE_LIST = {
+    "html": b"<!DOCTYPE html><html><body>\xe8\xab\x8b\xe7\xa8\x8d\xe5\xbe\x8c\xe5\x86\x8d\xe8\xa9\xa6</body></html>",
+    "json": json.dumps({"code": 500, "message": "error"}).encode(),
+    "empty": b"",
+}
+
+
+@pytest.mark.parametrize("reply", NOT_THE_LIST.values(), ids=NOT_THE_LIST.keys())
+def test_an_nhi_reply_without_the_rule_column_is_an_unavailable_source(reply: bytes) -> None:
+    with pytest.raises(watch.SourceUnavailableError, match="給付規定章節連結"):
+        watch.rule_versions(reply)
+
+
+def test_an_nhi_reply_that_is_not_utf8_is_an_unavailable_source() -> None:
+    big5 = "異動,藥品代號,給付規定章節連結\n".encode("big5")
+    with pytest.raises(watch.SourceUnavailableError, match="not UTF-8"):
+        watch.rule_versions(big5)
+
+
+def test_the_real_list_layout_still_parses() -> None:
+    versions = watch.rule_versions(NHI)
+    assert {chapter: version for chapter, (version, _) in versions.items()} == {
+        "9.27.": "20260501",
+        "9.53.": "20260201",
+    }
+    # The column alone makes it the list; one with no links at all names no chapter (see the report on #492).
+    assert watch.rule_versions(NHI.splitlines(keepends=True)[0]) == {}
+
+
+@pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
+@pytest.mark.parametrize("reply", [NOT_THE_LIST["html"], NOT_THE_LIST["json"]], ids=["html", "json"])
+def test_an_html_or_json_nhi_reply_opens_no_coverage_issue(
+    reply: bytes, defer: bool, status: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Before the column check every card's chapter came out "不在健保用藥品項中" and opened an issue.
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: reply, watch.TFDA_LICENCES: TFDA})
+    assert watch.run([*CARDS, TFDA_CARD], fetch, issues, defer_source_failure=defer) == status
+    assert issues.created == [TFDA_TITLE]
+    lines = json_lines(capsys.readouterr().out)
+    assert lines[0]["failedSources"] == [watch.NHI_LIST] and lines[0]["findings"] == 1
+    assert [line.get("deferred") for line in lines[1:]] == ([True] if defer else [])
+
+
+@pytest.mark.parametrize("error", [ValueError("bad csv"), KeyError("給付規定章節連結")], ids=["ValueError", "KeyError"])
+@pytest.mark.parametrize("defer", [False, True])
+def test_a_programming_error_is_not_a_source_failure_even_with_the_flag(error: Exception, defer: bool) -> None:
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: error, watch.TFDA_LICENCES: TFDA})
+    with pytest.raises(type(error)):
+        watch.run([TFDA_CARD], fetch, issues, defer_source_failure=defer)
+    assert issues.created == []
+
+
+@pytest.mark.parametrize("error", [ValueError("unknown url type"), KeyError("x")], ids=["ValueError", "KeyError"])
+def test_fetch_raises_a_non_network_error_at_once_without_retrying(
+    error: Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[object] = []
+
+    def urlopen(request: object, timeout: float) -> FakeResponse:
+        calls.append(request)
+        raise error
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch.time, "sleep", sleeps.append)
+    with pytest.raises(type(error)) as raised:
+        watch.fetch(watch.NHI_LIST)
+    assert raised.value is error and len(calls) == 1 and sleeps == []
+
+
+def test_main_sends_the_user_agent_and_accept_to_the_list_the_export_and_the_rule_pdf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    replies = {watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: b"%PDF"}
+    sent: list[urllib.request.Request] = []
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> FakeResponse:
+        sent.append(request)
+        return FakeResponse(replies[request.full_url])  # any other URL fails the test with KeyError
+
+    db = FakeCards([*CARDS, TFDA_CARD])
+    issues = FakeIssues(existing=[])
+    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: pytest.fail("no request failed, nothing should wait"))
+    monkeypatch.setattr(watch.nhi_rules, "pdf_text", lambda pdf: "rule text")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
+    monkeypatch.setattr(watch, "load_cards", lambda url: db.cards)
+    monkeypatch.setattr(watch, "GitHubIssues", lambda repo, dry_run: issues)
+    monkeypatch.setattr(watch, "card_updater", lambda args: db.apply)
+    assert watch.main(["--database-url", "postgresql://unused", "--defer-source-failure"]) == 0
+    assert db.applied == ["9.27.20261101"]  # the PDF was read on the way
+    assert sorted(request.full_url for request in sent) == sorted(replies)
+    for request in sent:
+        assert request.get_header("User-agent") == watch.USER_AGENT, request.full_url
+        assert request.get_header("Accept") == watch.ACCEPT, request.full_url
+
+
+@pytest.mark.parametrize(("defer", "status"), [(True, 0), (False, 1)])
+def test_both_sources_down(defer: bool, status: int, capsys: pytest.CaptureFixture[str]) -> None:
+    # With the flag the 09:00 run still succeeds and names both sources; the 12:00 run is the one that alerts.
+    issues = FakeIssues(existing=[])
+    tfda_down = watch.SourceUnavailableError("timed out")
+    fetch = fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: tfda_down})
+    assert watch.run([*CARDS, TFDA_CARD], fetch, issues, defer_source_failure=defer) == status
+    assert issues.created == []
+    lines = json_lines(capsys.readouterr().out)
+    assert lines[0]["failedSources"] == [watch.NHI_LIST, watch.TFDA_LICENCES]
+    deferred = [line for line in lines if line.get("deferred")]
+    assert [line["failedSources"] for line in deferred] == ([[watch.NHI_LIST, watch.TFDA_LICENCES]] if defer else [])
+
+
 def test_the_tfda_export_is_read_from_its_zip(tmp_path: Path) -> None:
     import zipfile
 
