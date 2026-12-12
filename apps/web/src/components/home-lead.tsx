@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { NewsFigure } from "@/components/news-figure";
 import { AiChip, Icon, Phrases } from "@/components/reading";
+import { longDate } from "@/lib/dates";
 import type { Lead } from "@/lib/lead";
 import {
   newsPath,
@@ -12,11 +13,6 @@ import {
 
 // A title without Chinese characters (a paper's structured English title) is read out as English.
 const HAN = /\p{Script=Han}/u;
-
-const longDate = (iso: string) => {
-  const [year, month, day] = iso.split("-").map(Number);
-  return `${year} 年 ${month} 月 ${day} 日`;
-};
 
 /** The home page's top story: the daily pick, with the figures card when it is a paper press release. */
 export function HomeLead({
@@ -37,6 +33,8 @@ export function HomeLead({
 }) {
   const showWeek =
     lead.type === "plain" && week !== undefined && week.papers + week.news > 0;
+  // An unknown date drops the whole dateline, weekSummary included (never "0 年 undefined 月").
+  const updated = longDate(lastUpdated);
   return (
     <section className="lead on-field" aria-labelledby="lead-title">
       <svg
@@ -52,16 +50,20 @@ export function HomeLead({
         <path d="M0 8h70v14h80v12h110v10h140v8h400" />
       </svg>
       <div className="container">
-        <p
-          className={
-            showWeek ? "lead__dateline lead__dateline--week" : "lead__dateline"
-          }
-        >
-          <span>
-            更新於 <time dateTime={lastUpdated}>{longDate(lastUpdated)}</time>
-          </span>
-          <span>{weekSummary}</span>
-        </p>
+        {updated && (
+          <p
+            className={
+              showWeek
+                ? "lead__dateline lead__dateline--week"
+                : "lead__dateline"
+            }
+          >
+            <span>
+              更新於 <time dateTime={lastUpdated}>{updated}</time>
+            </span>
+            <span>{weekSummary}</span>
+          </p>
+        )}
         {lead.type === "press" ? (
           <PressLead item={lead.item} papers={papers} topics={topics} />
         ) : (

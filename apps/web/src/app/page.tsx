@@ -37,6 +37,7 @@ import {
   withoutLead,
 } from "@/lib/lead";
 import { dayAfter, taipeiToday } from "@/lib/today";
+import { longDate } from "@/lib/dates";
 import { drugCounts, drugPath } from "@/lib/drugs";
 import {
   byDomain,
@@ -53,11 +54,6 @@ import {
   HOME,
 } from "@/lib/site";
 import { TAXONOMY_DOMAINS } from "@/lib/taxonomy.generated";
-
-const longDate = (iso: string) => {
-  const [year, month, day] = iso.split("-").map(Number);
-  return `${year} 年 ${month} 月 ${day} 日`;
-};
 
 export const metadata: Metadata = {
   ...pageMetadata(TAGLINE, DESCRIPTION, "/"),
@@ -247,31 +243,40 @@ export default async function Home() {
                 最新核准給付資訊
               </h2>
               <ul className="board">
-                {latestCoverage(mcrc).map((row) => (
-                  <li key={`${row.topic.key}/${row.regimen}`}>
-                    <Link href={topicPath(row.topic)}>{row.regimen}</Link>
-                    <span className="board__states">
-                      <Status regulator="nhi" value={row.nhi} prefix="健保 " />
-                      <span>
-                        <time dateTime={row.effective}>
-                          {longDate(row.effective)}
-                        </time>
-                        生效
+                {latestCoverage(mcrc).map((row) => {
+                  const effective = longDate(row.effective);
+                  return (
+                    <li key={`${row.topic.key}/${row.regimen}`}>
+                      <Link href={topicPath(row.topic)}>{row.regimen}</Link>
+                      <span className="board__states">
+                        <Status
+                          regulator="nhi"
+                          value={row.nhi}
+                          prefix="健保 "
+                        />
+                        {effective && (
+                          <span>
+                            <time dateTime={row.effective}>{effective}</time>
+                            生效
+                          </span>
+                        )}
                       </span>
-                    </span>
-                    {row.rule ? (
-                      <a
-                        className="board__rule"
-                        href={row.rule}
-                        rel="noopener noreferrer"
-                      >
-                        給付規定 {row.clause}
-                      </a>
-                    ) : (
-                      <span className="board__rule">給付規定 {row.clause}</span>
-                    )}
-                  </li>
-                ))}
+                      {row.rule ? (
+                        <a
+                          className="board__rule"
+                          href={row.rule}
+                          rel="noopener noreferrer"
+                        >
+                          給付規定 {row.clause}
+                        </a>
+                      ) : (
+                        <span className="board__rule">
+                          給付規定 {row.clause}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
               <p className="board__note">
                 日期取自健保署藥品給付規定的條文，是現行規定的生效日。
