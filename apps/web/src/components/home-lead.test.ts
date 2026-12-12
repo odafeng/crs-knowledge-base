@@ -94,6 +94,43 @@ describe("HomeLead", () => {
     );
   });
 
+  it.each([
+    ["a text lead", undefined],
+    ["a text lead with this week's plate", { papers: 24, news: 6 }],
+  ])("drops the whole dateline when the date is unknown (%s)", (_, week) => {
+    const html = renderToStaticMarkup(
+      createElement(HomeLead, {
+        lead: chooseLead([], {
+          kind: "news",
+          title: "今日頭條",
+          conclusion: "一兩句的重點。",
+          url: "/news/events/nccn-update/",
+          date: "",
+          display_title: null,
+          journal: null,
+        })!,
+        papers: [],
+        topics: [],
+        lastUpdated: "",
+        weekSummary: "本週新增 24 篇文獻、6 則消息",
+        week,
+      }),
+    );
+    expect(html).not.toContain("lead__dateline");
+    expect(html).not.toContain("更新於");
+    expect(html).not.toContain("本週新增 24 篇文獻、6 則消息");
+    expect(html).not.toContain("undefined");
+    expect(html).not.toContain("0 年");
+    // The story itself still renders.
+    expect(html).toContain("一兩句的重點。");
+  });
+
+  it("still shows the dateline for a press release lead with a date", () => {
+    const html = render(chooseLead([pressRelease], null)!);
+    expect(html).toContain("更新於");
+    expect(html).toContain("2026 年 12 月 8 日");
+  });
+
   const withWeek = (week: { papers: number; news: number }, lead?: Lead) =>
     renderToStaticMarkup(
       createElement(HomeLead, {
