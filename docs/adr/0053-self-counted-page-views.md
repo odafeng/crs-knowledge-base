@@ -1,7 +1,7 @@
 # ADR-0053: Count page views in GutHub's own database, so the daily report can read them
 
 ## Status
-Accepted (2026-12-11). Adds to ADR-0040 (Vercel Web Analytics), which stays on.
+Accepted (2026-12-11). Adds to ADR-0040 (Vercel Web Analytics), which stays on. Amended by ADR-0055 (per-visitor limit, counted drops, allowlist of public pages, hour-only time, daily salt purge, 13-month retention).
 
 ## Context
 The maintainer gets a daily operations report from a scheduled job. It reads sign-ups from the database, but it cannot read page views: Vercel Web Analytics shows them in the dashboard, and its API answered "Web Analytics not found" for this project. A scheduled job cannot sign in to the dashboard either. The site had no page-view record of its own.
@@ -16,4 +16,4 @@ The maintainer gets a daily operations report from a scheduled job. It reads sig
 - The report can count page views and unique visitors per day. Because hashes change every day, a visitor seen on three days counts three times in a 7-day figure; the 7-day "visitors" number is the sum of daily visitors, not distinct people.
 - The numbers will differ from Vercel's: Vercel's script and this request can be blocked by different extensions, and the crawler filters differ.
 - The count needs the API endpoint and the table in production. Merging deploys the web page at once, but the API and the migration reach production only with the manual Deploy production run. Until then the site's posts get an error, which readers do not see.
-- Rows are kept until the maintainer deletes them. The privacy policy says so.
+- Retention, the time stored and the limits were changed by ADR-0055: rows are kept for 13 months, `viewed_at` holds the hour only, and views dropped at a limit are counted for the report.
