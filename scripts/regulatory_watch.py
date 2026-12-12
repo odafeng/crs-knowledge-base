@@ -1,6 +1,6 @@
 """Watch Taiwan coverage and approval sources for the drugs on treatment cards (G5 #116, ADR-0022).
 
-python scripts/regulatory_watch.py --database-url URL [--dry-run]
+python scripts/regulatory_watch.py --database-url URL [--dry-run] [--defer-source-failure]
 
 The cards are the last confirmed state, so nothing else is stored:
 - NHI: each card's coverage source names the rule chapter and version it was checked against
@@ -13,9 +13,16 @@ A new NHI chapter version is applied to the cards it affects by nhi_auto_update.
 move to the new PDF, and a row whose colorectal coverage changed is rewritten from the new text after checks that do
 not trust the model. Only a chapter that cannot be applied that way, and every TFDA finding, becomes a review issue.
 Titles carry the chapter and version or the licence and change date, and an issue with the same title in any state is
-never opened again. A source that cannot be fetched is skipped for this run (the other still runs) and the job exits
-1, so the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
+never opened again. A source that cannot be fetched, or a reply that is not the NHI drug list or the TFDA export (or
+names no chapter or no licence at all), is skipped for this run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
 to read amended clauses, and GUTHUB_REVALIDATE_URL/SECRET to refresh the site after a card changes.
+
+Same-day retry (ADR-0057): the 09:00 run passes --defer-source-failure, so an unreachable source is logged as one
+WARNING line ({"deferred": true, "failedSources": [...]}) and the job exits 0. A second job runs every day at 12:00,
+whether or not 09:00 succeeded, without the flag: it exits 1 if a source is down at noon, so the alert fires whenever
+the 12:00 run fails, including after a good morning, and never for a 09:00 failure alone. Running twice
+is safe: an applied chapter has moved the cards to the new version, so it is no longer a finding, and issue titles
+are deduplicated. Without the flag (manual runs, and until the 12:00 job is deployed) a failed source still exits 1.
 """
 
 import argparse
@@ -29,6 +36,7 @@ import sys
 import time
 import urllib.request
 import zipfile
+import zlib
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -46,6 +54,9 @@ RULE = re.compile(r"DurgFileName=(?P<chapter>\d+(?:\.\d+)*\.)_(?P<version>\d{8})
 LICENCE = re.compile(r"(?P<prefix>衛[署部](?:藥|菌疫)[輸製]字)(?P<numbers>第\d{6}號(?:、第\d{6}號)*)")
 ATTEMPTS = 3
 TIMEOUT = 300  # seconds; the NHI list is about 97 MB
+USER_AGENT = "GutHub-regulatory-watch/1.0 (+https://guthub.tw)"
+ACCEPT = "text/csv, application/json, application/zip, application/pdf, */*;q=0.8"
+RETRY_AT = "12:00 Asia/Taipei"  # the regulatory-watch-retry job, which runs without --defer-source-failure
 
 type Card = tuple[str, dict[str, Any]]  # (topic key, regulatory row)
 
@@ -77,9 +88,12 @@ class Issues(Protocol):
 
 
 def fetch(url: str) -> bytes:
+    # NHI closed the connection without a response from 2026-12-10 (RemoteDisconnected); urllib's default
+    # "Python-urllib/3.x" agent is a suspected cause. Name ourselves and the formats we read (CSV, JSON/zip, PDF).
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": ACCEPT})
     for attempt in range(ATTEMPTS):
         try:
-            with urllib.request.urlopen(url, timeout=TIMEOUT) as response:
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
                 return response.read()
         except OSError as error:
             if attempt == ATTEMPTS - 1:
@@ -89,28 +103,59 @@ def fetch(url: str) -> bytes:
 
 
 def rule_versions(nhi_csv: bytes) -> dict[str, tuple[str, str]]:
-    """Chapter -> (newest version, its PDF link) across the NHI drug list."""
+    """Chapter -> (newest version, its PDF link) across the NHI drug list.
+
+    A reply that is not the list (a JSON error, an HTML page served with 200, bytes that are not UTF-8) has no
+    給付規定章節連結 column. It is an unavailable source, not a list from which every card's chapter has gone. So is a
+    list in which no row links a chapter (the column left empty, or the link format changed): it would report every
+    card's chapter as missing. Column names are compared after strip(), but whole: a column that only contains the
+    name is not it."""
+    try:
+        text = nhi_csv.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise SourceUnavailableError(f"{NHI_LIST}: reply is not UTF-8 ({error})") from error
+    reader = csv.DictReader(io.StringIO(text))
+    if reader.fieldnames:
+        reader.fieldnames = [name.strip() for name in reader.fieldnames]  # rows are keyed by these names too
+    if "給付規定章節連結" not in (reader.fieldnames or []):
+        raise SourceUnavailableError(f"{NHI_LIST}: reply has no 給付規定章節連結 column, starts {text[:80]!r}")
     newest: dict[str, tuple[str, str]] = {}
-    for item in csv.DictReader(io.StringIO(nhi_csv.decode("utf-8-sig"))):
+    rows = 0
+    for item in reader:
+        rows += 1
         match = RULE.search(item.get("給付規定章節連結") or "")
         if match and match["version"] > newest.get(match["chapter"], ("", ""))[0]:
             newest[match["chapter"]] = (match["version"], item["給付規定章節連結"])
+    if not newest:
+        raise SourceUnavailableError(f"{NHI_LIST}: none of {rows} rows links a rule chapter (DurgFileName=…)")
     return newest
 
 
 def licences(tfda_export: bytes) -> dict[str, Licence]:
-    """Licence number -> latest state. The export is a zip holding one JSON file (or, in tests, the JSON itself)."""
-    if tfda_export[:2] == b"PK":
-        with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
-            tfda_export = archive.read(archive.namelist()[0])
+    """Licence number -> latest state. The export is a zip holding one JSON file (or, in tests, the JSON itself).
+
+    A reply that is not a JSON list of objects (an HTML page, "{}", a broken zip, bytes that are not UTF-8) is an
+    unavailable source, as is one that names no licence at all, [] included: either would report every card's licence
+    as gone from the open data."""
+    try:
+        if tfda_export[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
+                tfda_export = archive.read(archive.namelist()[0])
+        records = json.loads(tfda_export.decode("utf-8-sig"))
+    except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not the export ({error})") from error
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not a list of records, starts {tfda_export[:80]!r}")
     found: dict[str, Licence] = {}
-    for record in json.loads(tfda_export.decode("utf-8-sig")):
+    for record in records:
         number = record.get("許可證字號") or ""
         changed = (record.get("異動日期") or "").replace("/", "-")
         if number and changed >= found.get(number, Licence("", False, "", "")).changed:
             found[number] = Licence(
                 changed, bool(record.get("註銷狀態")), record.get("英文品名") or "", record.get("適應症") or ""
             )
+    if not found:
+        raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records names a licence (許可證字號)")
     return found
 
 
@@ -248,7 +293,15 @@ def tfda_findings(cards: list[Card], found: dict[str, Licence]) -> list[Finding]
 # --- run -----------------------------------------------------------------------------------------------------------
 
 
-def run(cards: list[Card], get: Callable[[str], bytes], issues: Issues, apply: Apply | None = None) -> int:
+def run(
+    cards: list[Card],
+    get: Callable[[str], bytes],
+    issues: Issues,
+    apply: Apply | None = None,
+    defer_source_failure: bool = False,
+) -> int:
+    """Exit status: 1 when a source could not be fetched, unless a retry later the same day will try again
+    (`defer_source_failure`), in which case a deferred warning is logged and the run succeeds."""
     findings: list[Finding] = []
     failed: list[str] = []
     applied: list[str] = []
@@ -285,6 +338,20 @@ def run(cards: list[Card], get: Callable[[str], bytes], issues: Issues, apply: A
             }
         )
     )
+    if failed and defer_source_failure:
+        # Cloud Logging reads `severity`; the job still succeeds, so the job-failure alert waits for the retry.
+        print(
+            json.dumps(
+                {
+                    "job": "regulatory-watch",
+                    "severity": "WARNING",
+                    "deferred": True,
+                    "failedSources": failed,
+                    "retryAt": RETRY_AT,
+                }
+            )
+        )
+        return 0
     return 1 if failed else 0
 
 
@@ -326,13 +393,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run", action="store_true", help="list findings and card updates without opening issues or writing"
     )
+    parser.add_argument(
+        "--defer-source-failure",
+        action="store_true",
+        help=f"a retry runs later the same day ({RETRY_AT}): log an unreachable source as a deferred warning and"
+        " exit 0 instead of 1",
+    )
     args = parser.parse_args(argv)
     if not args.database_url:
         parser.error("--database-url or GUTHUB_CONTENT_DATABASE_URL is required")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if not repo:
         parser.error("GITHUB_REPOSITORY is required")
-    return run(load_cards(args.database_url), fetch, GitHubIssues(repo, args.dry_run), card_updater(args))
+    return run(
+        load_cards(args.database_url),
+        fetch,
+        GitHubIssues(repo, args.dry_run),
+        card_updater(args),
+        defer_source_failure=args.defer_source_failure,
+    )
 
 
 def card_updater(args: argparse.Namespace) -> Apply:
