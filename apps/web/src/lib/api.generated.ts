@@ -1165,7 +1165,7 @@ export interface paths {
         put?: never;
         /**
          * One page view on the production site, counted for the maintainer's daily report (ADR-0053).
-         * @description No session needed; none is stored, nor any IP address or browser string. The visitor is a hash of the address and browser string with a salt kept only for that Taiwan day. Limited per client per minute and per Taiwan day across the site. Set Cache-Control: no-store.
+         * @description No session needed; none is stored, nor any IP address or browser string. The visitor is a hash of the address and browser string with a salt kept only for that Taiwan day. The landing view may carry a coarse source label (ADR-0056), never a referrer. Limited per client per minute and per Taiwan day across the site. Set Cache-Control: no-store.
          */
         post: operations["recordPageView"];
         delete?: never;
@@ -1485,6 +1485,8 @@ export interface components {
         PageViewRequest: {
             /** @description The page's path, without query string or fragment. */
             path: string;
+            /** @description Where the reader came from, sent only with the page they land on (ADR-0056). The ?src= label on links in GutHub's LINE messages, line or line-reply; any other well-formed label is stored as no source. */
+            source?: string;
         };
         FeedbackHandled: {
             handled: boolean;

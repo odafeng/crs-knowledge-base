@@ -1,4 +1,4 @@
-"""Self-counted page views (ADR-0053, ADR-0055) against the real database, connected as guthub_api like the deployed API.
+"""Self-counted page views (ADR-0053, ADR-0055, ADR-0056) against the real database, connected as guthub_api like the deployed API.
 
 Needs GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1.
 """
@@ -126,6 +126,37 @@ def test_viewed_at_is_stored_to_the_hour(client: TestClient) -> None:
 def test_invalid_views_are_rejected(client: TestClient, body: dict[str, Any]) -> None:
     assert client.post(f"{API_PREFIX}/page-views", json=body, headers=BROWSER).status_code == 422
     assert views() == []
+
+
+def sources() -> list[tuple[Any, ...]]:
+    return sql("select path, source from app.page_views order by id")
+
+
+def test_a_landing_view_keeps_a_known_source(client: TestClient) -> None:
+    for source in ("line", "line-reply"):
+        body = {"path": "/news/x/", "source": source}
+        assert client.post(f"{API_PREFIX}/page-views", json=body, headers=BROWSER).status_code == 204
+    assert view(client, "/updates/") == 204
+    assert sources() == [("/news/x/", "line"), ("/news/x/", "line-reply"), ("/updates/", None)]
+
+
+def test_an_unknown_source_still_counts_the_view_without_it(client: TestClient) -> None:
+    body = {"path": "/updates/", "source": "newsletter"}
+    assert client.post(f"{API_PREFIX}/page-views", json=body, headers=BROWSER).status_code == 204
+    assert sources() == [("/updates/", None)]
+
+
+@pytest.mark.parametrize("source", ["LINE", "line?x=1", "https://line.me/", "-line", "", "a" * 21])
+def test_a_malformed_source_is_a_422_and_never_stored(client: TestClient, source: str) -> None:
+    body = {"path": "/updates/", "source": source}
+    assert client.post(f"{API_PREFIX}/page-views", json=body, headers=BROWSER).status_code == 422
+    assert views() == []
+
+
+@pytest.mark.parametrize("source", ["LINE", "https://line.me/", "a" * 21])
+def test_the_database_refuses_a_malformed_source(source: str) -> None:
+    with pytest.raises(errors.CheckViolation):
+        sql("insert into app.page_views (path, visitor, source) values ('/', %s, %s)", ("a" * 32, source))
 
 
 @pytest.mark.parametrize("character", ["\x00", "\n", "\t", "\x7f"])

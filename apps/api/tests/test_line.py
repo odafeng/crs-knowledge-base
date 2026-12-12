@@ -174,7 +174,7 @@ def test_message_is_the_daily_pick_text_under_a_heading_dated_the_morning_it_is_
         "NICHE-2 五年追蹤\n\n"
         "重點：術前雙免疫後 5 年存活 58.7%\n\n"
         "臨床意義：長期追蹤結果支持術前免疫策略。\n\n"
-        "閱讀完整整理：\nhttps://guthub.tw/news/x/"
+        "閱讀完整整理：\nhttps://guthub.tw/news/x/?src=line"
     )
 
 
@@ -294,7 +294,7 @@ def test_single_line_job_broadcasts_published_news_event_once_with_regulatory_pr
         assert len(mock.requests) == 1
         [text] = mock.requests[0]["body"]["messages"]
         assert "TFDA 核准大腸直腸癌新標靶" in text["text"]
-        assert f"https://guthub.tw/news/events/{event_id}/" in text["text"]
+        assert f"https://guthub.tw/news/events/{event_id}/?src=line\n" in f"{text['text']}\n"
         assert "不可推播的草稿事件" not in text["text"]
 
         # Rerun on the same day never broadcasts a second message.
@@ -364,7 +364,10 @@ def _limited(mock: MockLine, *, remaining: int, insight_date: str, followers: in
 def test_reply_text_is_the_morning_roundup_or_a_pointer_to_the_site(day: date) -> None:
     morning = datetime(day.year, day.month, day.day, 7, tzinfo=TAIPEI) + timedelta(days=1)
     with psycopg.connect(API_DB_URL) as conn:
-        assert "五年追蹤" in reply_text(conn, ORIGIN, morning)
+        replied = reply_text(conn, ORIGIN, morning)
+        assert "五年追蹤" in replied
+        # Links in a reply are told apart from the morning broadcast's (ADR-0056).
+        assert "?src=line-reply" in replied and "?src=line\n" not in f"{replied}\n"
         assert reply_text(conn, ORIGIN, datetime(2001, 1, 2, 7, tzinfo=TAIPEI)) == NOTHING_NEW
 
 

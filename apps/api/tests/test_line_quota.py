@@ -39,7 +39,7 @@ def test_only_the_three_words_are_pulled() -> None:
 
 
 def test_nothing_new_points_at_the_site() -> None:
-    assert NOTHING_NEW == "今天還沒有新的整理。最新內容請看 https://guthub.tw"
+    assert NOTHING_NEW == "今天還沒有新的整理。最新內容請看 https://guthub.tw/?src=line-reply"
 
 
 def test_short_when_the_remainder_cannot_cover_this_broadcast() -> None:

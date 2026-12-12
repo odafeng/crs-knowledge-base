@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pageViewPath, recordPageView } from "./page-views";
+import {
+  landingSource,
+  pageViewPath,
+  recordPageView,
+  withoutSource,
+} from "./page-views";
 
 const ORIGIN = "https://guthub.tw";
 
@@ -47,9 +52,78 @@ describe("recordPageView", () => {
     expect(JSON.parse(init.body)).toEqual({ path: "/updates/" });
   });
 
+  it("sends the source with the landing view", () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    recordPageView("/news/x/", "line");
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+      path: "/news/x/",
+      source: "line",
+    });
+  });
+
+  it("counts the view without its source when the API does not take one yet", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 422 }))
+      .mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    recordPageView("/news/x/", "line");
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+      path: "/news/x/",
+    });
+  });
+
+  it("sends a view without a source only once, whatever the answer", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 422 }));
+    vi.stubGlobal("fetch", fetch);
+    recordPageView("/news/x/");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores a failed request", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
     expect(() => recordPageView("/")).not.toThrow();
     await Promise.resolve();
+  });
+});
+
+describe("landingSource", () => {
+  it("reads the label LINE links carry", () => {
+    expect(landingSource(`${ORIGIN}/news/x/?src=line`)).toBe("line");
+    expect(landingSource(`${ORIGIN}/?src=line-reply`)).toBe("line-reply");
+  });
+
+  it("sends nothing without a label in the API's format", () => {
+    for (const href of [
+      `${ORIGIN}/news/x/`,
+      `${ORIGIN}/news/x/?src=`,
+      `${ORIGIN}/news/x/?src=LINE`,
+      `${ORIGIN}/news/x/?src=https%3A%2F%2Fline.me%2F`,
+      `${ORIGIN}/news/x/?src=${"a".repeat(21)}`,
+    ]) {
+      expect(landingSource(href)).toBeNull();
+    }
+  });
+});
+
+describe("withoutSource", () => {
+  it("takes the label out and keeps the rest of the address", () => {
+    expect(withoutSource(`${ORIGIN}/news/x/?src=line`)).toBe("/news/x/");
+    expect(withoutSource(`${ORIGIN}/topics/?q=braf&src=line#top`)).toBe(
+      "/topics/?q=braf#top",
+    );
+    expect(withoutSource(`${ORIGIN}/?src=LINE`)).toBe("/");
+  });
+
+  it("leaves an address without the label alone", () => {
+    expect(withoutSource(`${ORIGIN}/news/x/?q=1`)).toBeNull();
   });
 });

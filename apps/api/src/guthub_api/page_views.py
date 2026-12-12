@@ -11,6 +11,10 @@ later or linked across days. Neither the address nor the browser string is store
 Abuse is bounded like feedback (ADR-0039): views per client per minute on each instance (429), views per visitor hash
 per Taiwan day, and views per Taiwan day across the site. Past either daily limit a view is dropped without an error and
 counted in app.page_view_daily_drops, so the daily report can say the limit was reached. Known crawlers are dropped.
+
+The view a reader lands on can carry a source (ADR-0056): the ?src= label on links in GutHub's own LINE messages, which
+the web app sends once and then takes out of the address bar. Only labels in SOURCES are kept; any other well-formed
+label is stored as no source, so the view still counts.
 """
 
 import hashlib
@@ -68,6 +72,11 @@ COUNTED = re.compile("|".join(re.sub(r"\[\w+\]", SEGMENT, page) for page in PUBL
 PATH_MAX = 200  # app.page_views.path allows as many
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")  # C0, DEL and C1; app.page_views has the same range
 CRAWLER = re.compile(r"bot|crawl|spider|slurp|headless|lighthouse", re.IGNORECASE)
+# Where a landing view came from (ADR-0056): line is a link in the morning LINE broadcast, line-reply a link in the
+# answer to a reader's 今日 / 今天 / 摘要 (PUSH_SOURCE and REPLY_SOURCE in line.py). app.page_views.source checks the
+# format only, so a new label needs no migration.
+SOURCES = ("line", "line-reply")
+SOURCE_PATTERN = r"^[a-z][a-z0-9-]{0,19}$"
 
 
 def no_control_characters(path: str) -> str:
@@ -85,6 +94,12 @@ class PageView(BaseModel):
         StringConstraints(min_length=1, max_length=PATH_MAX, pattern=r"^/[^\s?#]*$"),
         AfterValidator(no_control_characters),
     ]
+    source: Annotated[str | None, StringConstraints(pattern=SOURCE_PATTERN)] = None
+
+
+def kept_source(source: str | None) -> str | None:
+    """The source to store: a known label, or None for no source or one this API does not know."""
+    return source if source in SOURCES else None
 
 
 def counted(path: str) -> str | None:
@@ -160,7 +175,7 @@ def record_page_view(body: PageView, db: Db, request: Request) -> Response:
             )
             return _done()
         db.execute(
-            "insert into app.page_views (viewed_at, day, path, visitor) values (%s, %s, %s, %s)",
-            (hour, day, path, visitor),
+            "insert into app.page_views (viewed_at, day, path, visitor, source) values (%s, %s, %s, %s, %s)",
+            (hour, day, path, visitor, kept_source(body.source)),
         )
     return _done()
