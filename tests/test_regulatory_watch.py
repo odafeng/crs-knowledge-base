@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import zipfile
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -333,6 +334,8 @@ def test_an_nhi_list_that_links_no_chapter_is_an_unavailable_source(reply: bytes
 
 SPACED_COLUMN = {
     "spaces around the name": NHI.replace(",給付規定章節連結".encode(), ", 給付規定章節連結 ".encode()),
+    # Not ASCII whitespace: strip(" \t") would keep them and miss the column.
+    "ideographic and no-break spaces": NHI.replace(",給付規定章節連結".encode(), ",　給付規定章節連結 ".encode()),
     "space after the BOM": (
         "﻿ 給付規定章節連結 ,藥品代號\n" + RULE.format("9.27._20260501.pdf") + ",KC00877248\n"
     ).encode(),
@@ -343,6 +346,13 @@ SPACED_COLUMN = {
 def test_the_rule_column_is_found_and_read_with_spaces_around_its_name(reply: bytes) -> None:
     versions = watch.rule_versions(reply)
     assert versions["9.27."] == ("20260501", RULE.format("9.27._20260501.pdf"))
+
+
+def test_a_bom_before_the_rule_column_as_the_first_column_is_dropped() -> None:
+    # The fixture's first column is 異動, so a BOM left on it goes unnoticed; here it would hide the rule column.
+    reply = ("﻿給付規定章節連結,藥品代號\n" + RULE.format("9.27._20260501.pdf") + ",KC00877248\n").encode()
+    assert reply.startswith(b"\xef\xbb\xbf")
+    assert watch.rule_versions(reply) == {"9.27.": ("20260501", RULE.format("9.27._20260501.pdf"))}
 
 
 def test_a_column_that_only_contains_the_rule_column_name_is_not_it() -> None:
@@ -511,6 +521,136 @@ def test_a_tfda_reply_that_is_not_the_export_opens_no_issue(
     lines = json_lines(capsys.readouterr().out)
     assert lines[0]["failedSources"] == [watch.TFDA_LICENCES] and lines[0]["findings"] == 0
     assert [line.get("deferred") for line in lines[1:]] == ([True] if defer else [])
+
+
+def tfda_with(change: Callable[[dict], object]) -> bytes:
+    records = json.loads(TFDA)
+    for record in records:
+        change(record)
+    return json.dumps(records, ensure_ascii=False).encode()
+
+
+def test_a_tfda_export_with_no_change_date_is_an_unavailable_source() -> None:
+    # Licences and 註銷狀態 are there; only 異動日期 is empty everywhere (or renamed), so nothing would look changed.
+    reply = tfda_with(lambda record: record.update({"異動日期": ""}))
+    assert all("註銷狀態" in record and record["許可證字號"] for record in json.loads(reply))
+    with pytest.raises(watch.SourceUnavailableError, match="異動日期"):
+        watch.licences(reply)
+
+
+def test_a_tfda_export_without_the_revocation_field_is_an_unavailable_source() -> None:
+    # Licences and dates are there; only the 註銷狀態 key is gone (renamed), so nothing would look revoked.
+    reply = tfda_with(lambda record: record.pop("註銷狀態"))
+    assert all(record["異動日期"] and record["許可證字號"] for record in json.loads(reply))
+    with pytest.raises(watch.SourceUnavailableError, match="註銷狀態"):
+        watch.licences(reply)
+
+
+def test_an_empty_revocation_status_is_a_valid_licence() -> None:
+    # The real export leaves 註銷狀態 "" for a licence in force: the key must exist, its value may be empty.
+    assert all(record["註銷狀態"] == "" for record in json.loads(TFDA))
+    assert not any(licence.revoked for licence in watch.licences(TFDA).values())
+
+
+def patched_zip(*, flags: int = 0, method: int | None = None) -> bytes:
+    """A one-member stored zip of the fixture with general-purpose flag bits set or the compression method replaced,
+    in both the local header and the central directory."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("37_0.json", TFDA)
+    data = bytearray(buffer.getvalue())
+    for signature, flag_at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        start = data.index(signature)
+        data[start + flag_at] |= flags
+        if method is not None:
+            data[start + flag_at + 2 : start + flag_at + 4] = method.to_bytes(2, "little")
+    return bytes(data)
+
+
+UNREADABLE_ZIP = {
+    "encrypted": (patched_zip(flags=0x1), RuntimeError),
+    "unsupported compression": (patched_zip(method=1), NotImplementedError),  # 1 = shrunk
+}
+
+
+@pytest.mark.parametrize(("reply", "cause"), UNREADABLE_ZIP.values(), ids=UNREADABLE_ZIP.keys())
+def test_an_encrypted_or_unsupported_zip_is_an_unavailable_source(reply: bytes, cause: type[Exception]) -> None:
+    with zipfile.ZipFile(io.BytesIO(reply)) as archive, pytest.raises(cause):
+        archive.read("37_0.json")  # the zip itself raises the error licences() has to convert
+    with pytest.raises(watch.SourceUnavailableError, match=re.escape(watch.TFDA_LICENCES)) as raised:
+        watch.licences(reply)
+    assert type(raised.value.__cause__) is cause
+
+
+NHI_RENUMBERED = NHI.replace(b"9.27.", b"9.97.").replace(b"9.53.", b"9.98.")
+TFDA_RENUMBERED = TFDA.replace("第000877號".encode(), "第100877號".encode()).replace(
+    "第000941號".encode(), "第100941號".encode()
+)
+
+
+def test_an_nhi_list_with_none_of_the_cited_chapters_is_an_unavailable_source() -> None:
+    def apply(*args: object) -> None:
+        pytest.fail("nothing is applied from a list that has none of the cards' chapters")
+
+    with pytest.raises(watch.SourceUnavailableError, match=r"none of the cited chapters 9\.27\., 9\.53\."):
+        watch.nhi_findings(CARDS, watch.rule_versions(NHI_RENUMBERED), lambda link: "text", apply)
+
+
+def test_a_tfda_export_with_none_of_the_cited_licences_is_an_unavailable_source() -> None:
+    with pytest.raises(watch.SourceUnavailableError, match="none of the cited licences 衛署菌疫輸字第000877號"):
+        watch.tfda_findings(CARDS, watch.licences(TFDA_RENUMBERED))
+
+
+def test_a_tfda_export_missing_only_some_cited_licences_still_reports_each() -> None:
+    gone = TFDA.replace("第000941號".encode(), "第100941號".encode())
+    assert titles(watch.tfda_findings(CARDS, watch.licences(gone))) == [
+        "[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 已註銷或不在清單中"
+    ]
+
+
+def test_an_nhi_list_missing_only_some_cited_chapters_still_reports_each() -> None:
+    gone = NHI.replace(b"9.27.", b"9.97.")
+    assert titles(watch.nhi_findings(CARDS, watch.rule_versions(gone))) == [
+        "[G5 監測] 健保給付規定 9.27. 不在健保用藥品項中"
+    ]
+
+
+def test_cards_citing_no_chapter_or_licence_raise_nothing() -> None:
+    uncited = [("mCRC-RAS-wt", {"regimen": "FOLFOX", "sources": ["https://example.org"], "checkedAt": "2026-11-17"})]
+    assert watch.nhi_findings(uncited, watch.rule_versions(NHI_RENUMBERED)) == []
+    assert watch.tfda_findings(uncited, watch.licences(TFDA_RENUMBERED)) == []
+
+
+@pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
+@pytest.mark.parametrize(
+    ("replies", "failed"),
+    [
+        ({watch.NHI_LIST: NHI_RENUMBERED, watch.TFDA_LICENCES: TFDA}, watch.NHI_LIST),
+        ({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA_RENUMBERED}, watch.TFDA_LICENCES),
+    ],
+    ids=["nhi", "tfda"],
+)
+def test_a_source_with_none_of_the_cited_entries_fails_the_source_and_opens_no_issue(
+    replies: dict[str, bytes | Exception],
+    failed: str,
+    defer: bool,
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(watch.nhi_rules, "pdf_text", lambda pdf: "rule text")
+    db = FakeCards(CARDS)
+    issues = FakeIssues(existing=[])
+    assert watch.run(db.cards, fetcher(replies), issues, db.apply, defer_source_failure=defer) == status
+    assert issues.created == [] and db.applied == []
+    out = capsys.readouterr()
+    assert "none of the cited" in out.err
+    lines = json_lines(out.out)
+    assert lines[0]["failedSources"] == [failed] and lines[0]["findings"] == 0
+    assert lines[1:] == (
+        [{"job": "regulatory-watch", "severity": "WARNING", "deferred": True, "failedSources": [failed],
+          "retryAt": "12:00 Asia/Taipei"}] if defer else []
+    )  # fmt: skip
 
 
 def test_licences_listed_after_a_shared_prefix_are_all_read() -> None:
