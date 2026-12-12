@@ -2,12 +2,14 @@
 
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import nhi_auto_update
 import regulatory_watch as watch
 
 FIXTURES = Path(__file__).parent / "fixtures" / "regulatory"
@@ -118,6 +120,169 @@ def test_an_unreachable_source_opens_nothing_for_it_but_the_other_still_runs() -
     # Exit status 1 so the job-failure alert fires; the TFDA finding is still opened.
     assert watch.run(cards, fetch, issues) == 1
     assert issues.created == ["[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 於 2026-03-01 異動"]
+
+
+class FakeResponse:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __enter__(self) -> "FakeResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self.body
+
+
+def test_fetch_sends_the_guthub_user_agent_and_accept_on_every_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    import urllib.request
+
+    sent: list[urllib.request.Request] = []
+    replies: list[Exception | bytes] = [http.client.RemoteDisconnected("closed"), b"csv"]
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> FakeResponse:
+        sent.append(request)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return FakeResponse(reply)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch.time, "sleep", sleeps.append)
+    assert watch.fetch(watch.NHI_LIST) == b"csv"
+    assert len(sent) == 2 and sleeps == [30]
+    for request in sent:
+        assert request.full_url == watch.NHI_LIST
+        assert request.get_header("User-agent") == "GutHub-regulatory-watch/1.0 (+https://guthub.tw)"
+        assert request.get_header("Accept") == "text/csv, application/json, application/zip, application/pdf, */*;q=0.8"
+
+
+def test_fetch_gives_up_after_its_attempts_without_really_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+
+    def urlopen(request: object, timeout: float) -> FakeResponse:
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch.time, "sleep", sleeps.append)
+    with pytest.raises(watch.SourceUnavailableError, match="Remote end closed"):
+        watch.fetch(watch.NHI_LIST)
+    assert sleeps == [30, 60]
+
+
+NHI_DOWN = watch.SourceUnavailableError("Remote end closed connection without response")
+TFDA_CARD = row("Panitumumab + FOLFOX", "9.53._20260201.pdf", "衛署菌疫輸字第000941號", checked="2026-02-01")
+TFDA_TITLE = "[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 於 2026-03-01 異動"
+
+
+def json_lines(out: str) -> list[dict]:
+    return [json.loads(line) for line in out.strip().splitlines() if line.startswith("{")]
+
+
+def test_the_morning_run_defers_an_unreachable_source_and_succeeds(capsys: pytest.CaptureFixture[str]) -> None:
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA})
+    assert watch.run([TFDA_CARD], fetch, issues, defer_source_failure=True) == 0
+    assert issues.created == [TFDA_TITLE]  # the source that answered is still handled
+    summary, warning = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST] and summary["opened"] == 1
+    assert warning == {
+        "job": "regulatory-watch",
+        "severity": "WARNING",
+        "deferred": True,
+        "failedSources": [watch.NHI_LIST],
+        "retryAt": "12:00 Asia/Taipei",
+    }
+
+
+def test_the_noon_retry_still_failing_exits_1_for_the_alert(capsys: pytest.CaptureFixture[str]) -> None:
+    issues = FakeIssues(existing=[TFDA_TITLE])  # opened by the morning run
+    fetch = fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA})
+    assert watch.run([TFDA_CARD], fetch, issues) == 1
+    assert issues.created == []
+    [summary] = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST] and "deferred" not in summary
+
+
+class FakeCards:
+    """app.topics for two runs: apply rewrites the rows as nhi_auto_update.write would, and each run reloads them."""
+
+    def __init__(self, cards: list[tuple[str, dict]]) -> None:
+        self.cards = list(cards)
+        self.applied: list[str] = []
+
+    def apply(self, chapter: str, checked: str, current: tuple[str, str], affected: list, text: str) -> None:
+        self.applied.append(f"{chapter}{current[0]}")
+        today = date(2026, 12, 12)
+        self.cards = [
+            (topic, nhi_auto_update._moved(r, chapter, checked, current, today) if (topic, r) in affected else r)
+            for topic, r in self.cards
+        ]
+
+
+NEWER = NHI.replace(b"9.27._20260501", b"9.27._20261101")
+NEW_PDF = RULE.format("9.27._20261101.pdf")
+
+
+def test_a_noon_rerun_after_a_good_morning_neither_reopens_issues_nor_reapplies(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(watch.nhi_rules, "pdf_text", lambda pdf: "rule text")
+    db = FakeCards([*CARDS, TFDA_CARD])
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: b"%PDF"})
+    assert watch.run(db.cards, fetch, issues, db.apply, defer_source_failure=True) == 0  # 09:00
+    assert db.applied == ["9.27.20261101"] and issues.created == [TFDA_TITLE]
+    assert watch.run(db.cards, fetch, issues, db.apply) == 0  # 12:00, cards reloaded
+    assert db.applied == ["9.27.20261101"] and issues.created == [TFDA_TITLE]
+    morning, noon = json_lines(capsys.readouterr().out)
+    assert morning["autoUpdated"] == ["9.27.20261101"] and noon["autoUpdated"] == [] and noon["opened"] == 0
+
+
+def test_a_noon_retry_handles_only_what_the_morning_could_not_reach(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(watch.nhi_rules, "pdf_text", lambda pdf: "rule text")
+    db = FakeCards([*CARDS, TFDA_CARD])
+    issues = FakeIssues(existing=[])
+    morning = fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA})
+    assert watch.run(db.cards, morning, issues, db.apply, defer_source_failure=True) == 0
+    assert db.applied == [] and issues.created == [TFDA_TITLE]
+    noon = fetcher({watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: b"%PDF"})
+    assert watch.run(db.cards, noon, issues, db.apply) == 0
+    assert db.applied == ["9.27.20261101"] and issues.created == [TFDA_TITLE]
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_reachable_sources_give_the_same_result_with_or_without_the_flag(
+    defer: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: OSError("offline")})
+    assert watch.run([*CARDS, TFDA_CARD], fetch, issues, defer_source_failure=defer) == 0
+    assert issues.created == ["[G5 監測] 健保給付規定 9.27. 有新版 20261101", TFDA_TITLE]
+    assert json_lines(capsys.readouterr().out) == [
+        {"job": "regulatory-watch", "findings": 2, "opened": 2, "autoUpdated": [], "failedSources": []}
+    ]
+
+
+@pytest.mark.parametrize(("flags", "status"), [([], 1), (["--defer-source-failure"], 0)])
+def test_main_defers_only_with_the_flag(
+    flags: list[str], status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
+    monkeypatch.setattr(watch, "load_cards", lambda url: [TFDA_CARD])
+    monkeypatch.setattr(watch, "fetch", fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA}))
+    monkeypatch.setattr(watch, "GitHubIssues", lambda repo, dry_run: issues)
+    monkeypatch.setattr(watch, "card_updater", lambda args: None)
+    assert watch.main(["--database-url", "postgresql://unused", *flags]) == status
+    assert issues.created == [TFDA_TITLE]
+    deferred = [line for line in json_lines(capsys.readouterr().out) if line.get("deferred")]
+    assert len(deferred) == (1 if flags else 0)
 
 
 def test_the_tfda_export_is_read_from_its_zip(tmp_path: Path) -> None:
