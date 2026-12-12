@@ -8,12 +8,24 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from guthub_api.db import get_conn
+from guthub_api.line import PUSH_SOURCE, REPLY_SOURCE
 from guthub_api.main import API_PREFIX, create_app
-from guthub_api.page_views import NOT_COUNTED, PUBLIC_PAGES, PageView, counted, no_control_characters, visitor_hash
+from guthub_api.page_views import (
+    NOT_COUNTED,
+    PUBLIC_PAGES,
+    SOURCE_PATTERN,
+    SOURCES,
+    PageView,
+    counted,
+    kept_source,
+    no_control_characters,
+    visitor_hash,
+)
 from guthub_api.settings import Settings
 
 APP_DIR = Path(__file__).resolve().parents[3] / "apps/web/src/app"
 HARDENING = Path(__file__).resolve().parents[3] / "supabase/migrations/20261212010000_page_views_hardening.sql"
+SOURCE_MIGRATION = Path(__file__).resolve().parents[3] / "supabase/migrations/20261212030000_page_view_source.sql"
 CONTROL_CHARACTERS = ["\x00", "\n", "\t", "\x1f", "\x7f", "\x80", "\x85", "\x9f"]
 
 
@@ -156,3 +168,25 @@ def test_the_hardening_migration_sets_a_local_lock_timeout_before_locking_inside
     assert bound and lock and bound.start() < lock.start()
     do_blocks = [m.span(1) for m in re.finditer(r"\bdo \$\$(.*?)\$\$", statements, re.DOTALL)]
     assert any(start <= lock.start() and lock.end() <= end for start, end in do_blocks)
+
+
+def test_only_known_sources_are_kept() -> None:
+    assert kept_source("line") == "line"
+    assert kept_source("line-reply") == "line-reply"
+    assert kept_source("newsletter") is None
+    assert kept_source(None) is None
+
+
+def test_line_links_use_labels_the_api_keeps() -> None:
+    assert {PUSH_SOURCE, REPLY_SOURCE} <= set(SOURCES)
+    assert all(re.fullmatch(SOURCE_PATTERN, source) for source in SOURCES)
+
+
+@pytest.mark.parametrize("source", ["LINE", "line?x=1", "-line", "", "a" * 21])
+def test_a_malformed_source_is_refused(source: str) -> None:
+    with pytest.raises(ValidationError):
+        PageView(path="/", source=source)
+
+
+def test_the_source_check_in_the_migration_matches_the_api() -> None:
+    assert f"source ~ '{SOURCE_PATTERN}'" in SOURCE_MIGRATION.read_text()

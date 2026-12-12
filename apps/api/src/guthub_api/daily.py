@@ -9,6 +9,7 @@ The pick also carries the entry's stored display title (ADR-0051), a short Chine
 checked, or null; it is read as stored, never generated here. The original title is always kept beside it.
 """
 
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -64,14 +65,21 @@ def ranked(candidates: list[Candidate]) -> list[Candidate]:
     return sorted(candidates, key=_rank)
 
 
-def pick_text(pick: Candidate, origin: str) -> str:
+def site_link(origin: str, path: str, source: str | None = None) -> str:
+    """A link to a page of the site. `source` adds ?src=, the coarse label the page-view count keeps for the view a
+    reader lands on, so the daily report can tell views that came from a LINE message (ADR-0056)."""
+    url = f"{origin.rstrip('/')}{path}"
+    return f"{url}?{urllib.parse.urlencode({'src': source})}" if source else url
+
+
+def pick_text(pick: Candidate, origin: str, *, source: str | None = None) -> str:
     """Plain-language single-item briefing for LINE and push: title, key takeaway, clinical meaning, and link."""
-    return item_text(pick, origin, detailed=True)
+    return item_text(pick, origin, detailed=True, source=source)
 
 
-def item_text(pick: Candidate, origin: str, *, detailed: bool = False) -> str:
-    """Plain-language summary of one candidate with a direct link."""
-    url = f"{origin.rstrip('/')}{pick.path}"
+def item_text(pick: Candidate, origin: str, *, detailed: bool = False, source: str | None = None) -> str:
+    """Plain-language summary of one candidate with a direct link, tagged with `source` when given (site_link)."""
+    url = site_link(origin, pick.path, source)
     if detailed:
         lines = [pick.title, "", f"重點：{pick.conclusion}"]
         if pick.meaning:

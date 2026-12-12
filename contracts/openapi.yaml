@@ -1522,8 +1522,9 @@ paths:
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
       description: 'No session needed; none is stored, nor any IP address or browser string. The visitor is a hash of
-        the address and browser string with a salt kept only for that Taiwan day. Limited per client per minute and per
-        Taiwan day across the site. Set Cache-Control: no-store.'
+        the address and browser string with a salt kept only for that Taiwan day. The landing view may carry a coarse
+        source label (ADR-0056), never a referrer. Limited per client per minute and per Taiwan day across the site.
+        Set Cache-Control: no-store.'
   /admin/feedback:
     get:
       operationId: listFeedback
@@ -2008,6 +2009,11 @@ components:
           maxLength: 200
           pattern: '^/[^\s?#]*$'
           description: The page's path, without query string or fragment.
+        source:
+          type: string
+          pattern: '^[a-z][a-z0-9-]{0,19}$'
+          description: Where the reader came from, sent only with the page they land on (ADR-0056). The ?src= label on
+            links in GutHub's LINE messages, line or line-reply; any other well-formed label is stored as no source.
     FeedbackHandled:
       type: object
       additionalProperties: false

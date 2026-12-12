@@ -19,6 +19,10 @@ During a conference (G9 #120: the windows Paper Watch scans daily) the one messa
 picking one, up to ROUNDUP of them in the pick's order with a link to the rest; outside those windows it goes back to
 the single pick on its own. A reader who sends 今日, 今天 or 摘要 gets that same text back through the free Reply API.
 
+Every site link in these messages carries ?src= (PUSH_SOURCE in the morning broadcast, REPLY_SOURCE in a reply), so the
+page-view count can tell the daily report how many views came from LINE (ADR-0056). The paths recorded as sent stay
+plain.
+
 Mondays at 08:00 Taiwan time, line-weekly sends the maintainer follower counts, the past seven broadcasts and this
 month's quota. The same numbers are on /admin/line-followers.
 """
@@ -39,7 +43,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from guthub_api.conference import season_on
-from guthub_api.daily import TAIPEI, Candidate, collect, collect_window, item_text, pick_text, ranked
+from guthub_api.daily import TAIPEI, Candidate, collect, collect_window, item_text, pick_text, ranked, site_link
 from guthub_api.story import collapse_same_story
 
 LINE_API = "https://api.line.me"
@@ -49,7 +53,10 @@ HEADING = "GutHub 晨間摘要"
 ROUNDUP = 5
 LOW_MORE_DAYS = 3
 TOKYO = ZoneInfo("Asia/Tokyo")
-NOTHING_NEW = "今天還沒有新的整理。最新內容請看 https://guthub.tw"
+# The ?src= labels on links in LINE messages (ADR-0056); guthub_api.page_views.SOURCES lists the labels it keeps.
+PUSH_SOURCE = "line"
+REPLY_SOURCE = "line-reply"
+NOTHING_NEW = f"今天還沒有新的整理。最新內容請看 https://guthub.tw/?src={REPLY_SOURCE}"
 WINDOW = timedelta(hours=24)
 
 logger = logging.getLogger("guthub_api.line")
@@ -60,19 +67,19 @@ def line_day(now: datetime) -> date:
     return now.astimezone(TAIPEI).date() - timedelta(days=1)
 
 
-def message(pick: Candidate, day: date, origin: str) -> str:
+def message(pick: Candidate, day: date, origin: str, source: str = PUSH_SOURCE) -> str:
     """The single pick under a heading dated `day`, the morning it is sent (H18 #394), not the pick's own date."""
-    return f"{HEADING}｜{day.month} 月 {day.day} 日\n\n{pick_text(pick, origin)}"
+    return f"{HEADING}｜{day.month} 月 {day.day} 日\n\n{pick_text(pick, origin, source=source)}"
 
 
-def roundup(season: str, day: date, picks: list[Candidate], origin: str) -> str:
+def roundup(season: str, day: date, picks: list[Candidate], origin: str, source: str = PUSH_SOURCE) -> str:
     """The conference-season message: the day's additions in plain language, best first, with links."""
     parts = [
         f"GutHub｜{season} 期間速報（{day.month} 月 {day.day} 日）",
-        *(item_text(pick, origin) for pick in picks[:ROUNDUP]),
+        *(item_text(pick, origin, source=source) for pick in picks[:ROUNDUP]),
     ]
     if len(picks) > ROUNDUP:
-        parts.append(f"還有 {len(picks) - ROUNDUP} 則更新：\n{origin.rstrip('/')}/updates/")
+        parts.append(f"還有 {len(picks) - ROUNDUP} 則更新：\n{site_link(origin, '/updates/', source)}")
     return "\n\n".join(parts)
 
 
@@ -83,19 +90,20 @@ class Roundup:
     paths: tuple[str, ...] = ()
 
 
-def _made(day: date, picks: list[Candidate], origin: str) -> Roundup | None:
+def _made(day: date, picks: list[Candidate], origin: str, source: str) -> Roundup | None:
     if not picks:
         return None
     pick = picks[0]
     season = season_on(day)
     if season:
-        return Roundup(roundup(season, day, picks, origin), pick.path, tuple(p.path for p in picks[:ROUNDUP]))
-    return Roundup(message(pick, day, origin), pick.path, (pick.path,))
+        text = roundup(season, day, picks, origin, source)
+        return Roundup(text, pick.path, tuple(p.path for p in picks[:ROUNDUP]))
+    return Roundup(message(pick, day, origin, source), pick.path, (pick.path,))
 
 
 def compose(conn: Any, day: date, origin: str) -> Roundup | None:
     """The morning roundup for `day`, or None when that day has nothing new. Used for an explicit --date."""
-    return _made(day, collapse_same_story(ranked(collect(conn, day))), origin)
+    return _made(day, collapse_same_story(ranked(collect(conn, day))), origin, PUSH_SOURCE)
 
 
 def _titles_for_paths(conn: Any, paths: set[str]) -> list[str]:
@@ -142,7 +150,9 @@ def pushed_paths(conn: Any) -> set[str]:
     return {r["path"] for r in rows}
 
 
-def compose_window(conn: Any, now: datetime, origin: str, *, exclude_pushed: bool = True) -> Roundup | None:
+def compose_window(
+    conn: Any, now: datetime, origin: str, *, exclude_pushed: bool = True, source: str = PUSH_SOURCE
+) -> Roundup | None:
     """The morning roundup from what went public in the 24 hours before `now`, minus what was already pushed.
 
     The heading carries the Taiwan date of `now`, the morning readers receive it (H18 #394); the claim stays on
@@ -153,14 +163,14 @@ def compose_window(conn: Any, now: datetime, origin: str, *, exclude_pushed: boo
         done = pushed_paths(conn)
         picks = [p for p in picks if p.path not in done]
         already = _titles_for_paths(conn, done)
-    return _made(now.astimezone(TAIPEI).date(), collapse_same_story(picks, already), origin)
+    return _made(now.astimezone(TAIPEI).date(), collapse_same_story(picks, already), origin, source)
 
 
 def reply_text(conn: Any, origin: str, now: datetime) -> str:
     """What a 今日 / 今天 / 摘要 reply says: the same past-24-hours roundup, already pushed or not.
 
     Nothing new points at the site; the reader's words are not kept."""
-    made = compose_window(conn, now, origin, exclude_pushed=False)
+    made = compose_window(conn, now, origin, exclude_pushed=False, source=REPLY_SOURCE)
     return made.text if made else NOTHING_NEW
 
 

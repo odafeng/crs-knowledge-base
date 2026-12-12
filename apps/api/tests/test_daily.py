@@ -4,7 +4,7 @@ import re
 from datetime import UTC, date, datetime
 
 from guthub_api.conference import season_on
-from guthub_api.daily import Candidate, _news_meaning, _paper_copy, choose, pick_text, ranked
+from guthub_api.daily import Candidate, _news_meaning, _paper_copy, choose, pick_text, ranked, site_link
 from guthub_api.line import ROUNDUP, roundup
 from guthub_api.maintenance import line_day
 
@@ -97,9 +97,9 @@ def test_the_conference_roundup_lists_the_day_best_first_and_links_the_rest() ->
     blocks = text.split("\n\n")
     assert blocks[0] == "GutHub｜ESMO Congress 期間速報（11 月 17 日）"
     # News before papers, as for the single pick.
-    assert blocks[1] == "▸ n1 標題\n重點：HR 0.62，延長存活\nhttps://guthub.tw/news/n1/"
+    assert blocks[1] == "▸ n1 標題\n重點：HR 0.62，延長存活\nhttps://guthub.tw/news/n1/?src=line"
     assert len(blocks) == 1 + ROUNDUP + 1
-    assert blocks[-1] == "還有 1 則更新：\nhttps://guthub.tw/updates/"
+    assert blocks[-1] == "還有 1 則更新：\nhttps://guthub.tw/updates/?src=line"
     assert "還有" not in roundup("ESMO Congress", DAY, ranked(day[:2]), "https://guthub.tw")
 
 
@@ -131,3 +131,19 @@ def test_paper_copy_prefers_plain_chinese_summary_and_news_meaning() -> None:
         _news_meaning([{"heading": "發生了什麼", "text": "x"}, {"heading": "為什麼重要", "text": "關鍵臨床意義。"}])
         == "關鍵臨床意義。"
     )
+
+
+def test_a_link_can_carry_where_the_reader_came_from() -> None:
+    assert site_link("https://guthub.tw/", "/news/x/") == "https://guthub.tw/news/x/"
+    assert site_link("https://guthub.tw", "/news/x/", "line") == "https://guthub.tw/news/x/?src=line"
+    text = pick_text(candidate("news", "niche2"), "https://guthub.tw", source="line")
+    assert text.endswith("閱讀完整整理：\nhttps://guthub.tw/news/niche2/?src=line")
+
+
+def test_every_link_in_a_conference_roundup_carries_the_source() -> None:
+    picks = [candidate("news", f"n{i}") for i in range(ROUNDUP + 2)]
+    text = roundup("ASCO", date(2026, 6, 1), picks, "https://guthub.tw")
+    links = re.findall(r"https://\S+", text)
+    assert len(links) == ROUNDUP + 1  # one per pick shown, and the rest on /updates/
+    assert all(link.endswith("?src=line") for link in links)
+    assert "https://guthub.tw/updates/?src=line" in links
