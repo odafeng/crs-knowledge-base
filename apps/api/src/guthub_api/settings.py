@@ -114,7 +114,7 @@ class Settings(BaseSettings):
     # error, so a flood cannot fill the table, and counted in app.page_view_daily_drops for the daily report.
     page_views_per_minute: int = Field(default=60, ge=1)
     page_view_daily_limit: int = Field(default=20000, ge=1)
-    page_view_visitor_daily_limit: int = Field(default=100, ge=1)
+    page_view_visitor_daily_limit: int = Field(default=300, ge=1)
     # The site's on-demand revalidation route (K3 #253), called after a correction is written or removed (Q2 #397), as
     # https://guthub.tw/api/revalidate/, and its shared Bearer secret (Secret Manager revalidate-secret, the web's
     # GUTHUB_REVALIDATE_SECRET). Either unset: no call is made, and pages pick the change up within their cache TTL.

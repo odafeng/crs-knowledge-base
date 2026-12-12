@@ -9,11 +9,11 @@ from pydantic import ValidationError
 
 from guthub_api.db import get_conn
 from guthub_api.main import API_PREFIX, create_app
-from guthub_api.page_views import NOT_COUNTED, PUBLIC_PAGES, PageView, counted, visitor_hash
+from guthub_api.page_views import NOT_COUNTED, PUBLIC_PAGES, PageView, counted, no_control_characters, visitor_hash
 from guthub_api.settings import Settings
 
 APP_DIR = Path(__file__).resolve().parents[3] / "apps/web/src/app"
-CONTROL_CHARACTERS = ["\x00", "\n", "\t", "\x1f", "\x7f"]
+CONTROL_CHARACTERS = ["\x00", "\n", "\t", "\x1f", "\x7f", "\x80", "\x85", "\x9f"]
 
 
 @pytest.mark.parametrize(
@@ -98,6 +98,25 @@ def test_only_a_bare_path_is_accepted(path: str) -> None:
 def test_control_characters_are_rejected(character: str) -> None:
     with pytest.raises(ValidationError):
         PageView(path=f"/updates/{character}")
+
+
+@pytest.mark.parametrize("character", CONTROL_CHARACTERS)
+def test_the_control_check_itself_covers_c0_del_and_c1(character: str) -> None:
+    # Apart from the pattern, which already refuses some of these as whitespace (\t, \n, \x85).
+    with pytest.raises(ValueError):
+        no_control_characters(f"/updates/{character}")
+
+
+@pytest.mark.parametrize("character", ["\xa0", " "])
+def test_unicode_spaces_are_not_control_characters_but_the_pattern_still_refuses_them(character: str) -> None:
+    assert no_control_characters(f"/a{character}b/") == f"/a{character}b/"
+    with pytest.raises(ValidationError):
+        PageView(path=f"/a{character}b/")
+
+
+def test_the_default_visitor_limit_is_300() -> None:
+    # ADR-0055: a hospital's shared address is the bigger risk; review visitor_cap_dropped two weeks after launch.
+    assert Settings.model_fields["page_view_visitor_daily_limit"].default == 300
 
 
 @pytest.mark.parametrize("character", CONTROL_CHARACTERS)

@@ -66,7 +66,7 @@ PUBLIC_PAGES = (
 SEGMENT = "[a-z0-9][a-z0-9-]*"
 COUNTED = re.compile("|".join(re.sub(r"\[\w+\]", SEGMENT, page) for page in PUBLIC_PAGES))
 PATH_MAX = 200  # app.page_views.path allows as many
-CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")  # C0, DEL and C1; app.page_views has the same range
 CRAWLER = re.compile(r"bot|crawl|spider|slurp|headless|lighthouse", re.IGNORECASE)
 
 

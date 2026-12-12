@@ -3,14 +3,44 @@
 -- viewed_at keeps the hour only. Taiwan is a whole 8 hours from UTC, so a UTC hour is a Taiwan hour. The default and the
 -- check work on "viewed_at at time zone 'UTC'", so the session time zone cannot change what is stored or allowed.
 
-update app.page_views set viewed_at = date_trunc('hour', viewed_at at time zone 'UTC') at time zone 'UTC';
+-- The API from #480 keeps writing until the new one is deployed. A row it stored between the cleanup below and the new
+-- checks would make the checks fail, so nothing else may read or write the table until this file's transaction ends
+-- (supabase db push runs each file as one). access exclusive is the lock the alter table below takes anyway; taking it
+-- first, rather than a weaker lock and then this one, cannot deadlock with an API request that already read the table.
+-- Requests wait for these few statements instead. Inside do so it cannot fail as "only in transaction blocks" when the
+-- file is run some other way.
+do $$ begin lock table app.page_views in access exclusive mode; end $$;
+
+-- This deletes data on purpose, and only rows the endpoint should never have stored (ADR-0055):
+-- 1. Paths with a control character: C0 (\u0001-\u001f; NUL cannot be in a text value at all), DEL and C1
+--    (\u007f-\u009f), the range CONTROL in page_views.py rejects. The #480 endpoint stored them, and the new check below
+--    would refuse this migration while one remains. The range is spelled out instead of [[:cntrl:]], whose C1 coverage
+--    depends on the database's locale. The second delete removes these rows as well (no public path has a control
+--    character); this one stays so the cleanup the new check needs does not hang on the allowlist.
+-- 2. Paths outside the site's public pages, which the #480 endpoint stored when they passed the pattern (/auth/...,
+--    /wp-login.php, pages that do not exist). The expression is PUBLIC_PAGES in page_views.py with each [name] as
+--    SEGMENT, and a path counts with or without its trailing slash, as counted() decides; test_page_views_upgrade_db
+--    runs this file and compares the rows it keeps with counted(). Public paths stored without the slash are kept as
+--    they are, not rewritten.
+delete from app.page_views where path ~ '[\u0001-\u001f\u007f-\u009f]';
+delete from app.page_views
+where (case when path like '%/' then path else path || '/' end) !~ (
+  '^(/|/about/|/conferences/|/corrections/|/drugs/|/drugs/[a-z0-9][a-z0-9-]*/|/forum/|/forum/[a-z0-9][a-z0-9-]*/'
+  '|/forum/new/|/login/|/mcrc/|/mcrc/[a-z0-9][a-z0-9-]*/|/news/|/news/[a-z0-9][a-z0-9-]*/'
+  '|/news/events/[a-z0-9][a-z0-9-]*/|/papers/[a-z0-9][a-z0-9-]*/|/privacy/|/robotic/|/robotic/[a-z0-9][a-z0-9-]*/'
+  '|/specialties/[a-z0-9][a-z0-9-]*/|/subscribe/|/topics/|/tumor-board/|/tumor-board/[a-z0-9][a-z0-9-]*/|/updates/)$'
+);
+
+update app.page_views set viewed_at = date_trunc('hour', viewed_at at time zone 'UTC') at time zone 'UTC'
+where viewed_at <> date_trunc('hour', viewed_at at time zone 'UTC') at time zone 'UTC';
 
 alter table app.page_views
   alter column viewed_at set default (date_trunc('hour', now() at time zone 'UTC') at time zone 'UTC'),
   add constraint page_views_viewed_at_hour
     check (date_trunc('hour', viewed_at at time zone 'UTC') = viewed_at at time zone 'UTC'),
-  -- The API rejects control characters (422); this is the database's own guard. NUL cannot reach a text column at all.
-  add constraint page_views_path_no_control check (path !~ '[[:cntrl:]]');
+  -- The API rejects these with 422 (CONTROL in page_views.py); this is the database's own guard, the same range as the
+  -- cleanup above.
+  add constraint page_views_path_no_control check (path !~ '[\u0001-\u001f\u007f-\u009f]');
 
 -- The API counts one visitor's views per day under its lock; (day, visitor) also serves the per-day count, so the
 -- day-only index goes.

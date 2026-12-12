@@ -127,9 +127,10 @@ def test_control_characters_are_a_422_and_never_stored(client: TestClient, chara
     assert views() == []
 
 
-def test_the_database_refuses_control_characters_in_a_path() -> None:
+@pytest.mark.parametrize("character", ["\x01", "\x7f", "\x80", "\x85", "\x9f"])
+def test_the_database_refuses_control_characters_in_a_path(character: str) -> None:
     with pytest.raises(errors.CheckViolation):
-        sql("insert into app.page_views (path, visitor) values (%s, %s)", ("/a\x7fb/", "a" * 32))
+        sql("insert into app.page_views (path, visitor) values (%s, %s)", (f"/a{character}b/", "a" * 32))
 
 
 def test_one_client_is_limited_per_minute() -> None:
