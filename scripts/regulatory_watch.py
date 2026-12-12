@@ -17,7 +17,9 @@ never opened again. A source that cannot be fetched, or a reply that is not the 
 names no chapter or no licence at all, or is a TFDA export with no 異動日期 or no 註銷狀態 field), is skipped for this
 run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. So is a reply that has none
 of the chapters, or none of the licences, the cards cite; one missing only some of them opens an issue for each.
-No cards, or no card citing any chapter or licence, fetches nothing and exits 1 even with --defer-source-failure.
+No cards, or no card citing any chapter or licence, fetches nothing and exits 1 even with --defer-source-failure; so
+do cards citing chapters whose tfdaNote text, where there is any, names no licence (the note format has changed).
+A 異動日期 is normalised to YYYY-MM-DD (ROC years too); one that cannot be read makes the TFDA export unavailable.
 Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
 to read amended clauses, and GUTHUB_REVALIDATE_URL/SECRET to refresh the site after a card changes.
 
@@ -44,7 +46,7 @@ import zlib
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Protocol
 
 import nhi_auto_update
@@ -56,6 +58,8 @@ TITLE = "[G5 監測]"
 RULE = re.compile(r"DurgFileName=(?P<chapter>\d+(?:\.\d+)*\.)_(?P<version>\d{8})\.pdf")
 # "衛部藥輸字第029167號、第028291號": later numbers share the first one's prefix.
 LICENCE = re.compile(r"(?P<prefix>衛[署部](?:藥|菌疫)[輸製]字)(?P<numbers>第\d{6}號(?:、第\d{6}號)*)")
+# TFDA 異動日期: "2026/03/01", "2026-3-1", "115.03.01" (ROC year); one separator, used twice. ASCII digits only.
+CHANGE_DATE = re.compile(r"(?P<year>\d{1,4})(?P<sep>[-/.])(?P<month>\d{1,2})(?P=sep)(?P<day>\d{1,2})", re.ASCII)
 ATTEMPTS = 3
 TIMEOUT = 300  # seconds; the NHI list is about 97 MB
 USER_AGENT = "GutHub-regulatory-watch/1.0 (+https://guthub.tw)"
@@ -142,7 +146,8 @@ def licences(tfda_export: bytes) -> dict[str, Licence]:
     are not UTF-8) is an unavailable source, as is one that names no licence at all, [] included: either would report
     every card's licence as gone from the open data. So is an export in which no record has a 異動日期 or none has a
     註銷狀態 field (it is "" while a licence is valid): a renamed field would make every licence look unchanged or
-    unrevoked. A 異動日期 of only whitespace counts as none."""
+    unrevoked. A 異動日期 of only whitespace counts as none. Every record's 異動日期 is normalised (_change_date), and
+    one that is there but cannot be read makes the whole export unavailable."""
     try:
         if tfda_export[:2] == b"PK":
             with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
@@ -162,16 +167,16 @@ def licences(tfda_export: bytes) -> dict[str, Licence]:
     if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
         raise SourceUnavailableError(f"{TFDA_LICENCES}: reply is not a list of records, starts {tfda_export[:80]!r}")
     found: dict[str, Licence] = {}
-    for record in records:
+    dates = [_change_date(record) for record in records]
+    for record, changed in zip(records, dates, strict=True):
         number = record.get("許可證字號") or ""
-        changed = _change_date(record)
         if number and changed >= found.get(number, Licence("", False, "", "")).changed:
             found[number] = Licence(
                 changed, bool(record.get("註銷狀態")), record.get("英文品名") or "", record.get("適應症") or ""
             )
     if not found:
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records names a licence (許可證字號)")
-    if not any(_change_date(record) for record in records):
+    if not any(dates):
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records has a change date (異動日期)")
     if not any("註銷狀態" in record for record in records):
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records has a 註銷狀態 field")
@@ -179,9 +184,35 @@ def licences(tfda_export: bytes) -> dict[str, Licence]:
 
 
 def _change_date(record: dict[str, Any]) -> str:
-    """異動日期 as YYYY-MM-DD, or "" when absent or only whitespace. A number (not seen in the export) is read as its
-    str() instead of crashing; it is not reformatted."""
-    return str(record.get("異動日期") or "").strip().replace("/", "-")
+    """異動日期 as YYYY-MM-DD, or "" when absent, None or only whitespace.
+
+    Accepted, after strip(): Y-M-D with one separator (-, / or .) used twice and month and day of one or two digits; a
+    4-digit year is Gregorian, a 1- to 3-digit year is ROC (+1911): 2026/3/1 and 115.03.01 are both 2026-03-01. A
+    whole number, or a string of digits, of 8 digits is YYYYMMDD and of 7 digits ROC YYYMMDD (1150301). The date must
+    exist. Anything else (a time, another separator, other text around the date, a fractional float, a bool, any
+    other type) raises SourceUnavailableError: a date read wrongly would hide a change or report a false one."""
+    value = record.get("異動日期")
+    if value is None:
+        return ""
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        text = str(int(value)) if isinstance(value, int) or value.is_integer() else ""
+    elif isinstance(value, str):
+        if not (text := value.strip()):
+            return ""
+    else:
+        text = ""
+    parts = None
+    if match := CHANGE_DATE.fullmatch(text):
+        parts = match["year"], match["month"], match["day"]
+    elif re.fullmatch(r"\d{7,8}", text, re.ASCII):
+        parts = text[:-4], text[-4:-2], text[-2:]
+    if parts:
+        year, month, day = parts
+        try:
+            return date(int(year) + (1911 if len(year) < 4 else 0), int(month), int(day)).isoformat()
+        except ValueError:
+            pass  # no such day
+    raise SourceUnavailableError(f"{TFDA_LICENCES}: unreadable 異動日期 {str(value)[:30]!r}")
 
 
 # --- findings ------------------------------------------------------------------------------------------------------
@@ -344,11 +375,22 @@ def run(
 
     No cards, or cards of which none cites an NHI chapter or a TFDA licence, is a configuration or data error (an
     empty database, a changed query or row format), not a source failure: the run fetches nothing and exits 1, with or
-    without `defer_source_failure`. nhi_findings and tfda_findings themselves accept cards that cite nothing."""
-    if not any(RULE.search(s) for _, r in cards for s in r.get("sources", [])) and not any(
-        licence_numbers(r.get("tfdaNote", "")) for _, r in cards
-    ):
+    without `defer_source_failure`. So is cards that cite chapters while no tfdaNote yields a licence although some
+    tfdaNote has text: the note format, or LICENCE, has changed, and the TFDA side would silently check nothing.
+    Chapter-citing cards whose tfdaNote is missing or blank everywhere still run. nhi_findings and tfda_findings
+    themselves accept cards that cite nothing."""
+    cites_chapter = any(RULE.search(s) for _, r in cards for s in r.get("sources", []))
+    cites_licence = any(licence_numbers(r.get("tfdaNote", "")) for _, r in cards)
+    if not cites_chapter and not cites_licence:
         print(f"no card cites a NHI chapter or a TFDA licence ({len(cards)} cards loaded)", file=sys.stderr)
+        return 1
+    noted = sum(1 for _, r in cards if r.get("tfdaNote", "").strip())
+    if cites_chapter and not cites_licence and noted:
+        print(
+            "cards cite NHI chapters but none of their tfdaNote text holds a TFDA licence number"
+            f" ({noted} cards with a tfdaNote)",
+            file=sys.stderr,
+        )
         return 1
     findings: list[Finding] = []
     failed: list[str] = []
