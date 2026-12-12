@@ -10,8 +10,9 @@
 # deployment on this branch ($VERCEL_GIT_PREVIOUS_SHA) and HEAD. Backend, docs/ADR and
 # migration-only pushes are skipped.
 #
-# Fail open (build) whenever the comparison cannot be made: no previous SHA, previous SHA not in
-# the shallow clone and not fetchable, or git diff failing.
+# Fail open (build) whenever the comparison cannot be made: no previous SHA, a previous SHA that is
+# not 7-40 hex characters, previous SHA not in the shallow clone and not fetchable, or git diff
+# failing.
 #
 # Existing dashboard behaviour: guthub-prod cancels every preview deployment ("Only build
 # production"). ignoreCommand in vercel.json overrides the dashboard command, so that rule is
@@ -73,6 +74,18 @@ if [ -z "$base" ]; then
   say "no previous deployment SHA; building."
   exit $BUILD
 fi
+# Accept only a hex object name of 7-40 characters before $base reaches any git command, so an
+# option-like value, whitespace, a newline or a rev expression can never be passed to git.
+# case matches the whole string (newlines included), unlike line-based grep; the explicit
+# character list avoids locale-dependent ranges.
+case "$base" in
+  *[!0123456789abcdefABCDEF]*) base_ok=0 ;;
+  *) base_ok=1 ;;
+esac
+if [ "$base_ok" != "1" ] || [ "${#base}" -lt 7 ] || [ "${#base}" -gt 40 ]; then
+  say "previous deployment SHA has invalid format; building."
+  exit $BUILD
+fi
 if ! is_commit "$base"; then
   # Vercel clones with --depth=10; try to fetch the missing base commit.
   say "previous deployment $base not in clone; fetching."
@@ -86,7 +99,7 @@ fi
 
 # 4. Compare.
 # shellcheck disable=SC2086 # WATCH_PATHS is a deliberate space-separated list without globs.
-git diff --quiet "$base" HEAD -- $WATCH_PATHS
+git diff --quiet --end-of-options "$base" HEAD -- $WATCH_PATHS
 case $? in
   0)
     say "no web changes between $base and HEAD; skipping."

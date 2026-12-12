@@ -57,6 +57,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test Vercel ignore-build script
+        run: bash apps/web/scripts/vercel-ignore-build.test.sh
+
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
