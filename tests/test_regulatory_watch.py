@@ -552,6 +552,46 @@ def test_an_empty_revocation_status_is_a_valid_licence() -> None:
     assert not any(licence.revoked for licence in watch.licences(TFDA).values())
 
 
+@pytest.mark.parametrize("blank", ["   ", "　\t"], ids=["spaces", "ideographic space and tab"])
+def test_a_change_date_of_only_whitespace_everywhere_is_an_unavailable_source(blank: str) -> None:
+    reply = tfda_with(lambda record: record.update({"異動日期": blank}))
+    with pytest.raises(watch.SourceUnavailableError, match="異動日期"):
+        watch.licences(reply)
+
+
+@pytest.mark.parametrize("value", [20260301, 20260301.0], ids=["int", "float"])
+def test_a_numeric_change_date_is_read_as_text_without_crashing(value: int | float) -> None:
+    found = watch.licences(tfda_with(lambda record: record.update({"異動日期": value})))
+    assert set(found) == {"衛署菌疫輸字第000877號", "衛署菌疫輸字第000941號"}
+    assert {licence.changed for licence in found.values()} == {str(value)}
+
+
+def test_a_change_date_on_only_some_records_is_a_valid_export() -> None:
+    records = json.loads(TFDA)
+    for record in records[1:]:
+        record["異動日期"] = ""
+    found = watch.licences(json.dumps(records, ensure_ascii=False).encode())
+    assert found["衛署菌疫輸字第000877號"].changed == "2025-08-27"
+
+
+def test_a_revocation_field_on_only_some_records_is_a_valid_export() -> None:
+    records = json.loads(TFDA)
+    for record in records[1:]:
+        record.pop("註銷狀態")
+    found = watch.licences(json.dumps(records, ensure_ascii=False).encode())
+    assert set(found) == {"衛署菌疫輸字第000877號", "衛署菌疫輸字第000941號"}
+    assert not any(licence.revoked for licence in found.values())
+
+
+BOM = b"\xef\xbb\xbf"
+
+
+@pytest.mark.parametrize("reply", [BOM + TFDA, zipped(BOM + TFDA)], ids=["json", "zip"])
+def test_a_tfda_export_starting_with_a_bom_is_read(reply: bytes) -> None:
+    assert not TFDA.startswith(BOM)
+    assert set(watch.licences(reply)) == {"衛署菌疫輸字第000877號", "衛署菌疫輸字第000941號"}
+
+
 def patched_zip(*, flags: int = 0, method: int | None = None) -> bytes:
     """A one-member stored zip of the fixture with general-purpose flag bits set or the compression method replaced,
     in both the local header and the central directory."""
@@ -615,10 +655,46 @@ def test_an_nhi_list_missing_only_some_cited_chapters_still_reports_each() -> No
     ]
 
 
+UNCITED = ("mCRC-RAS-wt", {"regimen": "FOLFOX", "sources": ["https://example.org"], "checkedAt": "2026-11-17"})
+
+
 def test_cards_citing_no_chapter_or_licence_raise_nothing() -> None:
-    uncited = [("mCRC-RAS-wt", {"regimen": "FOLFOX", "sources": ["https://example.org"], "checkedAt": "2026-11-17"})]
-    assert watch.nhi_findings(uncited, watch.rule_versions(NHI_RENUMBERED)) == []
-    assert watch.tfda_findings(uncited, watch.licences(TFDA_RENUMBERED)) == []
+    # The findings functions accept such cards; run() stops before them (see the configuration-error test below).
+    assert watch.nhi_findings([UNCITED], watch.rule_versions(NHI_RENUMBERED)) == []
+    assert watch.tfda_findings([UNCITED], watch.licences(TFDA_RENUMBERED)) == []
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("cards", [[], [UNCITED]], ids=["no cards", "cards citing nothing"])
+def test_cards_citing_nothing_are_a_configuration_error_that_fetches_nothing(
+    cards: list, defer: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    assert watch.run(cards, get, issues, defer_source_failure=defer) == 1
+    assert issues.created == []
+    out = capsys.readouterr()
+    assert "no card cites a NHI chapter or a TFDA licence" in out.err
+    assert json_lines(out.out) == []
+
+
+CHAPTER_ONLY = ("mCRC-RAS-wt", {**CARDS[0][1], "tfdaNote": "品名"})
+LICENCE_ONLY = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": ["https://example.org"]})
+
+
+@pytest.mark.parametrize("card", [CHAPTER_ONLY, LICENCE_ONLY], ids=["chapter only", "licence only"])
+def test_cards_citing_only_a_chapter_or_only_a_licence_still_run(card: tuple[str, dict]) -> None:
+    fetched: list[str] = []
+
+    def get(url: str) -> bytes:
+        fetched.append(url)
+        return {watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}[url]
+
+    assert watch.run([card], get, FakeIssues(existing=[])) == 0
+    assert fetched == [watch.NHI_LIST, watch.TFDA_LICENCES]
 
 
 @pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
