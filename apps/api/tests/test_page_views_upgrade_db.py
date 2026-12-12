@@ -251,3 +251,49 @@ def test_the_migration_waits_for_an_open_insert_and_truncates_it(old_database: p
 
     rows = old_database.execute("select path, (viewed_at at time zone 'UTC')::text from app.page_views").fetchall()
     assert rows == [("/topics/", "2026-12-11 10:00:00")]
+
+
+def table_state(conn: psycopg.Connection[Any]) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    """The checks on app.page_views and its rows, as another connection sees them."""
+    checks = conn.execute(
+        "select conname, pg_get_constraintdef(oid) from pg_constraint"
+        " where conrelid = 'app.page_views'::regclass order by 1"
+    ).fetchall()
+    rows = conn.execute("select id, path, viewed_at from app.page_views order by id").fetchall()
+    return checks, rows
+
+
+def test_the_migration_gives_up_on_a_held_table_after_its_lock_timeout(old_database: psycopg.Connection[Any]) -> None:
+    """With the table held, the migration fails on its lock timeout and leaves the table as it was (ADR-0055).
+
+    The 10-second timeout is cut to 1 second to keep the test short. The whole file runs in one transaction, as the
+    Supabase CLI sends it, while connection B holds an uncommitted insert. statement_timeout on the migration's own
+    connection bounds the test if the lock timeout stops working: the migration is then cancelled after 15 seconds
+    and the test fails instead of hanging.
+    """
+    text = HARDENING.read_text()
+    assert text.count("lock_timeout = '10s'") == 1, "the migration's lock timeout is gone or set twice"
+    quick = text.replace("lock_timeout = '10s'", "lock_timeout = '1s'")
+    conn = old_database
+    # Rows the migration would change if it ran: one off the hour, one outside the public pages.
+    assert store(conn, "/topics/") and store(conn, "/foo/")
+    before = table_state(conn)
+    url = database_url(conn.info.dbname)
+
+    with psycopg.connect(url) as holder:
+        holder.execute(
+            "insert into app.page_views (viewed_at, day, path, visitor) values (%s, '2026-12-11', '/topics/', %s)",
+            ("2026-12-11 10:23:45.678901+00", VISITOR),
+        )
+        try:
+            with psycopg.connect(url, autocommit=True) as migrator:
+                migrator.execute("set statement_timeout = '15s'")
+                started = time.monotonic()
+                with pytest.raises(errors.LockNotAvailable), migrator.transaction():
+                    migrator.execute(quick.encode())
+                elapsed = time.monotonic() - started
+        finally:
+            holder.rollback()
+
+    assert 0.8 <= elapsed < 5, elapsed
+    assert table_state(conn) == before

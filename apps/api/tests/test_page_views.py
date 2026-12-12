@@ -147,12 +147,12 @@ def test_the_visitor_hash_changes_with_the_salt_and_reveals_neither_input() -> N
     assert "203" not in first
 
 
-def test_the_hardening_migration_bounds_its_lock_wait_in_or_out_of_a_transaction() -> None:
-    # ADR-0055: set lock_timeout before the lock and reset it at the end; set local would do nothing outside a
-    # transaction. Comments are stripped first, since they mention both the lock and set local.
+def test_the_hardening_migration_sets_a_local_lock_timeout_before_locking_inside_the_do_block() -> None:
+    # ADR-0055: the CLI runs each file as one transaction, so set local bounds the lock wait, and the lock stays in a
+    # do block. Comments are stripped first, since they mention the lock, the do block and the timeout.
     statements = re.sub(r"--[^\n]*", "", HARDENING.read_text())
-    bound = re.search(r"^set lock_timeout = '10s';$", statements, re.MULTILINE)
-    lock = re.search(r"\block table app\.page_views\b", statements)
+    bound = re.search(r"^set local lock_timeout = '10s';$", statements, re.MULTILINE)
+    lock = re.search(r"\block table app\.page_views in access exclusive mode;", statements)
     assert bound and lock and bound.start() < lock.start()
-    assert not re.search(r"set\s+local\s+lock_timeout", statements, re.IGNORECASE)
-    assert re.search(r"^reset lock_timeout;\s*\Z", statements, re.MULTILINE)
+    do_blocks = [m.span(1) for m in re.finditer(r"\bdo \$\$(.*?)\$\$", statements, re.DOTALL)]
+    assert any(start <= lock.start() and lock.end() <= end for start, end in do_blocks)
