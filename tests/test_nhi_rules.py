@@ -99,3 +99,30 @@ def test_an_unreadable_new_version_still_opens_the_finding() -> None:
 
     [finding] = watch.nhi_findings([card("Cetuximab + FOLFIRI", "9.27 1.(1)", "2026-02-01")], NEWER, broken)
     assert "無法讀取新版 PDF" in finding.body and "有新版 20261101" in finding.title
+
+
+CHAPTER_PDF = PDF.format("9.27._20260501.pdf")
+ODD_SOURCES = {
+    "missing": {},
+    "None": {"sources": None},
+    "a string": {"sources": CHAPTER_PDF},
+    "a dict": {"sources": {"url": CHAPTER_PDF}},
+    "a list of non-strings": {"sources": [None, 5, {"url": CHAPTER_PDF}, [CHAPTER_PDF]]},
+}
+
+
+@pytest.mark.parametrize("row", ODD_SOURCES.values(), ids=ODD_SOURCES.keys())
+def test_sources_that_are_not_a_list_of_strings_link_no_chapter_without_crashing(row: dict) -> None:
+    assert nhi_rules.row_sources(row) == []
+    assert nhi_rules.chapter_source(row) is None
+
+
+def test_a_chapter_link_among_non_string_sources_is_still_found() -> None:
+    row = {"sources": [None, 5, {"url": "x"}, ["y"], "https://example.org", CHAPTER_PDF]}
+    assert nhi_rules.row_sources(row) == ["https://example.org", CHAPTER_PDF]
+    assert nhi_rules.chapter_source(row) == ("9.27", CHAPTER_PDF)
+
+
+def test_the_watch_reads_sources_through_the_same_helper() -> None:
+    row = {"sources": [None, CHAPTER_PDF]}
+    assert watch._sources(row) == nhi_rules.row_sources(row) == [CHAPTER_PDF]

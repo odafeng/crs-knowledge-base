@@ -20,6 +20,10 @@ of the chapters, or none of the licences, the cards cite; one missing only some 
 No cards, or no card citing any chapter or licence, fetches nothing and exits 1 even with --defer-source-failure; so
 do cards citing chapters whose tfdaNote text, where there is any, names no licence (the note format has changed), and
 cards citing licences whose sources, where there are any, link no chapter (the link format has changed).
+When some tfdaNote names a licence, the cards whose tfdaNote has text but names none (a tfdaNote that is not a string
+counts as such text) are left out of the TFDA check, with one WARNING line naming at most three topic keys.
+A cited licence whose records have no 異動日期 (blank or only whitespace) is never reported as changed; it is still
+reported when revoked.
 A 異動日期 is normalised to YYYY-MM-DD (ROC years, a time, 115年3月1日 too; years 1990 to next year). One that
 cannot be read makes the TFDA export unavailable if a card cites its licence; any other is skipped with a WARNING
 line, unless more than 1% of the dated records are skipped.
@@ -274,9 +278,24 @@ def licence_numbers(note: str) -> list[str]:
 
 
 def _sources(row: dict[str, Any]) -> list[str]:
-    """The row's source links; anything in `sources` that is not a string is ignored."""
-    sources = row.get("sources")
-    return [source for source in sources if isinstance(source, str)] if isinstance(sources, list) else []
+    """The row's source links; anything in `sources` that is not a string is ignored (nhi_rules.row_sources)."""
+    return nhi_rules.row_sources(row)
+
+
+def _tfda_note(row: dict[str, Any]) -> str | None:
+    """The row's tfdaNote as text to read licences from; None when it has none (the field missing or None).
+
+    A value of any other type (a number, a list, a dict, bytes) is a note in a format we cannot read: it comes back as
+    a placeholder that is not blank and names no licence, so run() treats it like a note whose format has changed
+    instead of crashing, and no licence is read from inside it."""
+    note = row.get("tfdaNote")
+    if note is None or isinstance(note, str):
+        return note
+    return f"<{type(note).__name__}>"
+
+
+def _cited_licences(row: dict[str, Any]) -> list[str]:
+    return licence_numbers(_tfda_note(row) or "")
 
 
 def _cards_list(cards: Iterable[Card]) -> str:
@@ -385,7 +404,7 @@ def tfda_findings(cards: list[Card], found: dict[str, Licence]) -> list[Finding]
     either)."""
     by_licence: dict[str, list[Card]] = defaultdict(list)
     for card in cards:
-        for number in licence_numbers(card[1].get("tfdaNote", "")):
+        for number in _cited_licences(card[1]):
             by_licence[number].append(card)
     if by_licence and not any(number in found for number in by_licence):
         raise SourceUnavailableError(
@@ -440,14 +459,19 @@ def run(
     format, or RULE, has changed) stop the run; licence-citing cards whose sources are missing or blank everywhere
     still run. nhi_findings and tfda_findings themselves accept cards that cite nothing.
 
+    When some card's tfdaNote does yield a licence, the cards whose tfdaNote has text (or is not a string at all, see
+    _tfda_note) but yields none are left out of the TFDA comparison: the run goes on as usual, and one WARNING line on
+    stderr gives their count and at most three of their topic keys, never the note itself. A tfdaNote that is missing,
+    None or blank is not counted.
+
     Only the licences the cards cite must have a readable 異動日期 (licences()); `today` bounds the years read."""
     cites_chapter = any(RULE.search(s) for _, r in cards for s in _sources(r))
-    cited = {number for _, r in cards for number in licence_numbers(r.get("tfdaNote", ""))}
+    cited = {number for _, r in cards for number in _cited_licences(r)}
     cites_licence = bool(cited)
     if not cites_chapter and not cites_licence:
         print(f"no card cites a NHI chapter or a TFDA licence ({len(cards)} cards loaded)", file=sys.stderr)
         return 1
-    noted = sum(1 for _, r in cards if r.get("tfdaNote", "").strip())
+    noted = sum(1 for _, r in cards if (_tfda_note(r) or "").strip())
     if cites_chapter and not cites_licence and noted:
         print(
             "cards cite NHI chapters but none of their tfdaNote text holds a TFDA licence number"
@@ -463,6 +487,13 @@ def run(
             file=sys.stderr,
         )
         return 1
+    unread = [topic for topic, r in cards if (_tfda_note(r) or "").strip() and not _cited_licences(r)]
+    if cites_licence and unread:
+        print(
+            f"WARNING: {len(unread)} of {len(cards)} cards have a tfdaNote that names no TFDA licence"
+            f" (e.g. {', '.join(list(dict.fromkeys(unread))[:3])})",
+            file=sys.stderr,
+        )
     findings: list[Finding] = []
     failed: list[str] = []
     applied: list[str] = []
@@ -580,8 +611,6 @@ def card_updater(args: argparse.Namespace) -> Apply:
 
     Without ANTHROPIC_API_KEY only chapters that need no reading are applied; the rest become issues.
     """
-    from zoneinfo import ZoneInfo
-
     decide = None
     if os.environ.get("ANTHROPIC_API_KEY"):
         import anthropic
@@ -589,7 +618,7 @@ def card_updater(args: argparse.Namespace) -> Apply:
         decide = nhi_auto_update.anthropic_decider(anthropic.Anthropic())
 
     def apply(chapter: str, checked: str, current: tuple[str, str], affected: list[Card], text: str) -> None:
-        today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+        today = taipei_today()
         updates, relevant = nhi_auto_update.plan(chapter, checked, current, text, affected, decide, today)
         summary = {"chapter": chapter, "version": current[0], "relevant": list(relevant),
                    "rows": [{"topic": t, **{k: r.get(k) for k in ("regimen", "nhi", "nhiClause", "nhiEffective")}}

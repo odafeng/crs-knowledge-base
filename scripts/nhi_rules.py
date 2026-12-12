@@ -122,9 +122,16 @@ def amended_clauses(text: str, chapter: str, on: date) -> dict[str, str]:
     }
 
 
+def row_sources(row: dict) -> list[str]:
+    """The row's source links; anything in `sources` that is not a string, or a `sources` that is not a list, is
+    ignored rather than crashing a caller."""
+    sources = row.get("sources")
+    return [source for source in sources if isinstance(source, str)] if isinstance(sources, list) else []
+
+
 def chapter_source(row: dict) -> tuple[str, str] | None:
     """(chapter, PDF link) of the rule PDF a row was checked against."""
-    for source in row.get("sources", []):
+    for source in row_sources(row):
         if match := CHAPTER_PDF.search(source):
             return match["chapter"], source
     return None

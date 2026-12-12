@@ -253,3 +253,27 @@ def test_a_version_that_only_moved_the_pdf_is_not_news() -> None:
 
     rows, _ = plan(None, cards=CARDS[:1], current=("20260401", PDF.format("20260401")))
     assert auto.news_candidate(NoDb(), "9.69.", ("20260401", PDF.format("20260401")), CARDS[:1], rows, TODAY) is None
+
+
+OLD_PDF = PDF.format("20261001")
+
+
+def moved(sources: object) -> dict[str, Any]:
+    return auto._moved({"regimen": PEMBRO, "sources": sources}, "9.69.", "20261001", NEW, TODAY)
+
+
+def test_a_moved_row_replaces_only_string_links_and_keeps_everything_else_in_its_list() -> None:
+    other: list[object] = [None, 5, {"url": OLD_PDF}, [OLD_PDF]]
+    row = moved([*other, "https://example.org", OLD_PDF])
+    assert row["sources"] == [*other, "https://example.org", NEW[1]]
+    assert row["checkedAt"] == TODAY.isoformat()
+
+
+@pytest.mark.parametrize("sources", [None, OLD_PDF, {"url": OLD_PDF}], ids=["None", "a string", "a dict"])
+def test_a_moved_row_leaves_sources_that_are_not_a_list_as_they_are(sources: object) -> None:
+    assert moved(sources)["sources"] == sources
+
+
+def test_a_moved_row_without_sources_gains_none() -> None:
+    row = auto._moved({"regimen": PEMBRO}, "9.69.", "20261001", NEW, TODAY)
+    assert "sources" not in row and row["checkedAt"] == TODAY.isoformat()
