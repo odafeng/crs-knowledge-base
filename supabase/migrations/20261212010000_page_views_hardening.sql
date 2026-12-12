@@ -10,9 +10,10 @@
 -- Requests wait for these few statements instead. Inside do so it cannot fail as "only in transaction blocks" when the
 -- file is run some other way.
 -- While this lock waits for a request that is still open, every later request queues behind it, so it gives up after
--- 10 seconds and the migration fails rather than stalling the site; run it again. set local lasts until this file's
--- transaction ends; run outside a transaction it only warns and has no effect.
-set local lock_timeout = '10s';
+-- 10 seconds and the migration fails rather than stalling the site; run it again. This is set, not set local, with a
+-- reset at the end of the file, so it holds whether or not the file runs inside a transaction (set local only warns and
+-- does nothing outside one): run without one, it applies to this connection and the reset restores it afterwards.
+set lock_timeout = '10s';
 do $$ begin lock table app.page_views in access exclusive mode; end $$;
 
 -- This deletes data on purpose, and only rows the endpoint should never have stored (ADR-0055):
@@ -87,3 +88,6 @@ $$;
 
 revoke all on function app.purge_page_views() from public, anon, authenticated, service_role;
 grant execute on function app.purge_page_views() to guthub_api;
+
+-- Undoes the set lock_timeout at the top of this file (see there).
+reset lock_timeout;

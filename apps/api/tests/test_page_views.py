@@ -13,6 +13,7 @@ from guthub_api.page_views import NOT_COUNTED, PUBLIC_PAGES, PageView, counted, 
 from guthub_api.settings import Settings
 
 APP_DIR = Path(__file__).resolve().parents[3] / "apps/web/src/app"
+HARDENING = Path(__file__).resolve().parents[3] / "supabase/migrations/20261212010000_page_views_hardening.sql"
 CONTROL_CHARACTERS = ["\x00", "\n", "\t", "\x1f", "\x7f", "\x80", "\x85", "\x9f"]
 
 
@@ -144,3 +145,14 @@ def test_the_visitor_hash_changes_with_the_salt_and_reveals_neither_input() -> N
     assert first != visitor_hash(salt, "203.0.113.8", "Mozilla/5.0")
     assert first != visitor_hash(salt, "203.0.113.7", "Mozilla/5.1")
     assert "203" not in first
+
+
+def test_the_hardening_migration_bounds_its_lock_wait_in_or_out_of_a_transaction() -> None:
+    # ADR-0055: set lock_timeout before the lock and reset it at the end; set local would do nothing outside a
+    # transaction. Comments are stripped first, since they mention both the lock and set local.
+    statements = re.sub(r"--[^\n]*", "", HARDENING.read_text())
+    bound = re.search(r"^set lock_timeout = '10s';$", statements, re.MULTILINE)
+    lock = re.search(r"\block table app\.page_views\b", statements)
+    assert bound and lock and bound.start() < lock.start()
+    assert not re.search(r"set\s+local\s+lock_timeout", statements, re.IGNORECASE)
+    assert re.search(r"^reset lock_timeout;\s*\Z", statements, re.MULTILINE)
