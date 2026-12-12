@@ -170,6 +170,32 @@ def test_the_hardening_migration_sets_a_local_lock_timeout_before_locking_inside
     assert any(start <= lock.start() and lock.end() <= end for start, end in do_blocks)
 
 
+def bounds_the_alter_with_a_local_lock_timeout(sql: str) -> bool:
+    # Comments are stripped first, since they mention the timeout.
+    statements = re.sub(r"--[^\n]*", "", sql)
+    bound = re.search(r"^set local lock_timeout = '10s';$", statements, re.MULTILINE)
+    alter = re.search(r"\balter table app\.page_views\b", statements)
+    return bool(bound and alter and bound.start() < alter.start())
+
+
+def test_the_source_migration_sets_a_local_lock_timeout_before_altering_the_table() -> None:
+    # The alter takes an access exclusive lock on app.page_views; the CLI runs each file as one transaction, so set
+    # local bounds the wait (ADR-0055).
+    sql = SOURCE_MIGRATION.read_text()
+    assert bounds_the_alter_with_a_local_lock_timeout(sql)
+    bound = "set local lock_timeout = '10s';\n"
+    alter = "alter table app.page_views\n  add column source text;\n"
+    assert bounds_the_alter_with_a_local_lock_timeout(bound + alter)
+    for variant in [
+        sql.replace(bound, ""),
+        alter + bound,
+        sql.replace(bound, "") + bound,
+        sql.replace(bound, "-- " + bound),
+        sql.replace(bound, "set lock_timeout = '10s';\n"),
+    ]:
+        assert not bounds_the_alter_with_a_local_lock_timeout(variant)
+
+
 def test_only_known_sources_are_kept() -> None:
     assert kept_source("line") == "line"
     assert kept_source("line-reply") == "line-reply"

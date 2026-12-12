@@ -30,7 +30,22 @@ export function withoutSource(href: string): string | null {
   const url = new URL(href);
   if (!url.searchParams.has(SOURCE_PARAM)) return null;
   url.searchParams.delete(SOURCE_PARAM);
-  return `${url.pathname}${url.search}${url.hash}`;
+  // A path starting with // would be read as another host (a protocol-relative URL), so keep a single slash.
+  return `${url.pathname.replace(/^\/{2,}/, "/")}${url.search}${url.hash}`;
+}
+
+/** Takes ?src= out of the address bar with `replace` (history.replaceState); if that throws, the page goes on as is. */
+export function dropSourceFromAddressBar(
+  replace: (url: string) => void,
+  href: string,
+): void {
+  const clean = withoutSource(href);
+  if (clean === null) return;
+  try {
+    replace(clean);
+  } catch {
+    // The label stays in the address; the view is still counted, and a reload may count LINE once more.
+  }
 }
 
 function send(body: { path: string; source?: string }): Promise<Response> {
