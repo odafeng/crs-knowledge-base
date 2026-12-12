@@ -95,8 +95,11 @@ def test_an_old_database_with_rows_the_new_checks_refuse_upgrades(old_database: 
     assert [str(at) for (at,) in stamps.fetchall()] == ["2026-12-11 10:00:00"]
     # Only rows not on the hour were rewritten.
     assert conn.execute("select id, xmin::text from app.page_views where path = '/topics/'").fetchone() == on_the_hour
-    # And the new checks hold from now on.
-    assert not store(conn, "/papers/a\x80b/")
+    # And the new checks hold from now on, each on its own: a whole hour with a C1 character, a public path off the hour.
+    hour = "2026-12-11 11:00:00+00"
+    assert store(conn, "/topics/", viewed_at=hour)
+    for character in ("\x7f", "\x80", "\x9f"):
+        assert not store(conn, f"/papers/a{character}b/", viewed_at=hour), repr(character)
     assert not store(conn, "/topics/")  # viewed_at to the microsecond
 
 
