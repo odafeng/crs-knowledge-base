@@ -6,7 +6,7 @@ import re
 import sys
 import zipfile
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,24 @@ FIXTURES = Path(__file__).parent / "fixtures" / "regulatory"
 NHI = (FIXTURES / "nhi.csv").read_bytes()
 TFDA = (FIXTURES / "tfda.json").read_bytes()
 RULE = "https://info.nhi.gov.tw/api/INAE3000/INAE3000S01/getPDF?DurgFileName={}"
+TODAY = date(2026, 12, 12)
+NOW = datetime(2026, 12, 12, 1, 0, tzinfo=UTC)  # what the frozen clock below reads
+
+
+class FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+        return NOW.astimezone(tz)
+
+
+@pytest.fixture(autouse=True)
+def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No test reads the real time, including those that leave licences()/run() on their default clock.
+    monkeypatch.setattr(watch, "datetime", FrozenDatetime)
+
+
+def on(day: date) -> Callable[[], date]:
+    return lambda: day
 
 
 def row(regimen: str, rule: str, licence: str, checked: str = "2026-11-17") -> tuple[str, dict]:
@@ -560,10 +578,138 @@ def test_a_change_date_of_only_whitespace_everywhere_is_an_unavailable_source(bl
 
 
 @pytest.mark.parametrize("value", [20260301, 20260301.0], ids=["int", "float"])
-def test_a_numeric_change_date_is_read_as_text_without_crashing(value: int | float) -> None:
+def test_a_numeric_change_date_is_normalised_without_crashing(value: int | float) -> None:
     found = watch.licences(tfda_with(lambda record: record.update({"異動日期": value})))
     assert set(found) == {"衛署菌疫輸字第000877號", "衛署菌疫輸字第000941號"}
-    assert {licence.changed for licence in found.values()} == {str(value)}
+    assert {licence.changed for licence in found.values()} == {"2026-03-01"}
+
+
+READABLE_DATES = {
+    "dashes": ("2026-03-01", "2026-03-01"),
+    "slashes": ("2026/03/01", "2026-03-01"),
+    "dots": ("2026.03.01", "2026-03-01"),
+    "slashes unpadded": ("2026/3/1", "2026-03-01"),
+    "dashes unpadded": ("2026-3-1", "2026-03-01"),
+    "dots unpadded": ("2026.3.1", "2026-03-01"),
+    "roc slashes": ("115/03/01", "2026-03-01"),
+    "roc dashes unpadded": ("115-3-1", "2026-03-01"),
+    "roc dots": ("115.03.01", "2026-03-01"),
+    "roc two-digit year": ("99/3/1", "2010-03-01"),
+    "roc two-digit year padded": ("99/03/01", "2010-03-01"),
+    "roc 7 digits int": (1150301, "2026-03-01"),
+    "roc 7 digits text": ("1150301", "2026-03-01"),
+    "8 digits int": (20260301, "2026-03-01"),
+    "8 digits float": (20260301.0, "2026-03-01"),
+    "8 digits text": ("20260301", "2026-03-01"),
+    "surrounding spaces": ("  2026/03/01\t", "2026-03-01"),
+    "ideographic spaces": ("　115/03/01　", "2026-03-01"),
+    "leap day": ("113/02/29", "2024-02-29"),
+    # A time after one space or a T; the date is taken as written, never converted to another zone.
+    "space and seconds": ("2026/03/01 12:30:45", "2026-03-01"),
+    "space without seconds": ("2026-03-01 12:30", "2026-03-01"),
+    "T and seconds": ("2026-03-01T12:30:45", "2026-03-01"),
+    "T without seconds": ("2026-03-01T00:00", "2026-03-01"),
+    "fractional seconds and Z": ("2026-03-01T12:30:45.123Z", "2026-03-01"),
+    "offset with colon": ("2026-03-01T23:59:59+08:00", "2026-03-01"),
+    "offset without colon": ("2026-03-01 00:00:00+0800", "2026-03-01"),
+    "Z late in the day is not converted": ("2026-03-01T23:30:00Z", "2026-03-01"),
+    "negative offset is not converted": ("2026-03-01T00:30:00-05:00", "2026-03-01"),
+    "roc with a time": ("115/03/01 08:00", "2026-03-01"),
+    "dots and a time": ("115.3.1 08:00:00", "2026-03-01"),
+    "chinese roc padded": ("115年03月01日", "2026-03-01"),
+    "chinese roc unpadded": ("115年3月1日", "2026-03-01"),
+    "chinese gregorian": ("2026年3月1日", "2026-03-01"),
+    "chinese two-digit roc year": ("99年3月1日", "2010-03-01"),
+    "chinese with spaces around": ("　115年3月1日 ", "2026-03-01"),
+}
+
+
+@pytest.mark.parametrize(("value", "expected"), READABLE_DATES.values(), ids=READABLE_DATES.keys())
+def test_a_change_date_is_normalised_to_iso(value: object, expected: str) -> None:
+    found = watch.licences(tfda_with(lambda record: record.update({"異動日期": value})), today=on(TODAY))
+    assert {licence.changed for licence in found.values()} == {expected}
+
+
+UNREADABLE_DATES = {
+    "hour 25": "2026-03-01 25:00",
+    "hour 24": "2026-03-01T24:00:00",
+    "minute 61": "2026-03-01 12:61",
+    "second 60": "2026-03-01 12:30:60",
+    "one-digit hour": "2026-03-01 8:00",
+    "hour only": "2026-03-01 12",
+    "fraction without seconds": "2026-03-01T12:30.5",
+    "two spaces before the time": "2026-03-01  12:30",
+    "lowercase t": "2026-03-01t12:30",
+    "text after the time": "2026-03-01 12:30:00 GMT",
+    "text before the time": "2026-03-01 at 12:30",
+    "am/pm": "2026/03/01 12:30 PM",
+    "unknown zone letter": "2026-03-01T12:30:00A",
+    "chinese with a time": "115年3月1日 08:00",
+    "chinese without 日": "115年3月1",
+    "chinese with text after": "115年3月1日起",
+    "chinese 3-digit month": "115年003月1日",
+    "chinese no such day": "115年2月30日",
+    "year 1989": "1989-12-31",
+    "roc 1-digit year": "15/3/1",
+    "year 2099": "2099/01/01",
+    "year next year + 1": "2028-01-01",
+    "roc 7 digits before 1990": "0781231",
+    "roc 7 digits after next year": "1170101",
+    "8 digits before 1990": "19891231",
+    "chinese before 1990": "78年12月31日",
+    "time after next year": "2028-01-01T00:00:00Z",
+    "no such day": "2026-02-30",
+    "roc no such day": "115/02/30",
+    "month 13": "2026-13-01",
+    "not a leap year": "2026/02/29",
+    "underscores": "2026_03_01",
+    "mixed separators": "2026/03-01",
+    "text before": "x2026-03-01",
+    "text after": "2026-03-01x",
+    "5-digit year": "12026-03-01",
+    "3-digit month": "2026-003-01",
+    "6 digits": "260301",
+    "9 digits": "120260301",
+    "6 digits int": 260301,
+    "negative int": -20260301,
+    "fractional float": 20260301.5,
+    "float text": "20260301.0",
+    "full-width digits": "２０２６-03-01",
+    "true": True,
+    "false": False,
+    "list": ["2026-03-01"],
+}
+
+
+@pytest.mark.parametrize("value", UNREADABLE_DATES.values(), ids=UNREADABLE_DATES.keys())
+def test_an_unreadable_change_date_is_an_unavailable_source(value: object) -> None:
+    # Every record here is cited (cited=None), so the first unreadable date stops the export.
+    with pytest.raises(watch.SourceUnavailableError, match=re.escape(watch.TFDA_LICENCES)) as raised:
+        watch.licences(tfda_with(lambda record: record.update({"異動日期": value})), today=on(TODAY))
+    assert "異動日期" in str(raised.value) and str(value)[:30] in str(raised.value)
+
+
+def test_one_unreadable_change_date_of_a_cited_licence_makes_the_whole_export_unavailable() -> None:
+    # The other records are fine; a cited licence's date read wrongly could hide its change, so it is never skipped.
+    records = json.loads(TFDA)
+    records[1]["異動日期"] = "A" * 30 + "B" * 30
+    with pytest.raises(watch.SourceUnavailableError) as raised:
+        watch.licences(json.dumps(records, ensure_ascii=False).encode(), {"衛署菌疫輸字第000877號"}, on(TODAY))
+    message = str(raised.value)
+    assert "A" * 30 in message and "B" not in message  # the value is cut at 30 characters
+    assert "Erbitux" not in message and "直腸結腸癌" not in message  # the record itself is not printed
+
+
+@pytest.mark.parametrize(("checked", "opened"), [("2026-02-01", [TFDA_TITLE]), ("2026-03-02", [])])
+def test_a_roc_change_date_is_compared_with_the_card_as_a_date(checked: str, opened: list[str]) -> None:
+    # Read as text, "115-03-01" sorted before every 20xx checkedAt, so the change was never reported.
+    records = json.loads(TFDA)
+    records[2]["異動日期"] = "115/03/01"
+    card = row("Panitumumab + FOLFOX", "9.53._20260201.pdf", "衛署菌疫輸字第000941號", checked=checked)
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: json.dumps(records, ensure_ascii=False).encode()})
+    assert watch.run([card], fetch, issues) == 0
+    assert issues.created == opened
 
 
 def test_a_change_date_on_only_some_records_is_a_valid_export() -> None:
@@ -681,8 +827,9 @@ def test_cards_citing_nothing_are_a_configuration_error_that_fetches_nothing(
     assert json_lines(out.out) == []
 
 
-CHAPTER_ONLY = ("mCRC-RAS-wt", {**CARDS[0][1], "tfdaNote": "品名"})
-LICENCE_ONLY = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": ["https://example.org"]})
+CHAPTER_ONLY = ("mCRC-RAS-wt", {**CARDS[0][1], "tfdaNote": ""})  # text without a licence is the error below
+LICENCE_ONLY = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": []})  # text without a chapter is the error below
+NOTE_WITHOUT_LICENCE = ("mCRC-RAS-wt", {**CARDS[0][1], "tfdaNote": "品名（衛福部許可證 000877）"})
 
 
 @pytest.mark.parametrize("card", [CHAPTER_ONLY, LICENCE_ONLY], ids=["chapter only", "licence only"])
@@ -694,6 +841,46 @@ def test_cards_citing_only_a_chapter_or_only_a_licence_still_run(card: tuple[str
         return {watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}[url]
 
     assert watch.run([card], get, FakeIssues(existing=[])) == 0
+    assert fetched == [watch.NHI_LIST, watch.TFDA_LICENCES]
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_chapter_cards_whose_tfda_notes_name_no_licence_are_a_configuration_error(
+    defer: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    cards = [NOTE_WITHOUT_LICENCE, CHAPTER_ONLY]  # one note with text, one blank
+    assert watch.run(cards, get, issues, defer_source_failure=defer) == 1
+    assert issues.created == []
+    out = capsys.readouterr()
+    assert (
+        "cards cite NHI chapters but none of their tfdaNote text holds a TFDA licence number (1 cards with a tfdaNote)"
+        in out.err
+    )
+    assert json_lines(out.out) == []
+
+
+NO_NOTE = ("mCRC-RAS-wt", {k: v for k, v in CARDS[0][1].items() if k != "tfdaNote"})
+BLANK_NOTE = ("mCRC-RAS-wt", {**CARDS[0][1], "tfdaNote": " 　"})
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [[CHAPTER_ONLY, BLANK_NOTE], [NOTE_WITHOUT_LICENCE, CARDS[1]], [NO_NOTE]],
+    ids=["tfdaNote empty or blank", "another card's tfdaNote names a licence", "no tfdaNote field"],
+)
+def test_chapter_cards_without_tfda_note_text_or_with_one_licence_still_run(cards: list) -> None:
+    fetched: list[str] = []
+
+    def get(url: str) -> bytes:
+        fetched.append(url)
+        return {watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}[url]
+
+    assert watch.run(cards, get, FakeIssues(existing=[])) == 0
     assert fetched == [watch.NHI_LIST, watch.TFDA_LICENCES]
 
 
@@ -732,3 +919,273 @@ def test_a_source_with_none_of_the_cited_entries_fails_the_source_and_opens_no_i
 def test_licences_listed_after_a_shared_prefix_are_all_read() -> None:
     note = "Lumakras（衛部藥輸字第029167號、第028291號）與 Opdivo（衛部菌疫輸字第001013號）"
     assert watch.licence_numbers(note) == ["衛部藥輸字第029167號", "衛部藥輸字第028291號", "衛部菌疫輸字第001013號"]
+
+
+# --- only cited licences need a readable 異動日期 (Quincy's review of #501, Paul's decision) ------------------------
+
+CITED = {"衛署菌疫輸字第000877號", "衛署菌疫輸字第000941號"}  # the fixture's licences, cited by CARDS
+BAD = "2026/03/01 25:00"  # no such hour: still unreadable
+
+
+def record(number: str | None, changed: object, name: str = "Filler") -> dict:
+    fields = {"註銷狀態": "", "異動日期": changed, "英文品名": name, "適應症": "其他適應症"}
+    return fields if number is None else {"許可證字號": number, **fields}
+
+
+def export(*extra: dict, dated: int) -> bytes:
+    """The fixture's three records, `extra`, then readable uncited records until `dated` records have a 異動日期."""
+    records = [*json.loads(TFDA), *extra]
+    have = sum(1 for r in records if str(r["異動日期"]).strip())
+    assert have <= dated
+    records += [record(f"衛部藥輸字第{n:06d}號", "2025/01/01") for n in range(dated - have)]
+    return json.dumps(records, ensure_ascii=False).encode()
+
+
+def unrelated(count: int, value: object = BAD) -> list[dict]:
+    return [record(f"衛部藥輸字第8{n:05d}號", value, "Unrelated") for n in range(count)]
+
+
+def warnings(err: str) -> list[str]:
+    return [line for line in err.splitlines() if "WARNING" in line]
+
+
+UNRELATED_BAD = {
+    "uncited licence": record("衛部藥輸字第099999號", BAD, "Unrelated"),
+    "no licence number": record(None, BAD, "Unrelated"),
+    "blank licence number": record("", BAD, "Unrelated"),
+}
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("bad", UNRELATED_BAD.values(), ids=UNRELATED_BAD.keys())
+def test_an_unrelated_record_with_an_unreadable_date_does_not_hide_a_cited_licence_change(
+    bad: dict, defer: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Quincy's case: the cited licence really changed, another record's date cannot be read. Before: exit 1, no issue.
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: export(bad, dated=100)})
+    assert watch.run([TFDA_CARD], fetch, issues, defer_source_failure=defer, today=on(TODAY)) == 0
+    assert issues.created == [TFDA_TITLE]
+    out = capsys.readouterr()
+    assert warnings(out.err) == [f"WARNING: skipped 1 of 100 TFDA records with an unreadable 異動日期 (e.g. {BAD!r})"]
+    assert json_lines(out.out) == [
+        {"job": "regulatory-watch", "findings": 1, "opened": 1, "autoUpdated": [], "failedSources": []}
+    ]
+
+
+def test_an_unreadable_date_of_a_cited_licence_is_unavailable_even_among_many_records() -> None:
+    # One of 1000 (0.1%): the ratio would pass, but the record is the cited licence's own.
+    reply = export(record("衛署菌疫輸字第000941號", BAD), dated=1000)
+    with pytest.raises(watch.SourceUnavailableError, match=re.escape(f"unreadable 異動日期 {BAD!r}")):
+        watch.licences(reply, CITED, on(TODAY))
+    assert watch.licences(reply, {"衛署菌疫輸字第000877號"}, on(TODAY))  # not cited: skipped
+
+
+@pytest.mark.parametrize(("defer", "status"), [(False, 1), (True, 0)])
+def test_a_cited_licence_with_an_unreadable_date_fails_the_tfda_source(
+    defer: bool, status: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+    reply = export(record("衛署菌疫輸字第000941號", BAD), dated=1000)
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: reply})
+    assert watch.run([TFDA_CARD], fetch, issues, defer_source_failure=defer, today=on(TODAY)) == status
+    assert issues.created == []
+    out = capsys.readouterr()
+    assert f"source unavailable: {watch.TFDA_LICENCES}: unreadable 異動日期 {BAD!r}" in out.err
+    assert warnings(out.err) == []
+    lines = json_lines(out.out)
+    assert lines[0]["failedSources"] == [watch.TFDA_LICENCES]
+    assert [line.get("deferred") for line in lines[1:]] == ([True] if defer else [])
+
+
+@pytest.mark.parametrize(
+    ("dated", "skipped", "readable"),
+    [(200, 2, True), (200, 3, False), (100, 1, True), (100, 2, False)],
+    ids=["2 of 200 is 1%", "3 of 200 is 1.5%", "1 of 100 is 1%", "2 of 100 is 2%"],
+)
+def test_more_than_1_percent_of_dated_records_skipped_is_an_unavailable_source(
+    dated: int, skipped: int, readable: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reply = export(*unrelated(skipped), dated=dated)
+    if readable:
+        assert set(watch.licences(reply, CITED, on(TODAY))) >= CITED
+        assert f"skipped {skipped} of {dated} TFDA records" in capsys.readouterr().err
+        return
+    percent = f"{100 * skipped / dated:.1f}%"
+    with pytest.raises(watch.SourceUnavailableError, match=re.escape(f"{skipped} of {dated} records")) as raised:
+        watch.licences(reply, CITED, on(TODAY))
+    assert percent in str(raised.value) and "more than 1%" in str(raised.value)
+    assert warnings(capsys.readouterr().err) == []
+
+
+@pytest.mark.parametrize(("skipped", "readable"), [(1, True), (2, False)])
+def test_records_with_a_blank_date_are_not_counted_in_the_1_percent(
+    skipped: int, readable: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 100 dated records and 100 blank ones: 2 skipped is 2% of the dated records, not 1% of all 200.
+    reply = export(*unrelated(skipped), *unrelated(100, " "), dated=100)
+    if readable:
+        watch.licences(reply, CITED, on(TODAY))
+        assert "skipped 1 of 100 TFDA records" in capsys.readouterr().err
+    else:
+        with pytest.raises(watch.SourceUnavailableError, match="2 of 100 records"):
+            watch.licences(reply, CITED, on(TODAY))
+
+
+def test_a_skipped_record_never_replaces_a_dated_record_of_the_same_licence() -> None:
+    number = "衛部藥輸字第099999號"
+    later = "2099/01/01"  # out of range, so unreadable; read as text it would sort after the real date
+    reply = export(record(number, later), record(number, "2025/08/27", "Real"), record(number, later), dated=300)
+    found = watch.licences(reply, CITED, on(TODAY))
+    assert found[number] == watch.Licence("2025-08-27", False, "Real", "其他適應症")
+
+
+def test_the_skip_warning_is_one_line_with_at_most_three_values_cut_at_30_characters(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    values = ["A" * 30 + "B" * 30, "C" * 30 + "D", "2026年3月1日 08:00", "fourth value"]
+    bad = [record(f"衛部藥輸字第7{n:05d}號", value, "SecretName") for n, value in enumerate(values)]
+    watch.licences(export(*bad, dated=400), CITED, on(TODAY))
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and warnings(err) == [
+        "WARNING: skipped 4 of 400 TFDA records with an unreadable 異動日期"
+        f" (e.g. {'A' * 30!r}, {'C' * 30!r}, '2026年3月1日 08:00')"
+    ]
+    assert "fourth" not in err and "SecretName" not in err and "衛部藥輸字" not in err and "其他適應症" not in err
+
+
+def test_a_clean_export_prints_no_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    watch.licences(export(dated=100), CITED, on(TODAY))
+    assert capsys.readouterr().err == ""
+
+
+# --- the year must be from 1990 to next year, by the injected clock ------------------------------------------------
+
+YEARS = {
+    "1989 rejected": (date(2026, 12, 12), "1989/12/31", None),
+    "1990 accepted": (date(2026, 12, 12), "1990/01/01", "1990-01-01"),
+    "next year accepted": (date(2026, 12, 12), "2027/12/31", "2027-12-31"),
+    "next year + 1 rejected": (date(2026, 12, 12), "2028/01/01", None),
+    "roc 15/3/1 (1926) rejected": (date(2026, 12, 12), "15/3/1", None),
+    "roc 79 (1990) accepted": (date(2026, 12, 12), "79/1/1", "1990-01-01"),
+    "2099 rejected": (date(2026, 12, 12), "2099-01-01", None),
+    "roc 7 digits 1989 rejected": (date(2026, 12, 12), "0781231", None),
+    "roc 7 digits 1990 accepted": (date(2026, 12, 12), "0790101", "1990-01-01"),
+    "roc 7 digits next year + 1 rejected": (date(2026, 12, 12), "1170101", None),
+    "8 digits 1989 rejected": (date(2026, 12, 12), 19891231, None),
+    "chinese roc next year accepted": (date(2026, 12, 12), "116年12月31日", "2027-12-31"),
+    "with a time next year + 1 rejected": (date(2026, 12, 12), "2028-01-01T00:00:00+08:00", None),
+    # Far from the real date, so a clock read anywhere but `today` fails these.
+    "2040 clock: 2041 accepted": (date(2040, 6, 1), "2041/12/31", "2041-12-31"),
+    "2040 clock: 2042 rejected": (date(2040, 6, 1), "2042/01/01", None),
+    "2040 clock: roc 130 accepted": (date(2040, 6, 1), "130/06/01", "2041-06-01"),
+    "new year's eve: next year accepted": (date(2030, 12, 31), "2031/12/31", "2031-12-31"),
+    "new year's eve: the year after rejected": (date(2030, 12, 31), "2032/01/01", None),
+    "new year's day: the year after accepted": (date(2031, 1, 1), "2032/01/01", "2032-01-01"),
+    "new year's day: two years on rejected": (date(2031, 1, 1), "2033/01/01", None),
+}
+
+
+@pytest.mark.parametrize(("today", "value", "expected"), YEARS.values(), ids=YEARS.keys())
+def test_a_change_date_must_fall_between_1990_and_next_year(today: date, value: object, expected: str | None) -> None:
+    reply = tfda_with(lambda record: record.update({"異動日期": value}))
+    if expected is None:
+        with pytest.raises(watch.SourceUnavailableError, match="unreadable 異動日期"):
+            watch.licences(reply, today=on(today))
+    else:
+        assert {licence.changed for licence in watch.licences(reply, today=on(today)).values()} == {expected}
+
+
+def test_run_passes_its_clock_to_the_tfda_export() -> None:
+    # 2041 is a change on a 2040 clock and unreadable on the frozen default one.
+    reply = tfda_with(lambda record: record.update({"異動日期": "2041/03/01"}))
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: reply})
+    issues = FakeIssues(existing=[])
+    assert watch.run([TFDA_CARD], fetch, issues, today=on(date(2040, 6, 1))) == 0
+    assert issues.created == ["[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 於 2041-03-01 異動"]
+    assert watch.run([TFDA_CARD], fetch, FakeIssues(existing=[])) == 1
+
+
+def test_the_default_clock_is_the_date_in_taipei(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "NOW", datetime(2026, 12, 31, 16, 30, tzinfo=UTC))
+    assert watch.taipei_today() == date(2027, 1, 1)  # still 12-31 in UTC
+
+
+# --- licence-citing cards whose sources link no chapter (the reverse of the tfdaNote check) -----------------------
+
+SOURCES_WITHOUT_CHAPTER = (
+    "mCRC-RAS-wt",
+    {
+        **CARDS[0][1],
+        "sources": [
+            "https://data.fda.gov.tw/data/opendata/export/37/json",
+            "https://info.nhi.gov.tw/api/INAE3000/INAE3000S01/getPDF?FileName=9.27._20260501.pdf",  # link format changed
+        ],
+    },
+)
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_licence_cards_whose_sources_link_no_chapter_are_a_configuration_error(
+    defer: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    issues = FakeIssues(existing=[])
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    cards = [SOURCES_WITHOUT_CHAPTER, LICENCE_ONLY]  # one card with sources, one without
+    assert watch.run(cards, get, issues, defer_source_failure=defer) == 1
+    assert issues.created == []
+    out = capsys.readouterr()
+    assert (
+        "cards cite TFDA licences but none of their sources holds an NHI chapter link (1 cards with sources)" in out.err
+    )
+    assert json_lines(out.out) == []
+
+
+NO_SOURCES = ("mCRC-RAS-wt", {k: v for k, v in CARDS[0][1].items() if k != "sources"})
+BLANK_SOURCES = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": ["", " 　\t"]})
+NON_STRING_SOURCES = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": [None, 5, ["x"], {"url": "https://example.org"}]})
+SOURCES_NOT_A_LIST = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": None})
+NON_STRING_AND_A_CHAPTER = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": [None, RULE.format("9.27._20260501.pdf")]})
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        [LICENCE_ONLY, BLANK_SOURCES, NO_SOURCES],
+        [SOURCES_WITHOUT_CHAPTER, CARDS[1]],
+        [NON_STRING_SOURCES],
+        [SOURCES_NOT_A_LIST],
+        [NON_STRING_AND_A_CHAPTER],
+    ],
+    ids=[
+        "sources empty, blank or missing",
+        "another card's sources link a chapter",
+        "only non-string sources",
+        "sources not a list",
+        "a non-string source beside a chapter",
+    ],
+)
+def test_licence_cards_without_source_text_or_with_one_chapter_still_run(cards: list) -> None:
+    fetched: list[str] = []
+
+    def get(url: str) -> bytes:
+        fetched.append(url)
+        return {watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}[url]
+
+    assert watch.run(cards, get, FakeIssues(existing=[])) == 0
+    assert fetched == [watch.NHI_LIST, watch.TFDA_LICENCES]
+
+
+def test_non_string_sources_beside_text_without_a_chapter_are_the_configuration_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    card = ("mCRC-RAS-wt", {**CARDS[0][1], "sources": [None, 5, "https://example.org"]})
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    assert watch.run([card], get, FakeIssues(existing=[])) == 1
+    assert "none of their sources holds an NHI chapter link (1 cards with sources)" in capsys.readouterr().err
