@@ -40,7 +40,13 @@ export async function POST(request: Request) {
   if (!isCspReportType(contentType)) return reply(415);
   if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES)
     return reply(413);
-  const body = await readCapped(request.body, MAX_BODY_BYTES);
+  let body: string | null;
+  try {
+    body = await readCapped(request.body, MAX_BODY_BYTES);
+  } catch {
+    // Client hung up or the stream broke mid-read: nothing to record, and logging it would only add noise.
+    return reply(204);
+  }
   if (body === null) return reply(413);
   for (const directive of parseCspReports(contentType, body))
     if (shouldRecord(directive))

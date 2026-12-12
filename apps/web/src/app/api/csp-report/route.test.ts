@@ -80,6 +80,22 @@ describe("POST /api/csp-report/", () => {
     expect(info).not.toHaveBeenCalled();
   });
 
+  it("answers 204 no-store without logging when the body read fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new Error("aborted"));
+      },
+    });
+    const res = await post(stream, LEGACY);
+    expect(res.status).toBe(204);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(info).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it("logs the directive only and answers 204 no-store", async () => {
     const res = await post(report("script-src-elem"), LEGACY);
     expect(res.status).toBe(204);
