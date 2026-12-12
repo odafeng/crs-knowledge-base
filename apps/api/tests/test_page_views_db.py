@@ -99,6 +99,14 @@ def test_uncounted_pages_and_crawlers_are_dropped_quietly(client: TestClient) ->
     assert drops() == []  # not counted at all, so not a dropped view either
 
 
+@pytest.mark.parametrize("path", ["/some-future-page/", "/wp-login.php/"])
+def test_a_well_formed_path_outside_the_public_pages_is_a_204_and_not_stored(client: TestClient, path: str) -> None:
+    """Only PUBLIC_PAGES decides this: the path passes the format check and is under no NOT_COUNTED prefix."""
+    assert view(client, path) == 204
+    assert views() == []
+    assert drops() == []
+
+
 def test_a_path_without_its_trailing_slash_is_stored_with_it(client: TestClient) -> None:
     assert view(client, "/papers/keynote-177") == 204
     assert [path for path, _ in views()] == ["/papers/keynote-177/"]

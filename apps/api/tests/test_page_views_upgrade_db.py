@@ -10,8 +10,10 @@ Needs GUTHUB_TEST_DATABASE_URL with a role that may create databases; skips with
 
 import os
 import re
+import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -65,6 +67,11 @@ MIGRATION_SEGMENT = "[a-z0-9][a-z0-9-]*"
 MIGRATION_NOT_COUNTED = ("/auth/", "/unsubscribe/", "/account/", "/admin/")
 
 
+def database_url(name: str) -> str:
+    assert DB_URL
+    return urlunsplit(urlsplit(DB_URL)._replace(path=f"/{name}"))
+
+
 @pytest.fixture
 def old_database() -> Iterator[psycopg.Connection[Any]]:
     """A new database with app.page_views as #480 left it, connected as the test database's own role."""
@@ -73,7 +80,7 @@ def old_database() -> Iterator[psycopg.Connection[Any]]:
     with psycopg.connect(DB_URL, autocommit=True) as admin:
         admin.execute(sql.SQL("create database {}").format(sql.Identifier(name)))
     try:
-        with psycopg.connect(urlunsplit(urlsplit(DB_URL)._replace(path=f"/{name}")), autocommit=True) as conn:
+        with psycopg.connect(database_url(name), autocommit=True) as conn:
             conn.execute("create schema app")
             with conn.transaction():
                 conn.execute(ORIGINAL.read_bytes())
@@ -141,11 +148,16 @@ def test_the_migration_cleanup_matches_its_frozen_snapshot(old_database: psycopg
     migration or this test. The expression in the file must be the snapshot, and running it must keep exactly the
     snapshot's pages (with or without the trailing slash) and delete the rest.
     """
-    alternatives = "|".join(re.sub(r"\[\w+\]", lambda _: MIGRATION_SEGMENT, page) for page in MIGRATION_PAGES)
+    assert len(MIGRATION_PAGES) == 25
+    pages = [re.sub(r"\[\w+\]", lambda _: MIGRATION_SEGMENT, page) for page in MIGRATION_PAGES]
     statement = re.search(r"delete from app\.page_views\s+where \(case.*?\);", HARDENING.read_text(), re.DOTALL)
     assert statement, "the cleanup of paths outside the public pages is gone"
     # The literals after '%/' and '/' in the case expression, concatenated as SQL does.
-    assert "".join(re.findall(r"'([^']*)'", statement[0])[2:]) == f"^({alternatives})$"
+    expression = "".join(re.findall(r"'([^']*)'", statement[0])[2:])
+    assert expression.startswith("^(") and expression.endswith(")$"), expression
+    # The same pages in the same order as the snapshot, nothing added, dropped or changed.
+    assert expression[2:-2].split("|") == pages
+    alternatives = "|".join(pages)
 
     conn = old_database
     samples = [re.sub(r"\[\w+\]", "sample-1", page) for page in MIGRATION_PAGES]
@@ -193,3 +205,49 @@ def test_the_database_holds_no_path_allowlist_after_the_upgrade(old_database: ps
     for path in outside:
         assert store(conn, path, viewed_at="2026-12-11 11:00:00+00"), path
     assert paths(conn) == outside
+
+
+def waiting_for_the_table(conn: psycopg.Connection[Any]) -> bool:
+    """True while some session queues for an access exclusive lock on app.page_views."""
+    row = conn.execute(
+        "select count(*) from pg_locks where relation = 'app.page_views'::regclass"
+        " and mode = 'AccessExclusiveLock' and not granted"
+    ).fetchone()
+    assert row
+    return row[0] > 0
+
+
+def test_the_migration_waits_for_an_open_insert_and_truncates_it(old_database: psycopg.Connection[Any]) -> None:
+    """A view the #480 API is still writing when the migration starts holds it up, then is cut to the hour.
+
+    Connection A stores a row to the microsecond and keeps its transaction open. The migration, on its own connection,
+    must queue for the table instead of finishing without that row. Once A commits, the migration completes and A's row
+    is on the hour. The waits are bounded so a broken migration fails the test instead of hanging it.
+    """
+    url = database_url(old_database.info.dbname)
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(url) as writer:
+        writer.execute(
+            "insert into app.page_views (viewed_at, day, path, visitor) values (%s, '2026-12-11', '/topics/', %s)",
+            ("2026-12-11 10:23:45.678901+00", VISITOR),
+        )
+
+        def migrate() -> None:
+            with psycopg.connect(url, autocommit=True) as conn:
+                upgrade(conn)
+
+        running = pool.submit(migrate)
+        deadline = time.monotonic() + 5
+        while not waiting_for_the_table(old_database):
+            if running.done():
+                running.result()  # raises what the migration raised
+                pytest.fail("the migration finished while a write was still open")
+            assert time.monotonic() < deadline, "the migration never queued for the table"
+            time.sleep(0.05)
+        time.sleep(0.5)
+        assert not running.done(), "the migration stopped waiting while the write was still open"
+
+        writer.commit()
+        running.result(timeout=30)
+
+    rows = old_database.execute("select path, (viewed_at at time zone 'UTC')::text from app.page_views").fetchall()
+    assert rows == [("/topics/", "2026-12-11 10:00:00")]

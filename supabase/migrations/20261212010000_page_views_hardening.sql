@@ -9,6 +9,10 @@
 -- first, rather than a weaker lock and then this one, cannot deadlock with an API request that already read the table.
 -- Requests wait for these few statements instead. Inside do so it cannot fail as "only in transaction blocks" when the
 -- file is run some other way.
+-- While this lock waits for a request that is still open, every later request queues behind it, so it gives up after
+-- 10 seconds and the migration fails rather than stalling the site; run it again. set local lasts until this file's
+-- transaction ends; run outside a transaction it only warns and has no effect.
+set local lock_timeout = '10s';
 do $$ begin lock table app.page_views in access exclusive mode; end $$;
 
 -- This deletes data on purpose, and only rows the endpoint should never have stored (ADR-0055):
