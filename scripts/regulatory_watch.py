@@ -17,6 +17,7 @@ never opened again. A source that cannot be fetched, or a reply that is not the 
 names no chapter or no licence at all, or is a TFDA export with no 異動日期 or no 註銷狀態 field), is skipped for this
 run (the other still runs) and the job exits 1, so the Cloud Run job-failure alert says so. So is a reply that has none
 of the chapters, or none of the licences, the cards cite; one missing only some of them opens an issue for each.
+No cards, or no card citing any chapter or licence, fetches nothing and exits 1 even with --defer-source-failure.
 Needs GH_TOKEN and GITHUB_REPOSITORY to open issues, ANTHROPIC_API_KEY
 to read amended clauses, and GUTHUB_REVALIDATE_URL/SECRET to refresh the site after a card changes.
 
@@ -141,7 +142,7 @@ def licences(tfda_export: bytes) -> dict[str, Licence]:
     are not UTF-8) is an unavailable source, as is one that names no licence at all, [] included: either would report
     every card's licence as gone from the open data. So is an export in which no record has a 異動日期 or none has a
     註銷狀態 field (it is "" while a licence is valid): a renamed field would make every licence look unchanged or
-    unrevoked."""
+    unrevoked. A 異動日期 of only whitespace counts as none."""
     try:
         if tfda_export[:2] == b"PK":
             with zipfile.ZipFile(io.BytesIO(tfda_export)) as archive:
@@ -163,18 +164,24 @@ def licences(tfda_export: bytes) -> dict[str, Licence]:
     found: dict[str, Licence] = {}
     for record in records:
         number = record.get("許可證字號") or ""
-        changed = (record.get("異動日期") or "").replace("/", "-")
+        changed = _change_date(record)
         if number and changed >= found.get(number, Licence("", False, "", "")).changed:
             found[number] = Licence(
                 changed, bool(record.get("註銷狀態")), record.get("英文品名") or "", record.get("適應症") or ""
             )
     if not found:
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records names a licence (許可證字號)")
-    if not any(record.get("異動日期") for record in records):
+    if not any(_change_date(record) for record in records):
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records has a change date (異動日期)")
     if not any("註銷狀態" in record for record in records):
         raise SourceUnavailableError(f"{TFDA_LICENCES}: none of {len(records)} records has a 註銷狀態 field")
     return found
+
+
+def _change_date(record: dict[str, Any]) -> str:
+    """異動日期 as YYYY-MM-DD, or "" when absent or only whitespace. A number (not seen in the export) is read as its
+    str() instead of crashing; it is not reformatted."""
+    return str(record.get("異動日期") or "").strip().replace("/", "-")
 
 
 # --- findings ------------------------------------------------------------------------------------------------------
@@ -228,7 +235,8 @@ def nhi_findings(
     raises no finding, and one it refuses (nhi_auto_update.AutoUpdateError) is reported with the reason.
 
     A list that has none of the chapters the cards cite is an unavailable source, checked before anything is applied;
-    a list missing only some of them reports each missing one.
+    a list missing only some of them reports each missing one. Cards citing no chapter raise nothing here (run() stops
+    before when none cites a licence either).
     """
     by_chapter: dict[tuple[str, str], list[Card]] = defaultdict(list)
     for card in cards:
@@ -285,7 +293,8 @@ def nhi_findings(
 
 def tfda_findings(cards: list[Card], found: dict[str, Licence]) -> list[Finding]:
     """An export that has none of the licences the cards cite is an unavailable source; one missing only some of them
-    reports each missing one."""
+    reports each missing one. Cards citing no licence raise nothing here (run() stops before when none cites a chapter
+    either)."""
     by_licence: dict[str, list[Card]] = defaultdict(list)
     for card in cards:
         for number in licence_numbers(card[1].get("tfdaNote", "")):
@@ -331,7 +340,16 @@ def run(
     defer_source_failure: bool = False,
 ) -> int:
     """Exit status: 1 when a source could not be fetched, unless a retry later the same day will try again
-    (`defer_source_failure`), in which case a deferred warning is logged and the run succeeds."""
+    (`defer_source_failure`), in which case a deferred warning is logged and the run succeeds.
+
+    No cards, or cards of which none cites an NHI chapter or a TFDA licence, is a configuration or data error (an
+    empty database, a changed query or row format), not a source failure: the run fetches nothing and exits 1, with or
+    without `defer_source_failure`. nhi_findings and tfda_findings themselves accept cards that cite nothing."""
+    if not any(RULE.search(s) for _, r in cards for s in r.get("sources", [])) and not any(
+        licence_numbers(r.get("tfdaNote", "")) for _, r in cards
+    ):
+        print(f"no card cites a NHI chapter or a TFDA licence ({len(cards)} cards loaded)", file=sys.stderr)
+        return 1
     findings: list[Finding] = []
     failed: list[str] = []
     applied: list[str] = []
