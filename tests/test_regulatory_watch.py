@@ -1,5 +1,6 @@
 """Coverage and approval watch (G5 #116): findings from fixed samples, deduplication and unreachable sources."""
 
+import argparse
 import io
 import json
 import re
@@ -8,6 +9,7 @@ import zipfile
 from collections.abc import Callable
 from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1189,3 +1191,145 @@ def test_non_string_sources_beside_text_without_a_chapter_are_the_configuration_
 
     assert watch.run([card], get, FakeIssues(existing=[])) == 1
     assert "none of their sources holds an NHI chapter link (1 cards with sources)" in capsys.readouterr().err
+
+
+# --- low-risk hardening (#504) ------------------------------------------------------------------------------------
+
+
+def test_a_card_update_is_dated_in_taipei_while_utc_is_still_the_day_before(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 2026-12-12 17:00 UTC is 2026-12-13 01:00 in Taipei: a version that takes effect on 12-13 applies, checked 12-13.
+    monkeypatch.setattr(sys.modules[__name__], "NOW", datetime(2026, 12, 12, 17, 0, tzinfo=UTC))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    planned: list[tuple[list, dict]] = []
+    real_plan = nhi_auto_update.plan
+
+    def plan(*args: Any) -> tuple[list, dict]:
+        planned.append(result := real_plan(*args))
+        return result
+
+    monkeypatch.setattr(nhi_auto_update, "plan", plan)
+    apply = watch.card_updater(argparse.Namespace(dry_run=True, database_url="postgresql://unused"))
+    current = ("20261213", RULE.format("9.27._20261213.pdf"))
+    apply("9.27.", "20260501", current, [CARDS[0]], "9.27. 給付規定\n1. 其他藥品（115/12/13）\n")
+    [(updates, relevant)] = planned
+    assert relevant == {}
+    assert [(r["checkedAt"], r["sources"][1]) for _, r in updates] == [("2026-12-13", current[1])]
+    assert '"dryRunUpdate"' in capsys.readouterr().out
+
+
+def blank_dated(blank: str, revoked: str = "") -> bytes:
+    """The fixture with the cited 000941 licence's 異動日期 blank; the other records keep theirs."""
+
+    def change(record: dict) -> None:
+        if record["許可證字號"] == "衛署菌疫輸字第000941號":
+            record.update({"異動日期": blank, "註銷狀態": revoked})
+
+    return tfda_with(change)
+
+
+@pytest.mark.parametrize("blank", ["", "  　"], ids=["empty", "whitespace"])
+def test_a_cited_licence_with_only_a_blank_change_date_counts_as_unchanged_but_its_revocation_is_reported(
+    blank: str,
+) -> None:
+    # ADR-0057, Quincy's L2: a blank 異動日期 is no date, so no change is reported; a revocation still is.
+    issues = FakeIssues(existing=[])
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: blank_dated(blank)})
+    assert watch.run([TFDA_CARD], fetch, issues, today=on(TODAY)) == 0
+    assert issues.created == []
+    fetch = fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: blank_dated(blank, revoked="已註銷")})
+    assert watch.run([TFDA_CARD], fetch, issues, today=on(TODAY)) == 0
+    assert issues.created == ["[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 已註銷或不在清單中"]
+
+
+def noted(topic: str, note: object) -> tuple[str, dict]:
+    """TFDA_CARD's row (chapter 9.53, licence 000941 checked before its change) under `topic`, with `note`."""
+    return (topic, {**TFDA_CARD[1], "tfdaNote": note})
+
+
+CHANGED_FORMAT = "品名（衛福部許可證 000941）"  # text, but not the 衛署菌疫輸字第……號 form LICENCE reads
+WITHOUT_NOTE = ("no-field", {k: v for k, v in TFDA_CARD[1].items() if k != "tfdaNote"})
+NOT_A_STRING = {
+    "number": 941,
+    "list": ["衛署菌疫輸字第000941號"],
+    "dict": {"licence": "衛署菌疫輸字第000941號"},
+    "bytes": "衛署菌疫輸字第000941號".encode(),
+    "bool": True,
+}
+
+
+def test_some_cards_whose_tfda_note_names_no_licence_print_one_warning_and_the_run_goes_on(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cards = [TFDA_CARD, noted("topic-a", CHANGED_FORMAT), noted("topic-b", 941), noted("blank", " 　"),
+             noted("none", None), WITHOUT_NOTE]  # fmt: skip
+    issues = FakeIssues(existing=[])
+    assert watch.run(cards, fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), issues) == 0
+    assert issues.created == [TFDA_TITLE]
+    out = capsys.readouterr()
+    assert warnings(out.err) == [
+        "WARNING: 2 of 6 cards have a tfdaNote that names no TFDA licence (e.g. topic-a, topic-b)"
+    ]
+    assert "衛福部" not in out.err and "000941" not in out.err  # topic keys only, never the note
+    assert json_lines(out.out)[0]["findings"] == 1
+
+
+def test_the_warning_names_at_most_three_topics_once_each(capsys: pytest.CaptureFixture[str]) -> None:
+    cards = [TFDA_CARD, *(noted(f"topic-{c}", "無") for c in "abcd"), noted("topic-a", "未在台上市")]
+    assert watch.run(cards, fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), FakeIssues([])) == 0
+    assert warnings(capsys.readouterr().err) == [
+        "WARNING: 5 of 6 cards have a tfdaNote that names no TFDA licence (e.g. topic-a, topic-b, topic-c)"
+    ]
+
+
+def test_cards_whose_tfda_notes_all_name_no_licence_stay_a_configuration_error_without_the_warning(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    cards = [noted("topic-a", CHANGED_FORMAT), noted("topic-b", 941), noted("blank", "")]
+    assert watch.run(cards, get, FakeIssues(existing=[])) == 1
+    err = capsys.readouterr().err
+    assert "none of their tfdaNote text holds a TFDA licence number (2 cards with a tfdaNote)" in err
+    assert warnings(err) == []
+
+
+def test_cards_whose_tfda_notes_name_a_licence_or_are_blank_print_no_warning(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cards = [TFDA_CARD, noted("blank", " 　"), noted("empty", ""), noted("none", None), WITHOUT_NOTE]
+    assert watch.run(cards, fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), FakeIssues([])) == 0
+    assert warnings(capsys.readouterr().err) == []
+
+
+@pytest.mark.parametrize("note", NOT_A_STRING.values(), ids=NOT_A_STRING.keys())
+def test_a_tfda_note_that_is_not_a_string_is_text_naming_no_licence(
+    note: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    card = noted("topic-x", note)
+    assert watch.tfda_findings([card], watch.licences(TFDA)) == []  # no licence is read from inside it
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    assert watch.run([card], get, FakeIssues(existing=[])) == 1  # every note unreadable: the configuration error
+    assert "(1 cards with a tfdaNote)" in capsys.readouterr().err
+    issues = FakeIssues(existing=[])
+    assert watch.run([TFDA_CARD, card], fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), issues) == 0
+    assert issues.created == [TFDA_TITLE]
+    assert warnings(capsys.readouterr().err) == [
+        "WARNING: 1 of 2 cards have a tfdaNote that names no TFDA licence (e.g. topic-x)"
+    ]
+
+
+def test_a_tfda_note_of_none_is_no_note() -> None:
+    fetched: list[str] = []
+
+    def get(url: str) -> bytes:
+        fetched.append(url)
+        return {watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}[url]
+
+    assert watch.run([noted("topic-x", None)], get, FakeIssues(existing=[])) == 0  # cites a chapter only
+    assert fetched == [watch.NHI_LIST, watch.TFDA_LICENCES]
