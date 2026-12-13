@@ -1283,6 +1283,15 @@ def test_the_warning_names_at_most_three_topics_once_each(capsys: pytest.Capture
     ]
 
 
+def test_the_warning_names_a_topic_repeated_among_the_first_three_once(capsys: pytest.CaptureFixture[str]) -> None:
+    cards = [TFDA_CARD, noted("topic-a", "無"), noted("topic-a", "未在台上市"), noted("topic-b", "無"),
+             noted("topic-c", "無")]  # fmt: skip
+    assert watch.run(cards, fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), FakeIssues([])) == 0
+    assert warnings(capsys.readouterr().err) == [
+        "WARNING: 4 of 5 cards have a tfdaNote that names no TFDA licence (e.g. topic-a, topic-b, topic-c)"
+    ]
+
+
 def test_cards_whose_tfda_notes_all_name_no_licence_stay_a_configuration_error_without_the_warning(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -1321,6 +1330,56 @@ def test_a_tfda_note_that_is_not_a_string_is_text_naming_no_licence(
     assert issues.created == [TFDA_TITLE]
     assert warnings(capsys.readouterr().err) == [
         "WARNING: 1 of 2 cards have a tfdaNote that names no TFDA licence (e.g. topic-x)"
+    ]
+
+
+FALSY_NOT_A_STRING = {
+    "zero": 0,
+    "float zero": 0.0,
+    "False": False,
+    "empty list": [],
+    "empty dict": {},
+    "empty bytes": b"",
+}
+NO_NOTE_TEXT = [noted("none", None), WITHOUT_NOTE, noted("empty", ""), noted("blank", " 　")]
+
+
+@pytest.mark.parametrize("note", FALSY_NOT_A_STRING.values(), ids=FALSY_NOT_A_STRING.keys())
+def test_a_falsy_tfda_note_that_is_not_a_string_still_counts_as_text_naming_no_licence(
+    note: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    card = noted("topic-x", note)
+    assert watch.tfda_findings([card], watch.licences(TFDA)) == []
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    assert watch.run([card], get, FakeIssues(existing=[])) == 1
+    assert capsys.readouterr().err == (
+        "cards cite NHI chapters but none of their tfdaNote text holds a TFDA licence number (1 cards with a tfdaNote)\n"
+    )
+    assert watch.run([TFDA_CARD, card], fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), FakeIssues([])) == 0
+    assert warnings(capsys.readouterr().err) == [
+        "WARNING: 1 of 2 cards have a tfdaNote that names no TFDA licence (e.g. topic-x)"
+    ]
+
+
+def test_falsy_tfda_notes_are_counted_and_none_missing_or_blank_ones_are_not(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    falsy = [noted(f"falsy-{i}", note) for i, note in enumerate(FALSY_NOT_A_STRING.values())]
+
+    def get(url: str) -> bytes:
+        pytest.fail(f"nothing should be fetched: {url}")
+
+    assert watch.run([*falsy, *NO_NOTE_TEXT], get, FakeIssues(existing=[])) == 1
+    assert capsys.readouterr().err == (
+        "cards cite NHI chapters but none of their tfdaNote text holds a TFDA licence number (6 cards with a tfdaNote)\n"
+    )
+    cards = [TFDA_CARD, *falsy, *NO_NOTE_TEXT]
+    assert watch.run(cards, fetcher({watch.NHI_LIST: NHI, watch.TFDA_LICENCES: TFDA}), FakeIssues([])) == 0
+    assert warnings(capsys.readouterr().err) == [
+        "WARNING: 6 of 11 cards have a tfdaNote that names no TFDA licence (e.g. falsy-0, falsy-1, falsy-2)"
     ]
 
 

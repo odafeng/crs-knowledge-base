@@ -83,6 +83,7 @@ describe("POST /api/csp-report/", () => {
   it("answers 204 no-store without logging when the body read fails", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         controller.error(new Error("aborted"));
@@ -94,11 +95,13 @@ describe("POST /api/csp-report/", () => {
     expect(info).not.toHaveBeenCalled();
     expect(warn).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
   });
 
   it("answers 204 no-store without logging when the body breaks after the first chunk (#510)", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const json = report("img-src");
     let pulls = 0;
     const stream = new ReadableStream<Uint8Array>({
@@ -119,6 +122,7 @@ describe("POST /api/csp-report/", () => {
     expect(info).not.toHaveBeenCalled();
     expect(warn).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
   });
 
   it("logs the directive only and answers 204 no-store", async () => {
@@ -140,9 +144,11 @@ describe("POST /api/csp-report/", () => {
   });
 
   it("answers 204 to broken JSON without logging", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const res = await post("{oops", LEGACY);
     expect(res.status).toBe(204);
     expect(info).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
   });
 
   it("logs a directive once a minute but answers every report with 204", async () => {

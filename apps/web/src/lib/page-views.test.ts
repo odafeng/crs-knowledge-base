@@ -29,6 +29,10 @@ describe("pageViewPath", () => {
     }
   });
 
+  it("counts a path that starts with // as it is, on this site", () => {
+    expect(pageViewPath(ORIGIN, "//evil.com/x")).toBe("//evil.com/x");
+  });
+
   it("keeps long paths within the API's limit", () => {
     const path = pageViewPath(ORIGIN, `/topics/${"大腸".repeat(40)}/`);
     expect(path?.length).toBe(200);

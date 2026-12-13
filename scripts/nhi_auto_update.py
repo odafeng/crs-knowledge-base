@@ -56,14 +56,16 @@ def _moved(row: dict[str, Any], chapter: str, checked: str, current: tuple[str, 
     """The row cited against the new PDF: link, version label and check date. Coverage fields untouched.
 
     Only string links are replaced; anything else in `sources` is kept as it is, and a `sources` that is not a list
-    (missing, None, a string, a dict) is left unchanged."""
+    (missing, None, a string, a dict) is left unchanged. Likewise only a string `nhiNote` gets the new label; any other
+    value is kept as it is."""
     old_pdf = f"DurgFileName={chapter}_{checked}.pdf"
     moved = dict(row)
     sources = row.get("sources")
     if isinstance(sources, list):
         moved["sources"] = [current[1] if isinstance(s, str) and old_pdf in s else s for s in sources]
-    if "nhiNote" in row:
-        moved["nhiNote"] = row["nhiNote"].replace(label(checked), label(current[0]))
+    note = row.get("nhiNote")
+    if isinstance(note, str):
+        moved["nhiNote"] = note.replace(label(checked), label(current[0]))
     moved["checkedAt"] = today.isoformat()
     return moved
 
