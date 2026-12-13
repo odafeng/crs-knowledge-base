@@ -11,7 +11,7 @@ The maintainer does not want to review papers by hand, so a review queue for sco
 ## Decision
 - Lower `RELEVANCE_THRESHOLD` in `scripts/config.py` from 4 to 3. Score-3 papers go through the same `publish_or_hold` path as score ≥4 papers: the ADR-0013 provenance gate, up to two ADR-0029 self-repair passes, then publish as `review.status = "auto"`, which the site shows as "AI 未審".
 - Ask the classifier for the structured draft (`suggested_js`, `bottom_line`, `suggested_filename`, relations) from score 3 upwards. Without this change, score-3 papers would pass the threshold and then fail the gate for lack of a draft.
-- Automatic news keeps its own bar. `news_writer.NEWS_SCORE_THRESHOLD = 4` replaces the shared constant, so a score-3 paper never gets a story.
+- Automatic news keeps its own bar. `news_writer.NEWS_SCORE_THRESHOLD = 4` replaces the shared constant, so a score-3 paper never gets a story. (Amended by ADR-0058: score-3 trials and guidelines now get one.)
 - A paper that self-repair downgrades below 3 is still held, as before.
 - No issues are opened for score-3 papers.
 
