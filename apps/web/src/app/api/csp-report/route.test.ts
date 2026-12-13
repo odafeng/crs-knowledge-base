@@ -96,6 +96,31 @@ describe("POST /api/csp-report/", () => {
     expect(error).not.toHaveBeenCalled();
   });
 
+  it("answers 204 no-store without logging when the body breaks after the first chunk (#510)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const json = report("img-src");
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        // First half of a valid report, then the client hangs up.
+        if (pulls === 1)
+          controller.enqueue(
+            new TextEncoder().encode(json.slice(0, json.length / 2)),
+          );
+        else controller.error(new Error("aborted"));
+      },
+    });
+    const res = await post(stream, LEGACY);
+    expect(pulls).toBe(2);
+    expect(res.status).toBe(204);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(info).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it("logs the directive only and answers 204 no-store", async () => {
     const res = await post(report("script-src-elem"), LEGACY);
     expect(res.status).toBe(204);
