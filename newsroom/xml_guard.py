@@ -7,6 +7,9 @@ declares one is refused here rather than handed to a parser hardened after the f
 
 The check reads only the prolog, the part before the root element. A DTD may appear only there, and an RSS item's
 description or CDATA that quotes "<!DOCTYPE html>" is ordinary text further on that this check never reaches.
+An entity declaration ("<!ENTITY", any letter case) is refused wherever it stands in the body: it has no place in a
+feed, and one too far on to matter is still not worth arguing about. Where the efetch readers allow a DOCTYPE, only
+PubMed's own, in its dated format, passes; any other fails with NOT_ALLOWLISTED, a fixed text that quotes nothing.
 
 Kept in newsroom/ (stdlib only) so both sides of the worker image import it: the newsroom runs as
 `python -m newsroom.pipeline` from /app, and scripts/ puts the repository root on sys.path, as publish.py does.
@@ -24,7 +27,7 @@ NOT_ALLOWLISTED = "XML refused: the DTD is not on the NCBI allowlist"
 # NCBI renames the DTD with its release date, so the format is fixed and only the dates vary: a fixed public-ID
 # prefix, a fixed host and path, then digits of a fixed length (YYMMDD in the file name, a four-digit year, a day of
 # one or two digits and an English month name in the public ID). The pattern is anchored at the "<!DOCTYPE" and at the
-# closing ">", so an internal subset ("[ <!ENTITY ...> ]") never matches, and it is ASCII only: no other script's
+# closing ">", so an internal subset ("[ <!ENTITY ...> ]") never matches, and its classes are explicit ASCII ranges, so no other script's
 # digits or letters stand in for these. The older www.ncbi.nlm.nih.gov/corehtml location is accepted too.
 # Leaving the allowed declaration in place is safe: it names only an external DTD, which neither xml.etree nor expat
 # fetches (expat reads an external subset only through a handler that ElementTree does not install). It is never
@@ -35,7 +38,6 @@ _NCBI_DOCTYPE = re.compile(
     r'"-//NLM//DTD PubMedArticle, (?:0?[1-9]|[12][0-9]|3[01])(?:st|nd|rd|th) ' + _MONTH + r' [0-9]{4}//EN"[ \t\r\n]+'
     r'"(?:https://dtd\.nlm\.nih\.gov/ncbi/pubmed/out/pubmed_[0-9]{6}\.dtd'
     r'|https?://www\.ncbi\.nlm\.nih\.gov/corehtml/query/DTD/pubmed_[0-9]{6}\.dtd)"[ \t\r\n]*>',
-    re.ASCII,
 )
 
 

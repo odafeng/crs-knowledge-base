@@ -51,7 +51,7 @@ N0 架構審查同時確認三項關鍵風險：
 5. 台灣大腸直腸外科醫學會（`crs.org.tw`）
 6. ERAS Society / ESGE（補齊非腫瘤專科覆蓋）
 
-**Collector 安全與去重**：所有外部 URL（包含 ChatGPT 提供的候選）皆由後端 Collector 重新抓取原始頁面驗證，不採信外部摘要作為事實證據；強制實施 HTTPS-only、DNS 解析封鎖私網／loopback／link-local／cloud metadata IP（含每一跳 redirect 重驗）、大小與 timeout 上限、來源 allowlist。解析 XML 前先拒絕在根元素之前宣告 DTD 的內容（`newsroom/xml_guard.py`，#530），因為 feed 用不到 DTD，而 expat 擋不下放大倍率低於 100 倍的 entity 展開；讀 PubMed efetch 的 `scripts/fetch_pubmed.py` 與 `scripts/agent_tools.py` 共用同一個檢查，只放行 NCBI 自己的 DOCTYPE 宣告。事件去重採確定性順序（來源 ID → DOI/PMID/NCT + 事件類型與版本 → 標準化標題與時間窗），不得將同一試驗的招募、主要結果與更正合併成無版本歷史的單一事件。
+**Collector 安全與去重**：所有外部 URL（包含 ChatGPT 提供的候選）皆由後端 Collector 重新抓取原始頁面驗證，不採信外部摘要作為事實證據；強制實施 HTTPS-only、DNS 解析封鎖私網／loopback／link-local／cloud metadata IP（含每一跳 redirect 重驗）、大小與 timeout 上限、來源 allowlist。解析 XML 前先拒絕在根元素之前宣告 DTD 的內容（`newsroom/xml_guard.py`，#530），因為 feed 用不到 DTD，而 expat 擋不下放大倍率低於 100 倍的 entity 展開；讀 PubMed efetch 的 `scripts/fetch_pubmed.py` 與 `scripts/agent_tools.py` 共用同一個檢查，只放行 NCBI 自己的 DOCTYPE 宣告（固定格式，只有日期段可變）；任何位置的 `<!ENTITY` 一律拒絕，不在允許清單的 DTD 以固定訊息大聲失敗，不靜默略過。事件去重採確定性順序（來源 ID → DOI/PMID/NCT + 事件類型與版本 → 標準化標題與時間窗），不得將同一試驗的招募、主要結果與更正合併成無版本歷史的單一事件。
 
 ### 4. 撰稿、Event Verification Gate、風險分級與 Controlled Publisher
 
