@@ -21,7 +21,14 @@ from newsroom.sources import (
     parse_oncology_news_feed,
     parse_society_rss_or_html,
 )
-from newsroom.xml_guard import NCBI_DOCTYPE, REFUSED, UnsafeXMLError, reject_dtd, safe_fromstring
+from newsroom.xml_guard import (
+    NOT_ALLOWLISTED,
+    REFUSED,
+    UnsafeXMLError,
+    ncbi_doctype_end,
+    reject_dtd,
+    safe_fromstring,
+)
 
 import agent_tools
 import fetch_pubmed
@@ -143,8 +150,8 @@ def no_parse(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     return calls
 
 
-def _assert_refused(message: str) -> None:
-    assert message == REFUSED
+def _assert_refused(message: str, expected: str = REFUSED) -> None:
+    assert message == expected
     assert not [f for f in FRAGMENTS if f in message]
 
 
@@ -251,7 +258,7 @@ ATOM = (
     b"<entry><title>Colorectal guideline update</title>"
     b'<link href="https://fascrs.org/news/a"/><updated>2026-12-11T10:00:00Z</updated></entry></feed>'
 )
-CDATA_RSS = _rss(title='<![CDATA[<!DOCTYPE html><!ENTITY x "y">' + CRC_TITLE + "]]>")
+CDATA_RSS = _rss(title="<![CDATA[<!DOCTYPE html>" + CRC_TITLE + "]]>")
 BOM_COMMENT_RSS = b"\xef\xbb\xbf" + _rss("<!-- generated, see <!DOCTYPE rss> notes -->")
 
 
@@ -322,7 +329,7 @@ def test_efetch_readers_refuse_a_dtd_before_parsing(
     reader: str, kind: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
 ) -> None:
     fake, run = EFETCH_READERS[reader](monkeypatch, _malicious_efetch(kind))
-    _assert_refused(_refusal(reader, run))
+    _assert_refused(_refusal(reader, run), NOT_ALLOWLISTED)
     assert len(fake.urls) == 1
     assert "efetch" in fake.urls[0]
     assert no_parse == []
@@ -334,7 +341,7 @@ def test_efetch_readers_allow_only_ncbis_own_doctype(
     reader: str, decl: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
 ) -> None:
     _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body(decl))
-    _assert_refused(_refusal(reader, run))
+    _assert_refused(_refusal(reader, run), NOT_ALLOWLISTED)
     assert no_parse == []
 
 
@@ -376,7 +383,7 @@ def test_a_refused_efetch_stops_the_pubmed_scan_loudly(monkeypatch: pytest.Monke
     monkeypatch.setattr(fetch_pubmed, "fetch_with_retry", fake.raw)
     with pytest.raises(UnsafeXMLError) as exc:
         fetch_pubmed.fetch_pubmed(topic="mCRC-BRAF-V600E")
-    _assert_refused(str(exc.value))
+    _assert_refused(str(exc.value), NOT_ALLOWLISTED)
     assert len(fake.urls) == 1
 
 
@@ -408,9 +415,150 @@ def test_a_refused_journal_feed_is_skipped_with_a_warning(
     monkeypatch.setattr(fetch_pubmed, "fetch_with_retry", fetch)
     fetch_rss.fetch_rss()
     out = capsys.readouterr()
-    assert f"[WARN] Failed to query NEJM: {REFUSED}" in out.err
+    assert f"[WARN] Failed to query NEJM: {NOT_ALLOWLISTED}" in out.err
     assert not [f for f in FRAGMENTS if f in out.err + out.out]
     assert len(urls) == 2
+
+
+# --- Acceptance cases for the NCBI allowlist (#530) ---------------------------------------------------------------------
+
+
+def _ncbi_variant(
+    public_date: str = "1st January 2025", file_date: str = "250101", path: str = "/ncbi/pubmed/out/"
+) -> str:
+    return NCBI_DECL.replace("1st January 2025", public_date).replace(
+        "/ncbi/pubmed/out/pubmed_250101", f"{path}pubmed_{file_date}"
+    )
+
+
+OTHER_DATES = {
+    "later-release": _ncbi_variant("22nd November 2031", "311122"),
+    "two-digit-day": _ncbi_variant("2nd March 2026", "260302"),
+    "other-year-only": _ncbi_variant("1st January 2030", "300101"),
+}
+
+
+@pytest.mark.parametrize("decl", OTHER_DATES.values(), ids=OTHER_DATES.keys())
+@pytest.mark.parametrize("reader", EFETCH_READERS)
+def test_a_different_ncbi_dtd_date_is_accepted(reader: str, decl: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ncbi_doctype_end(decl, 0) == len(decl)
+    reject_dtd(_efetch_body(decl), allow_ncbi_dtd=True)
+    _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body(decl))
+    assert run()
+
+
+DIFFERENT_LOCATION = {
+    "other-host": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlm.nih.example"),
+    "host-suffix": NCBI_DECL.replace("dtd.nlm.nih.gov/", "dtd.nlm.nih.gov.evil.example/"),
+    "userinfo-host": NCBI_DECL.replace("https://dtd.nlm.nih.gov/", "https://dtd.nlm.nih.gov@evil.example/"),
+    "other-path": NCBI_DECL.replace("/ncbi/pubmed/out/", "/ncbi/pubmed/in/"),
+    "extra-path": NCBI_DECL.replace("/ncbi/pubmed/out/", "/x/ncbi/pubmed/out/"),
+    "other-scheme": NCBI_DECL.replace("https://", "ftp://"),
+    "file-scheme": NCBI_DECL.replace("https://dtd.nlm.nih.gov/ncbi/pubmed/out/", "file:///etc/"),
+    "other-extension": NCBI_DECL.replace(".dtd", ".ent"),
+    "other-public-prefix": NCBI_DECL.replace("-//NLM//DTD PubMedArticle", "-//NLM//DTD Evil"),
+}
+
+
+@pytest.mark.parametrize("decl", DIFFERENT_LOCATION.values(), ids=DIFFERENT_LOCATION.keys())
+@pytest.mark.parametrize("reader", EFETCH_READERS)
+def test_a_different_host_or_path_is_rejected(
+    reader: str, decl: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
+) -> None:
+    assert ncbi_doctype_end(decl, 0) is None
+    _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body(decl))
+    _assert_refused(_refusal(reader, run), NOT_ALLOWLISTED)
+    assert no_parse == []
+
+
+NON_DIGIT_DATES = {
+    "letter-in-file-date": _ncbi_variant(file_date="25O101"),
+    "short-file-date": _ncbi_variant(file_date="25101"),
+    "long-file-date": _ncbi_variant(file_date="2501011"),
+    "empty-file-date": _ncbi_variant(file_date=""),
+    "wildcard-file-date": _ncbi_variant(file_date="25.*01"),
+    "path-in-file-date": _ncbi_variant(file_date="25/../1"),
+    "fullwidth-digits": _ncbi_variant(file_date="２５０１０１"),
+    "letter-in-year": _ncbi_variant("1st January 20x5"),
+    "three-digit-year": _ncbi_variant("1st January 205"),
+    "not-a-month": _ncbi_variant("1st Januarx 2025"),
+    "day-with-letter": _ncbi_variant("1x1st January 2025"),
+    "arabic-indic-day": _ncbi_variant("٣rd January 2025"),
+}
+
+
+@pytest.mark.parametrize("decl", NON_DIGIT_DATES.values(), ids=NON_DIGIT_DATES.keys())
+@pytest.mark.parametrize("reader", EFETCH_READERS)
+def test_a_non_digit_in_the_date_segment_is_rejected(
+    reader: str, decl: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
+) -> None:
+    assert ncbi_doctype_end(decl, 0) is None
+    _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body(decl))
+    _assert_refused(_refusal(reader, run), NOT_ALLOWLISTED)
+    assert no_parse == []
+
+
+ENTITY_AFTER_THE_ROOT = {
+    "after-root": b'<r><a>x</a></r><!ENTITY x "y">',
+    "after-root-lower": b'<r/>\n<!entity x "y">',
+    "in-comment": b"<r><!-- <!ENTITY x 'y'> --></r>",
+    "in-cdata": b'<r><![CDATA[<!ENTITY x "y">]]></r>',
+    "in-pi": b'<r/><?pi <!ENTITY x "y">?>',
+    "after-an-ncbi-doctype": NCBI_DECL.encode() + b'<r/><!ENTITY x "y">',
+}
+
+
+@pytest.mark.parametrize("body", ENTITY_AFTER_THE_ROOT.values(), ids=ENTITY_AFTER_THE_ROOT.keys())
+@pytest.mark.parametrize("allow", [False, True])
+def test_an_entity_declaration_after_the_root_element_is_refused(body: bytes, allow: bool, no_parse: list[Any]) -> None:
+    with pytest.raises(UnsafeXMLError):
+        safe_fromstring(body, allow_ncbi_dtd=allow)
+    for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
+        with pytest.raises(UnsafeXMLError):
+            safe_fromstring(body.decode().encode(encoding), allow_ncbi_dtd=allow)
+    assert no_parse == []
+
+
+@pytest.mark.parametrize("parser", NEWSROOM_PARSERS)
+def test_newsroom_parser_refuses_an_entity_declaration_after_the_root(parser: str, no_parse: list[Any]) -> None:
+    body = _rss() + b'\n<!ENTITY x "y">'
+    with pytest.raises(UnsafeXMLError) as exc:
+        NEWSROOM_PARSERS[parser](body)
+    _assert_refused(str(exc.value))
+    assert no_parse == []
+
+
+@pytest.mark.parametrize("reader", EFETCH_READERS)
+def test_efetch_reader_refuses_an_entity_declaration_after_the_root(
+    reader: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
+) -> None:
+    _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body() + b'<!ENTITY x "y">')
+    _assert_refused(_refusal(reader, run))
+    assert no_parse == []
+
+
+def test_an_unknown_dtd_fails_the_pubmed_command_with_a_fixed_message() -> None:
+    """The scan is not skipped silently: the process exits non-zero and says only that the DTD is not allowed."""
+    body = _efetch_body(NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.evil.example"))
+    code = f"""
+import sys
+sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / "scripts")!r}]
+import fetch_pubmed
+fetch_pubmed.load_queries = lambda: {{"mCRC-BRAF-V600E": {{"pubmed_query": "q"}}}}
+fetch_pubmed.load_tracked_dois = lambda: {{}}
+fetch_pubmed.esearch = lambda *a, **k: ["12345678"]
+fetch_pubmed.fetch_with_retry = lambda url, **k: {body!r}
+fetch_pubmed.time.sleep = lambda s: None
+sys.argv = ["fetch_pubmed.py", "--topic", "mCRC-BRAF-V600E", "--dry-run"]
+fetch_pubmed.main()
+"""
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "PYTHONDONTWRITEBYTECODE")}
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert result.stderr.strip().splitlines()[-1] == f"newsroom.xml_guard.UnsafeXMLError: {NOT_ALLOWLISTED}"
+    assert not [f for f in ("evil", "Pubmed", "PubMedArticle") if f in result.stderr.splitlines()[-1]]
 
 
 # --- The guard itself --------------------------------------------------------------------------------------------------
@@ -463,8 +611,8 @@ def test_any_declaration_in_the_prolog_is_refused(prolog: str, decl: str, no_par
 @pytest.mark.parametrize(
     "body",
     [
-        b"<!-- mentions <!DOCTYPE html> and <!ENTITY x 'y'> --><r/>",
-        b'<r><d><![CDATA[<!DOCTYPE html><!ENTITY x "y">]]></d></r>',
+        b"<!-- mentions <!DOCTYPE html> --><r/>",
+        b"<r><d><![CDATA[<!DOCTYPE html>]]></d></r>",
         b"<r><d>&lt;!DOCTYPE html&gt;</d></r>",
         b"<r/><!-- <!DOCTYPE after the root --><?pi x?>",
         b'<?xml version="1.0"?><?pi <!DOCTYPE?><r/>',
@@ -506,7 +654,9 @@ def test_billion_laughs_is_refused_in_every_encoding(body: bytes, no_parse: list
     assert no_parse == []
 
 
-ORDINARY = '<rss version="2.0"><channel><item><title><![CDATA[<!DOCTYPE html><!ENTITY x "y">]]> colorectal</title></item></channel></rss>'
+ORDINARY = (
+    '<rss version="2.0"><channel><item><title><![CDATA[<!DOCTYPE html>]]> colorectal</title></item></channel></rss>'
+)
 ENCODED_ORDINARY = _encodings(ORDINARY) | _encodings("<!-- c -->\n" + ORDINARY, "comment-")
 
 
@@ -525,7 +675,7 @@ def test_ordinary_documents_parse_as_before_in_every_encoding(body: bytes) -> No
 def test_utf_8_and_utf_16_feeds_parse() -> None:
     """The encodings feeds actually use parse, not just fail alike."""
     for body in (ENCODED_ORDINARY["utf-8-bom"], ENCODED_ORDINARY["utf-16-bom"]):
-        assert safe_fromstring(body).findtext(".//title") == '<!DOCTYPE html><!ENTITY x "y"> colorectal'
+        assert safe_fromstring(body).findtext(".//title") == "<!DOCTYPE html> colorectal"
 
 
 @pytest.mark.parametrize(
@@ -582,10 +732,10 @@ def test_str_input_parses_like_et() -> None:
 
 
 def test_ncbi_doctype_matches_the_whole_declaration_only() -> None:
-    assert NCBI_DOCTYPE.fullmatch(NCBI_DECL)
+    assert ncbi_doctype_end(NCBI_DECL, 0) == len(NCBI_DECL)
     for name, decl in PUBMED_REFUSED.items():
         if name not in ("declaration-after-doctype", "doctype-twice"):
-            assert not NCBI_DOCTYPE.fullmatch(decl), name
+            assert ncbi_doctype_end(decl, 0) != len(decl), name
     reject_dtd(_efetch_body(), allow_ncbi_dtd=True)
     with pytest.raises(UnsafeXMLError):
         reject_dtd(_efetch_body())

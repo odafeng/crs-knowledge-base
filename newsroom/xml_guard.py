@@ -16,20 +16,36 @@ import re
 import xml.etree.ElementTree as ET
 
 REFUSED = "XML refused: it declares a DTD"
+NOT_ALLOWLISTED = "XML refused: the DTD is not on the NCBI allowlist"
 
 # PubMed's efetch opens with this declaration, e.g.
 #   <!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN"
 #     "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
-# Only the date and the file's YYMMDD may vary; the older www.ncbi.nlm.nih.gov/corehtml location is accepted too.
-# The pattern ends at the closing ">", so an internal subset ("[ <!ENTITY ...> ]") never matches. Leaving the
-# allowed declaration in place is safe: it names only an external DTD, which neither xml.etree nor expat fetches
-# (expat reads an external subset only through a handler that ElementTree does not install), so it defines nothing.
-NCBI_DOCTYPE = re.compile(
+# NCBI renames the DTD with its release date, so the format is fixed and only the dates vary: a fixed public-ID
+# prefix, a fixed host and path, then digits of a fixed length (YYMMDD in the file name, a four-digit year, a day of
+# one or two digits and an English month name in the public ID). The pattern is anchored at the "<!DOCTYPE" and at the
+# closing ">", so an internal subset ("[ <!ENTITY ...> ]") never matches, and it is ASCII only: no other script's
+# digits or letters stand in for these. The older www.ncbi.nlm.nih.gov/corehtml location is accepted too.
+# Leaving the allowed declaration in place is safe: it names only an external DTD, which neither xml.etree nor expat
+# fetches (expat reads an external subset only through a handler that ElementTree does not install). It is never
+# stripped or rewritten, so nothing a regex drops can hide a declaration.
+_MONTH = "(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+_NCBI_DOCTYPE = re.compile(
     r"<!DOCTYPE[ \t\r\n]+(?:PubmedArticleSet|PubmedBookArticleSet)[ \t\r\n]+PUBLIC[ \t\r\n]+"
-    r'"-//NLM//DTD PubMedArticle, \d{1,2}(?:st|nd|rd|th) [A-Z][a-z]+ \d{4}//EN"[ \t\r\n]+'
-    r'"(?:https://dtd\.nlm\.nih\.gov/ncbi/pubmed/out/pubmed_\d{6}\.dtd'
-    r'|https?://www\.ncbi\.nlm\.nih\.gov/corehtml/query/DTD/pubmed_\d{6}\.dtd)"[ \t\r\n]*>'
+    r'"-//NLM//DTD PubMedArticle, (?:0?[1-9]|[12][0-9]|3[01])(?:st|nd|rd|th) ' + _MONTH + r' [0-9]{4}//EN"[ \t\r\n]+'
+    r'"(?:https://dtd\.nlm\.nih\.gov/ncbi/pubmed/out/pubmed_[0-9]{6}\.dtd'
+    r'|https?://www\.ncbi\.nlm\.nih\.gov/corehtml/query/DTD/pubmed_[0-9]{6}\.dtd)"[ \t\r\n]*>',
+    re.ASCII,
 )
+
+
+def ncbi_doctype_end(text: str, pos: int) -> int | None:
+    """Where PubMed's own DOCTYPE, starting at text[pos], ends, or None when what is there is not on the allowlist.
+
+    The one place that decides what the efetch readers allow: swap it to change the allowlist."""
+    match = _NCBI_DOCTYPE.match(text, pos)
+    return match.end() if match else None
+
 
 _XML_SPACE = " \t\r\n"
 _DECLARATION_BYTES = (b"<!doctype", b"<!entity")
@@ -38,8 +54,8 @@ _DECLARATION_BYTES = (b"<!doctype", b"<!entity")
 class UnsafeXMLError(ValueError):
     """The body declares a DTD. The message is fixed and repeats nothing from the body."""
 
-    def __init__(self) -> None:
-        super().__init__(REFUSED)
+    def __init__(self, message: str = REFUSED) -> None:
+        super().__init__(message)
 
 
 def _encoding(data: bytes) -> tuple[str, int] | None:
@@ -67,8 +83,10 @@ def _encoding(data: bytes) -> tuple[str, int] | None:
     return ("latin-1", 0) if first == b"<" else None
 
 
-def _declares_dtd(text: str, *, allow_ncbi_dtd: bool) -> bool:
-    """Walk the prolog: white space, the XML declaration and other processing instructions, and comments.
+def _declares_dtd(text: str, *, allow_ncbi_dtd: bool) -> str | None:
+    """The error message for a DTD declared in the prolog, or None when there is none.
+
+    Walk the prolog: white space, the XML declaration and other processing instructions, and comments.
 
     Any other markup that opens with "<!" (DOCTYPE, ENTITY, ELEMENT, ATTLIST, in any letter case) declares a DTD,
     except PubMed's own DOCTYPE when it is allowed, once. The walk stops at the root element, or at anything it does
@@ -82,27 +100,29 @@ def _declares_dtd(text: str, *, allow_ncbi_dtd: bool) -> bool:
         if text.startswith("<?", i):
             end = text.find("?>", i + 2)
             if end < 0:
-                return False
+                return None
             i = end + 2
         elif text.startswith("<!--", i):
             end = text.find("-->", i + 4)
             if end < 0:
-                return False
+                return None
             i = end + 3
         elif text.startswith("<!", i):
-            match = NCBI_DOCTYPE.match(text, i) if allow_ncbi_dtd and not doctype_seen else None
-            if match is None:
-                return True
+            if not allow_ncbi_dtd:
+                return REFUSED
+            end = None if doctype_seen else ncbi_doctype_end(text, i)
+            if end is None:
+                return NOT_ALLOWLISTED
             doctype_seen = True
-            i = match.end()
+            i = end
         else:
-            return False
+            return None
 
 
 def reject_dtd(data: bytes | str, *, allow_ncbi_dtd: bool = False) -> None:
     """Raise UnsafeXMLError when the body declares a DTD; return quietly otherwise, garbage included.
 
-    allow_ncbi_dtd lets PubMed's efetch DOCTYPE (NCBI_DOCTYPE) through and nothing else. A body whose encoding cannot
+    allow_ncbi_dtd lets PubMed's efetch DOCTYPE (ncbi_doctype_end) through and nothing else. A body whose encoding cannot
     be told, or that does not decode, is refused when its bytes name "<!DOCTYPE" or "<!ENTITY" anywhere, NUL bytes
     removed or not; anything else is left to the parser, which reports the bad encoding itself."""
     if isinstance(data, str):
@@ -119,8 +139,11 @@ def reject_dtd(data: bytes | str, *, allow_ncbi_dtd: bool = False) -> None:
             if any(marker in body for marker in _DECLARATION_BYTES for body in (lowered, squeezed)):
                 raise UnsafeXMLError
             return
-    if _declares_dtd(text, allow_ncbi_dtd=allow_ncbi_dtd):
-        raise UnsafeXMLError
+    message = _declares_dtd(text, allow_ncbi_dtd=allow_ncbi_dtd)
+    if message is None and "<!entity" in text.lower():
+        message = REFUSED  # an entity declaration anywhere in the body, whatever surrounds it, is refused
+    if message is not None:
+        raise UnsafeXMLError(message)
 
 
 def safe_fromstring(data: bytes | str, *, allow_ncbi_dtd: bool = False) -> ET.Element:

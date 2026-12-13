@@ -382,3 +382,12 @@ def test_the_hold_reason_column_takes_reason_codes_only() -> None:
                 "update app.news_events set hold_reason = %s where id = %s",
                 ("duplicate_story_key: event dedupe-code-1", "dedupe-code-1"),
             )
+
+
+def test_the_adr_keeps_rows_stored_before_the_change_as_they_are() -> None:
+    """Quincy's I-1 from the #529 review: ADR-0049 must keep saying the rejections of earlier rows are not rewritten."""
+    adr = (
+        Path(__file__).resolve().parent.parent / "docs/adr/0049-newsroom-pre-publish-duplicate-check-and-soft-hide.md"
+    ).read_text(encoding="utf-8")
+    text = " ".join(adr.split())
+    assert "Rows stored before the change are left as they are." in text
