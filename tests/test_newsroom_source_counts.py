@@ -5,6 +5,7 @@ fake connection only: no network, no database."""
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -444,3 +445,15 @@ def test_the_summary_carries_no_title_url_or_error_text_beside_raw() -> None:
     for counts in summary["sources"].values():
         assert set(counts) == OLD_SOURCE_KEYS | {"raw"}
         assert all(isinstance(v, int) for v in counts.values())
+
+
+def test_the_adr_notes_the_html_raw_count_and_the_missing_raw_key_of_older_rows() -> None:
+    """Quincy's L-1 and L-2 from the #527 review, recorded on #523: the ADR must keep both caveats (#523)."""
+    adr = (
+        Path(__file__).resolve().parent.parent / "docs/adr/0048-newsroom-run-counts-and-staleness-alerts.md"
+    ).read_text(encoding="utf-8")
+    text = " ".join(adr.split())
+    assert "The raw count of an HTML source (ascrs-escp, eras-esge) is the number of anchors on the page" in text
+    assert "cannot be compared across sources and must not be used on its own as an alert threshold" in text
+    assert "Summary rows written before #452 have no `raw` key, which reads as 0 today" in text
+    assert "must return NULL when the key is missing, kept apart from 0" in text
