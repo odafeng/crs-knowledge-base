@@ -2,6 +2,8 @@
 
 import copy
 import json
+import sys
+from types import SimpleNamespace
 from typing import Any
 
 import import_content
@@ -149,6 +151,8 @@ def test_is_newsworthy_and_select_candidates() -> None:
     assert news_writer.is_newsworthy({"studyType": "Phase 3 RCT"}, score=3)
     assert news_writer.is_newsworthy({"studyType": "Phase 2 single-arm"}, score=3)
     assert news_writer.is_newsworthy({"studyType": "Pooled analysis of RCTs"}, score=3)
+    # A pooled analysis without "RCT" in its type, so only the Pooled analysis marker can admit it (#517 L-1).
+    assert news_writer.is_newsworthy({"studyType": "Pooled analysis"}, score=3)
     assert news_writer.is_newsworthy({"studyType": "Guideline"}, score=3)
     # ... but score-3 meta-analyses, cohorts and early-phase studies do not.
     assert not news_writer.is_newsworthy({"studyType": "Meta-analysis"}, score=3)
@@ -156,6 +160,8 @@ def test_is_newsworthy_and_select_candidates() -> None:
     assert not news_writer.is_newsworthy({"studyType": "Phase 1-2"}, score=3)
     # Below 3 nothing gets a story, whatever the design.
     assert not news_writer.is_newsworthy({"studyType": "Phase 3 RCT"}, score=2)
+    # Without a score only a major design counts, so a cohort gets nothing.
+    assert not news_writer.is_newsworthy({"studyType": "Prospective cohort"}, score=None)
     # Capped at MAX_STORIES_PER_RUN (2), score 5 Phase 3 first, then score 5 cohort
     assert news_writer.select_candidates(published) == ["phase3-2026", "cohort-breakthrough"]
 
@@ -274,3 +280,103 @@ def test_write_news_for_new_is_non_fatal_and_filters_candidates(monkeypatch: pyt
         [{"kb_id": "rct-2", "ai_score": 5, "ai_suggested_js": {"studyType": "Phase 3 RCT"}}],
         today="2026-11-24",
     )
+
+
+class _FakeAnthropic:
+    """Stands in for the Anthropic client: returns one canned structured-output response, never calls the API."""
+
+    def __init__(self, raw: dict[str, Any]) -> None:
+        response = SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text=json.dumps(raw))])
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=lambda **_kw: response))
+
+
+def test_drafted_story_is_marked_auto_not_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(news_writer, "USAGE", SimpleNamespace(record=lambda *_a: None))
+    story = _story()
+    raw = {k: story[k] for k in ("headline", "dek", "key", "figures", "figureNote", "body")}
+    drafted, found = news_writer.draft(_FakeAnthropic(raw), PAPER, "bw-nejm-2025", "2026-11-24")  # type: ignore[arg-type]
+    assert found == []
+    # Auto-published stories are unreviewed (ADR-0033); only an admin marks one "accepted" (#517 L-2).
+    assert drafted["review"] == {"status": "auto", "publishedAt": "2026-11-24"}
+
+
+def _forbid(*_a: Any, **_kw: Any) -> Any:
+    pytest.fail("must not be called")
+
+
+@pytest.mark.parametrize(
+    ("only", "fragment"),
+    [
+        ([], "--only needs at least one paper id (an empty --only would scan every paper)"),
+        ([""], "--only got a blank paper id"),
+        (["  "], "--only got a blank paper id"),
+        (["p1", ""], "--only got a blank paper id"),
+    ],
+)
+def test_main_refuses_empty_or_blank_only_before_other_checks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], only: list[str], fragment: str
+) -> None:
+    # No database URL and no API key: the --only error must still be the one reported (#517 L-3).
+    monkeypatch.setattr(news_writer, "run", _forbid)
+    monkeypatch.setattr(news_writer, "ANTHROPIC_API_KEY", "")
+    monkeypatch.delenv(news_writer.DATABASE_ENV, raising=False)
+    with pytest.raises(SystemExit) as exc:
+        news_writer.main(["--only", *only])
+    assert exc.value.code == 2
+    assert fragment in capsys.readouterr().err
+
+
+def test_main_passes_only_ids_or_none_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str] | None] = []
+
+    def fake_run(_url: str, only: list[str] | None = None, **_kw: Any) -> dict[str, Any]:
+        calls.append(only)
+        return {"written": [], "skipped": {}}
+
+    monkeypatch.setattr(news_writer, "run", fake_run)
+    monkeypatch.setattr(news_writer, "ANTHROPIC_API_KEY", "fake-key")
+    assert news_writer.main(["--only", "p1", "p2", "--database-url", "x"]) == 0
+    assert news_writer.main(["--database-url", "x"]) == 0
+    assert calls == [["p1", "p2"], None]
+
+
+def test_run_refuses_empty_only_before_touching_db_or_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=_forbid))
+    monkeypatch.setattr(news_writer, "Anthropic", _forbid)
+    with pytest.raises(ValueError, match="only"):
+        news_writer.run("postgresql://unused", only=[])
+
+
+class _FakeConn:
+    def __enter__(self) -> "_FakeConn":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def execute(self, _sql: str) -> SimpleNamespace:
+        return SimpleNamespace(fetchone=lambda: ("postgres",))
+
+
+def test_run_with_only_writes_named_paper_even_if_not_newsworthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    drafted: list[str] = []
+    saved: list[str] = []
+
+    def fake_draft(_client: Any, paper: dict[str, Any], sid: str, _today: str) -> tuple[dict[str, Any], list[str]]:
+        drafted.append(paper["id"])
+        return _story(id=sid, paperId=paper["id"]), []
+
+    papers = [
+        {"id": "cohort-1", "studyType": "Retrospective cohort"},
+        {"id": "rct-1", "studyType": "Phase 3 RCT"},
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *_a, **_kw: _FakeConn()))
+    monkeypatch.setattr(news_writer, "Anthropic", lambda **_kw: object())
+    monkeypatch.setattr(news_writer, "_load_db_state", lambda _conn: (papers, set(), {}))
+    monkeypatch.setattr(news_writer, "draft", fake_draft)
+    monkeypatch.setattr(news_writer, "save", lambda story, _conn, **_kw: saved.append(story["paperId"]))
+
+    # An operator naming a paper skips the newsworthiness check (ADR-0058); other papers are untouched.
+    report = news_writer.run("postgresql://unused", only=["cohort-1"], today="2026-12-13")
+    assert drafted == saved == ["cohort-1"]
+    assert report["written"] == [{"id": "cohort-1", "paperId": "cohort-1"}]
