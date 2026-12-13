@@ -5,7 +5,7 @@ import json
 import sys
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
+from pathlib import Path
 
 from config import (
     NCBI_API_KEY,
@@ -21,6 +21,13 @@ from config import (
     is_conference_season as _is_conference_season,
 )
 from net import fetch_with_retry
+
+# The DTD guard (#530) lives in newsroom/, at the repository root, as publish.py's newsroom import does.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from newsroom.xml_guard import safe_fromstring  # noqa: E402
 
 # NCBI E-utilities intermittently answers 400 to valid requests under load.
 _NCBI_RETRY_STATUSES = (400, 429)
@@ -60,7 +67,7 @@ def efetch(pmids):
         params["api_key"] = NCBI_API_KEY
     url = f"{PUBMED_FETCH_URL}?{urllib.parse.urlencode(params)}"
     xml_data = fetch_with_retry(url, timeout=30, retry_statuses=_NCBI_RETRY_STATUSES)
-    root = ET.fromstring(xml_data)
+    root = safe_fromstring(xml_data, allow_ncbi_dtd=True)
     articles = []
     for article in root.findall(".//PubmedArticle"):
         articles.append(_parse_article(article))

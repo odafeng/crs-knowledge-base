@@ -9,15 +9,24 @@ Each agent can autonomously decide to:
 
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 from config import NCBI_API_KEY, PUBMED_FETCH_URL, PUBMED_SEARCH_URL, RELEVANCE_THRESHOLD, load_tracked_dois
 from fetch_pubmed import article_title
 from net import fetch_json, fetch_with_retry
+
+# The DTD guard (#530) lives in newsroom/, at the repository root, as publish.py's newsroom import does.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from newsroom.xml_guard import UnsafeXMLError, safe_fromstring  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Tool definitions (JSON schema for Claude API)
@@ -151,8 +160,8 @@ def execute_tool(tool_name: str, tool_input: dict) -> str:
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as e:
         # Network errors — agent can decide to retry or use a different tool
         return json.dumps({"error": f"Network error in {tool_name}: {e}"})
-    except (json.JSONDecodeError, ET.ParseError) as e:
-        # Parse errors — data was fetched but malformed
+    except (json.JSONDecodeError, ET.ParseError, UnsafeXMLError) as e:
+        # Parse errors — data was fetched but malformed, or declared a DTD (#530; the message is fixed, no body)
         return json.dumps({"error": f"Parse error in {tool_name}: {e}"})
 
 
@@ -184,7 +193,7 @@ def _tool_search_pubmed(input_data):
     fetch_url = f"{PUBMED_FETCH_URL}?{urllib.parse.urlencode(fetch_params)}"
     xml_data = fetch_with_retry(fetch_url)
 
-    root = ET.fromstring(xml_data)
+    root = safe_fromstring(xml_data, allow_ncbi_dtd=True)
     results = []
     for article in root.findall(".//PubmedArticle"):
         results.append(_parse_article_brief(article))
@@ -201,7 +210,7 @@ def _tool_fetch_paper_details(input_data):
     url = f"{PUBMED_FETCH_URL}?{urllib.parse.urlencode(params)}"
     xml_data = fetch_with_retry(url)
 
-    root = ET.fromstring(xml_data)
+    root = safe_fromstring(xml_data, allow_ncbi_dtd=True)
     article = root.find(".//PubmedArticle")
     if not article:
         return json.dumps({"error": f"PMID {pmid} not found"})
