@@ -30,7 +30,6 @@ import socket
 import ssl
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,6 +37,8 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html import escape, unescape
 from typing import Any
+
+from newsroom.xml_guard import safe_fromstring
 
 logger = logging.getLogger(__name__)
 
@@ -624,7 +625,7 @@ def _https_fda_link(link: str) -> str | None:
 
 def parse_fda_oncology_feed(xml_bytes: bytes, *, tally: Tally | None = None) -> list[CandidateEvent]:
     """Parse FDA Drug/Oncology RSS feed, keeping strictly colorectal/rectal/anal cancer approvals."""
-    root = ET.fromstring(xml_bytes)
+    root = safe_fromstring(xml_bytes)
     items = root.findall(".//item")
     if tally is not None:
         tally["raw"] = len(items)
@@ -840,7 +841,7 @@ def parse_society_rss_or_html(
     events: list[CandidateEvent] = []
 
     if text.startswith("<?xml") or "<rss" in text[:400].lower() or "<feed" in text[:400].lower():
-        root = ET.fromstring(body)
+        root = safe_fromstring(body)
         items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
         if tally is not None:
             tally["raw"] = len(items)
@@ -1040,7 +1041,7 @@ def parse_oncology_news_feed(
 
     Both report what someone else announced, so every item starts at the press_release evidence ceiling and the
     event gate re-checks the draft against the article it re-fetches."""
-    root = ET.fromstring(xml_bytes)
+    root = safe_fromstring(xml_bytes)
     items = root.findall(".//item")
     if tally is not None:
         tally["raw"] = len(items)
