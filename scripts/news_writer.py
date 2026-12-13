@@ -1,6 +1,9 @@
 """Automatic plain-language news stories for new Paper Watch papers (K2 #252).
 
-python scripts/news_writer.py [--database-url URL] [--only ID ...] [--dry-run] [--redo]
+python scripts/news_writer.py [--database-url URL] [--only ID [ID ...]] [--dry-run] [--redo]
+
+Without --only it scans every paper and writes stories for the newsworthy ones. --only needs at least one paper id
+and skips the newsworthiness check for those ids; an empty --only is an error, never a scan of every paper (#517).
 
 After Paper Watch auto-publishes high-impact papers, this generates structured Traditional Chinese news stories
 (matching contracts/openapi.yaml `News`), verifies every number against the source paper entry via `newsroom/gate.py`
@@ -638,6 +641,8 @@ def run(
     today: str | None = None,
 ) -> dict[str, Any]:
     """Generate and save news stories for eligible papers; returns a structured report."""
+    if only is not None and not only:
+        raise ValueError("only=[] targets no paper; pass None to scan every paper")
     import psycopg
 
     today_str = today or date.today().isoformat()
@@ -693,15 +698,20 @@ def write_news_for_new(published: list[dict[str, Any]], today: str | None = None
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--database-url", default=os.environ.get(DATABASE_ENV))
-    parser.add_argument("--only", nargs="*", help="paper IDs to turn into news stories")
+    parser.add_argument("--only", nargs="*", help="paper IDs to turn into news stories (at least one)")
     parser.add_argument("--dry-run", action="store_true", help="print drafted stories without writing")
     parser.add_argument("--redo", action="store_true", help="replace existing news stories for targeted papers")
     args = parser.parse_args(argv)
+    if args.only is not None:
+        if not args.only:
+            parser.error("--only needs at least one paper id (an empty --only would scan every paper)")
+        if any(not paper_id.strip() for paper_id in args.only):
+            parser.error(f"--only got a blank paper id: {args.only!r}")
     if not args.database_url:
         parser.error(f"--database-url (or {DATABASE_ENV}) is required")
     if not ANTHROPIC_API_KEY:
         parser.error("ANTHROPIC_API_KEY is required")
-    report = run(args.database_url, args.only or None, dry_run=args.dry_run, redo=args.redo)
+    report = run(args.database_url, args.only, dry_run=args.dry_run, redo=args.redo)
     print(json.dumps({"job": "news-writer", **report}, ensure_ascii=False))
     return 0
 
