@@ -49,6 +49,8 @@ type Admin = Annotated[User, Depends(require_admin)]
 
 WINDOW = timedelta(hours=24)
 HELD_ROUTES = frozenset({"classification_hold", "gate_hold"})
+# Every gate_route app.news_candidates allows; the gate-failure mail counts each, after held and rejected (#483).
+GATE_ROUTES = ("editorial_reject", "classification_hold", "gate_hold", "gate_reject")
 ADMIN_PATH = "/admin/newsroom/"
 # The table also stores the reviewer 401 mail (reviewer_alerts.py) and the source health mail (source_health.py),
 # which this job neither evaluates nor retries.
@@ -132,10 +134,12 @@ def evaluate(
     rejected: int,
     now: datetime,
     last_auto_publish: bool = True,
+    routes: dict[str, int] | None = None,
 ) -> list[Alert]:
     """The alerts that hold at `now`. `runs` are the summary rows of the last 48 hours, oldest first, so the run just
     before the 24-hour window can still pair with the first one inside it for budget_stopped_twice.
-    `last_auto_publish` is the flag of the newest summary row of any age; it decides when no run is that recent."""
+    `last_auto_publish` is the flag of the newest summary row of any age; it decides when no run is that recent.
+    `routes` counts the held and rejected candidates by gate_route; given, gate_failures lists each of GATE_ROUTES."""
     since = now - WINDOW
     recent = [r for r in runs if r.started_at > since]
     alerts: list[Alert] = []
@@ -203,7 +207,10 @@ def evaluate(
         )
 
     if held or rejected:
-        alerts.append(Alert("gate_failures", {"held": held, "rejected": rejected}))
+        numbers = {"held": held, "rejected": rejected}
+        if routes is not None:
+            numbers |= {route: routes.get(route, 0) for route in GATE_ROUTES}
+        alerts.append(Alert("gate_failures", numbers))
     return alerts
 
 
@@ -265,7 +272,11 @@ def send_newsroom_alerts(
             gate_since = (last_gate or {}).get("at") or now - WINDOW
             gate = cur.execute(
                 "select count(*) filter (where gate_route = any(%s)) as held,"
-                " count(*) filter (where not gate_route = any(%s)) as rejected"
+                " count(*) filter (where not gate_route = any(%s)) as rejected,"
+                " count(*) filter (where gate_route = 'editorial_reject') as editorial_reject,"
+                " count(*) filter (where gate_route = 'classification_hold') as classification_hold,"
+                " count(*) filter (where gate_route = 'gate_hold') as gate_hold,"
+                " count(*) filter (where gate_route = 'gate_reject') as gate_reject"
                 " from app.admin_news_gate_queue where updated_at > %s and updated_at <= %s",
                 (list(HELD_ROUTES), list(HELD_ROUTES), gate_since, cutoff["at"]),
             ).fetchone()
@@ -280,6 +291,7 @@ def send_newsroom_alerts(
                 rejected=int(gate["rejected"]) if gate else 0,
                 now=now,
                 last_auto_publish=latest["auto_publish"],
+                routes={route: int(gate[route]) for route in GATE_ROUTES} if gate else None,
             )
             ids = [a.id for a in alerts]
             today = {

@@ -200,6 +200,49 @@ def test_the_gate_failure_mail_also_names_the_admin_page() -> None:
     assert "&lt;" not in mail["html"] and mail["html"].startswith("<pre>")
 
 
+ROUTES = {"editorial_reject": 1, "classification_hold": 2, "gate_hold": 3, "gate_reject": 4}
+
+
+def test_gate_failures_count_each_gate_route_after_held_and_rejected() -> None:
+    (alert,) = evaluate(healthy_day(), events_published=1, held=5, rejected=5, now=NOW, routes=dict(ROUTES))
+    assert alert == Alert("gate_failures", {"held": 5, "rejected": 5, **ROUTES})
+    assert list(alert.numbers) == ["held", "rejected", "editorial_reject", "classification_hold", "gate_hold",
+                                   "gate_reject"]  # fmt: skip
+    route_counts = [alert.numbers[r] for r in ROUTES]
+    assert sum(route_counts) == alert.numbers["held"] + alert.numbers["rejected"]
+
+
+def test_a_route_the_query_did_not_return_is_listed_as_0_and_no_other_key_is_added() -> None:
+    routes = {"gate_hold": 1, "title": 7}
+    (alert,) = evaluate(healthy_day(), events_published=1, held=1, rejected=0, now=NOW, routes=routes)
+    assert alert.numbers == {"held": 1, "rejected": 0, "editorial_reject": 0, "classification_hold": 0,
+                             "gate_hold": 1, "gate_reject": 0}  # fmt: skip
+
+
+def test_route_counts_alone_raise_no_gate_failures() -> None:
+    assert evaluate(healthy_day(), events_published=1, held=0, rejected=0, now=NOW, routes=dict(ROUTES)) == []
+
+
+def test_the_gate_failure_mail_lists_the_route_counts_and_no_title_url_or_reason() -> None:
+    (alert,) = evaluate(healthy_day(), events_published=1, held=5, rejected=5, now=NOW, routes=dict(ROUTES))
+    mail = render_alert(alert, ["a@example.test"], "https://guthub.tw/")
+    lines = mail["text"].splitlines()
+    assert lines[:7] == [
+        "alert: gate_failures",
+        "held: 5",
+        "rejected: 5",
+        "editorial_reject: 1",
+        "classification_hold: 2",
+        "gate_hold: 3",
+        "gate_reject: 4",
+    ]
+    assert lines[7:] == ["", "https://guthub.tw/admin/newsroom/"]
+    for line in lines[1:7]:
+        assert re.fullmatch(r"[a-z_]+: \d+", line)
+    assert mail["text"].count("http") == 1  # the admin page only
+    assert f"<pre>{mail['text']}</pre>" == mail["html"]
+
+
 def test_an_unreachable_database_is_reported_by_type_and_never_raises(caplog: pytest.LogCaptureFixture) -> None:
     secret = "postgresql://user:s3cret-password@127.0.0.1:1/none?connect_timeout=1"
     with caplog.at_level(logging.WARNING):
