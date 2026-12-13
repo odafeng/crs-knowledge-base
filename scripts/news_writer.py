@@ -4,6 +4,9 @@ python scripts/news_writer.py [--database-url URL] [--only ID [ID ...]] [--dry-r
 
 Without --only it scans every paper and writes stories for the newsworthy ones. --only needs at least one paper id
 and skips the newsworthiness check for those ids; an empty --only is an error, never a scan of every paper (#517).
+Withdrawn and backfill papers are never loaded, so an --only id naming one (or a missing id, or one with stray spaces)
+is listed in the report's "unprocessed" key and warned about on stderr; the exit code stays 0 (#521).
+--dry-run writes nothing but still reads the database and calls the LLM, so a backfill dry run names its ids explicitly.
 
 After Paper Watch auto-publishes high-impact papers, this generates structured Traditional Chinese news stories
 (matching contracts/openapi.yaml `News`), verifies every number against the source paper entry via `newsroom/gate.py`
@@ -675,6 +678,20 @@ def run(
             taken_ids.add(sid)
             existing_by_paper[paper_id] = sid
             report["written"].append({"id": sid, "paperId": paper_id})
+    if only is not None:
+        # An --only id naming no loaded paper (missing, withdrawn, backfill, stray spaces) is listed, not silent (#521).
+        handled = {w["paperId"] for w in report["written"]} | set(report["skipped"])
+        report["unprocessed"] = [paper_id for paper_id in dict.fromkeys(only) if paper_id not in handled]
+        if report["unprocessed"]:
+            loaded = {p["id"] for p in papers}
+            spaced = [pid for pid in report["unprocessed"] if pid != pid.strip() and pid.strip() in loaded]
+            message = (
+                "news_writer: --only ids not processed (missing, withdrawn, backfill, or not exactly equal to a paper"
+                f" id): {', '.join(map(repr, report['unprocessed']))}"
+            )
+            if spaced:
+                message += f"; has leading/trailing whitespace: {', '.join(map(repr, spaced))}"
+            print(message, file=sys.stderr)
     return report | {"at": datetime.now(UTC).isoformat(timespec="seconds"), "dryRun": dry_run}
 
 
