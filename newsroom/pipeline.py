@@ -196,8 +196,13 @@ def drop_old_candidates(
     return kept, skipped
 
 
-def _source_stats(ok: bool = True, items: int = 0) -> dict[str, Any]:
-    return {"ok": ok, "items": items, "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "future": 0}
+def _source_stats(ok: bool = True, items: int = 0, raw: int = 0) -> dict[str, Any]:
+    """`items` is what the source's parser kept after its filters; `raw` what the response held before them (#452),
+    never below `items`, so a collector that does not count raw items reports its kept ones."""
+    return {
+        "ok": ok, "items": items, "raw": max(raw, items),
+        "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "future": 0,
+    }  # fmt: skip
 
 
 def collect_direct(
@@ -232,7 +237,9 @@ def collect_direct(
     }
     existing = load_existing_stories(conn, today)
     events = merge_story_events(events)
-    per_source: dict[str, dict[str, Any]] = {h.source_id: _source_stats(h.ok, h.items_collected) for h in health}
+    per_source: dict[str, dict[str, Any]] = {
+        h.source_id: _source_stats(h.ok, h.items_collected, h.items_raw) for h in health
+    }
     for sid, counts in skipped.items():
         per_source.setdefault(sid, _source_stats()).update(counts)
     for h in health:
@@ -752,13 +759,17 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
     """The run's one log line and its app.news_runs 'summary' row (ADR-0048).
 
     Counts, statuses and source ids only: no title, URL, issue body, author, address or error text, so the line can
-    go to the log and the row can be read by the API for the staleness alerts."""
+    go to the log and the row can be read by the API for the staleness alerts.
+
+    Per source, `raw` is the items the fetched response held before any keyword, stage or host filter and `parsed` the
+    ones the parser kept (#452): raw > 0 with parsed 0 means everything was filtered out, raw 0 an empty response."""
     intake_out = _dict(out.get("intake"))
     direct = _dict(out.get("direct"))
     draft = _dict(out.get("draft"))
     sources = {
         str(sid): {
             "fetched": 1 if s.get("ok") else 0,
+            "raw": _count(s.get("raw")),
             "parsed": _count(s.get("items")),
             "new": _count(s.get("new")),
             "baseline": _count(s.get("baseline")),
