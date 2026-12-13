@@ -2,7 +2,12 @@
 
 import copy
 import json
+import os
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -380,3 +385,293 @@ def test_run_with_only_writes_named_paper_even_if_not_newsworthy(monkeypatch: py
     report = news_writer.run("postgresql://unused", only=["cohort-1"], today="2026-12-13")
     assert drafted == saved == ["cohort-1"]
     assert report["written"] == [{"id": "cohort-1", "paperId": "cohort-1"}]
+
+
+# --- run() over a fake database (#521) --------------------------------------------------------------------------------
+
+DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
+needs_db = pytest.mark.skipif(not DB_URL and os.environ.get("GUTHUB_REQUIRE_DB") != "1", reason="no test database")
+
+
+def _db_row(paper_id: str, study_type: str = "Phase 3 RCT", *, withdrawn: bool = False, backfill: bool = False):
+    """An app.papers row with PAPER's numbers, so the real draft and number gate accept the canned story."""
+    return {
+        "id": paper_id,
+        "regimen": PAPER["regimen"],
+        "study_type": study_type,
+        "n": PAPER["n"],
+        "endpoint": PAPER["endpoint"],
+        "result": PAPER["result"],
+        "bottom_line": PAPER["bottomLine"],
+        "journal": PAPER["journal"],
+        "year": PAPER["year"],
+        "summary": None,
+        # Columns export_kb also reads; _load_db_state's own select does not ask for them.
+        "topic_key": import_content.TOPICS[0].key,
+        "doi": None,
+        "source": "abstract",
+        "reviewed_at": date(2026, 12, 1),
+        "added_at": None,
+        "source_file": None,
+        "detail_html": "",
+        "review_status": "auto",
+        "review_published_at": date(2026, 12, 1),
+        "backfill": backfill,
+        "_withdrawn": withdrawn,
+    }
+
+
+ROWS = [
+    _db_row("ok-rct"),
+    _db_row("ok-cohort", "Retrospective cohort"),
+    # Newsworthy designs: only the SQL filter keeps these two out.
+    _db_row("withdrawn-rct", withdrawn=True),
+    _db_row("backfill-rct", backfill=True),
+    _db_row("has-news-rct"),
+]
+NEWS = [{"id": "has-news-rct", "paper_id": "has-news-rct"}]
+RAW = {k: _story()[k] for k in ("headline", "dek", "key", "figures", "figureNote", "body")}
+
+
+class _FakeDB:
+    """A psycopg connection over in-memory app.papers / app.news rows that records every SQL statement.
+
+    Like PostgreSQL it drops withdrawn rows only when the query says `withdrawn_at is null`, and backfill rows only
+    when it says `not backfill`, so a query that loses either condition loads those papers.
+    """
+
+    def __init__(self, papers: list[dict[str, Any]], news: list[dict[str, Any]], writer: str | None = "postgres"):
+        self.papers, self.news, self.writer = papers, news, writer
+        self.sql: list[str] = []
+
+    def __enter__(self) -> "_FakeDB":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    @contextmanager
+    def cursor(self, row_factory: Any = None) -> Generator["_FakeDB"]:
+        yield self
+
+    def execute(self, sql: str, *_params: Any) -> SimpleNamespace:
+        flat = " ".join(sql.split())
+        self.sql.append(flat)
+        rows: list[dict[str, Any]] = []
+        if "from app.papers" in flat:
+            rows = [
+                {k: v for k, v in r.items() if not k.startswith("_")}
+                for r in self.papers
+                if not (r["_withdrawn"] and "withdrawn_at is null" in flat)
+                and not (r["backfill"] and "not backfill" in flat)
+            ]
+        elif "from app.news" in flat:
+            rows = list(self.news)
+        return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: (self.writer,) if self.writer else None)
+
+    def paper_queries(self) -> list[str]:
+        return [s for s in self.sql if "app.papers" in s]
+
+
+class _CountingAnthropic:
+    """_FakeAnthropic that counts requests, so a test can say how many LLM calls a run would have paid for."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        create = _FakeAnthropic(RAW).beta.messages.create
+
+        def counted(**kw: Any) -> Any:
+            self.calls += 1
+            return create(**kw)
+
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=counted))
+
+
+def _fake_backends(monkeypatch: pytest.MonkeyPatch, db: _FakeDB) -> _CountingAnthropic:
+    client = _CountingAnthropic()
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *_a, **_kw: db))
+    monkeypatch.setitem(sys.modules, "psycopg.rows", SimpleNamespace(dict_row=object()))
+    monkeypatch.setattr(news_writer, "Anthropic", lambda **_kw: client)
+    monkeypatch.setattr(news_writer, "USAGE", SimpleNamespace(record=lambda *_a: None))
+    return client
+
+
+def _run(
+    monkeypatch: pytest.MonkeyPatch, only: list[str] | None, rows: list[dict[str, Any]] = ROWS
+) -> tuple[dict[str, Any], list[str], list[str], _FakeDB, _CountingAnthropic]:
+    """run() with fake psycopg and Anthropic but the real _load_db_state, draft and number gate; save is recorded."""
+    db = _FakeDB(rows, NEWS)
+    client = _fake_backends(monkeypatch, db)
+    drafted: list[str] = []
+    saved: list[str] = []
+    real_draft = news_writer.draft
+
+    def recording_draft(cl: Any, paper: dict[str, Any], sid: str, today: str) -> tuple[dict[str, Any], list[str]]:
+        drafted.append(paper["id"])
+        return real_draft(cl, paper, sid, today)
+
+    monkeypatch.setattr(news_writer, "draft", recording_draft)
+    monkeypatch.setattr(news_writer, "save", lambda story, _conn, **_kw: saved.append(story["paperId"]))
+    report = news_writer.run("postgresql://unused", only, today="2026-12-13")
+    return report, drafted, saved, db, client
+
+
+def test_load_db_state_asks_for_unwithdrawn_non_backfill_papers_once() -> None:
+    db = _FakeDB(ROWS, NEWS)
+    papers, taken, existing = news_writer._load_db_state(db)
+    [query] = db.paper_queries()
+    assert query.startswith("select id, regimen, study_type, n, endpoint, result, bottom_line, journal, year, summary")
+    assert " from app.papers where withdrawn_at is null and not backfill " in query
+    assert [p["id"] for p in papers] == ["ok-rct", "ok-cohort", "has-news-rct"]
+    # Database column names become the contract's, which is_newsworthy and entry_text read.
+    assert papers[0]["studyType"] == "Phase 3 RCT" and papers[0]["bottomLine"] == PAPER["bottomLine"]
+    assert "study_type" not in papers[0] and "bottom_line" not in papers[0]
+    assert taken == {"has-news-rct"} and existing == {"has-news-rct": "has-news-rct"}
+
+
+def test_run_scan_drafts_and_saves_only_newsworthy_loaded_papers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report, drafted, saved, db, client = _run(monkeypatch, None)
+    # withdrawn-rct and backfill-rct are Phase 3 RCTs, yet never drafted or saved: they are never loaded (#521 L-1).
+    assert drafted == saved == ["ok-rct"]
+    assert client.calls == 1
+    assert report["written"] == [{"id": "ok-rct", "paperId": "ok-rct"}]
+    assert report["skipped"] == {"has-news-rct": "already has news story"}
+    assert report["dryRun"] is False
+    assert "unprocessed" not in report
+    assert len(db.paper_queries()) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_run_scan_with_nothing_newsworthy_writes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [_db_row("ok-cohort", "Retrospective cohort"), _db_row("withdrawn-rct", withdrawn=True)]
+    report, drafted, saved, _db, client = _run(monkeypatch, None, rows)
+    assert drafted == saved == []
+    assert client.calls == 0
+    assert report["written"] == [] and report["skipped"] == {}
+
+
+@pytest.mark.parametrize(
+    ("only", "written", "unprocessed"),
+    [
+        (["withdrawn-rct"], [], ["withdrawn-rct"]),
+        (["backfill-rct"], [], ["backfill-rct"]),
+        (["withdrawn-rct", "ok-rct"], ["ok-rct"], ["withdrawn-rct"]),
+        (["backfill-rct", "withdrawn-rct", "ok-rct"], ["ok-rct"], ["backfill-rct", "withdrawn-rct"]),
+    ],
+)
+def test_run_only_never_reaches_withdrawn_or_backfill_papers(
+    monkeypatch: pytest.MonkeyPatch, only: list[str], written: list[str], unprocessed: list[str]
+) -> None:
+    report, drafted, saved, _db, client = _run(monkeypatch, only)
+    assert drafted == saved == written
+    assert client.calls == len(written)
+    assert [w["paperId"] for w in report["written"]] == written
+    assert report["unprocessed"] == unprocessed
+
+
+@pytest.mark.parametrize("only", [None, ["ok-rct", "withdrawn-rct"]])
+@pytest.mark.parametrize("writer", ["postgres", "json", None])
+def test_dry_run_reads_and_drafts_but_never_saves(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], only: list[str] | None, writer: str | None
+) -> None:
+    db = _FakeDB(ROWS, NEWS, writer)
+    client = _fake_backends(monkeypatch, db)
+    monkeypatch.setattr(news_writer, "save", _forbid)
+    # Dry run does not need the postgres content writer, but it still reads the database and calls the LLM.
+    report = news_writer.run("postgresql://unused", only, dry_run=True, today="2026-12-13")
+    assert client.calls == 1
+    assert len(db.paper_queries()) == 1
+    assert report["dryRun"] is True
+    assert report["written"] == [{"id": "ok-rct", "paperId": "ok-rct"}]
+    printed = capsys.readouterr()
+    assert json.loads(printed.out)["story"]["paperId"] == "ok-rct"
+    if only is None:
+        assert "unprocessed" not in report
+        assert printed.err == ""
+    else:
+        assert report["unprocessed"] == ["withdrawn-rct"]
+        assert "'withdrawn-rct'" in printed.err
+
+
+@pytest.mark.parametrize("writer", ["json", None])
+def test_run_refuses_to_write_unless_content_writer_is_postgres(
+    monkeypatch: pytest.MonkeyPatch, writer: str | None
+) -> None:
+    db = _FakeDB(ROWS, NEWS, writer)
+    _fake_backends(monkeypatch, db)
+    monkeypatch.setattr(news_writer, "draft", _forbid)
+    monkeypatch.setattr(news_writer, "save", _forbid)
+    with pytest.raises(ValueError, match="not 'postgres'; nothing was written"):
+        news_writer.run("postgresql://unused", ["ok-rct"], today="2026-12-13")
+    assert db.paper_queries() == []
+
+
+def test_run_lists_and_warns_about_unprocessed_only_ids(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    only = ["nope", " ok-rct", "withdrawn-rct", "has-news-rct", "ok-rct", "nope", "backfill-rct "]
+    report, drafted, saved, _db, _client = _run(monkeypatch, only)
+    assert drafted == saved == ["ok-rct"]
+    assert report["skipped"] == {"has-news-rct": "already has news story"}
+    # In --only order, once each; neither the written nor the skipped id is listed (#521 L-2).
+    assert report["unprocessed"] == ["nope", " ok-rct", "withdrawn-rct", "backfill-rct "]
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert "--only ids not processed" in err
+    for paper_id in report["unprocessed"]:
+        assert repr(paper_id) in err
+    # Only " ok-rct" strips to a loaded paper; "backfill-rct" is not loaded, so its spaces are not the reason.
+    assert err.rstrip("\n").endswith("; has leading/trailing whitespace: ' ok-rct'")
+
+
+def test_run_with_every_only_id_handled_lists_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report, _drafted, _saved, _db, _client = _run(monkeypatch, ["ok-rct", "has-news-rct"])
+    assert report["unprocessed"] == []
+    assert capsys.readouterr().err == ""
+
+
+def test_publish_path_cannot_write_news_for_a_withdrawn_paper(tmp_path: Path) -> None:
+    # save() publishes inside content_session, whose KB is export_kb's copy of the database taken under the writer
+    # lock. A paper withdrawn after run() loaded it is not in that copy, so publish_news refuses and nothing is written.
+    db = _FakeDB(ROWS, [])
+    import_content.export_kb(db, tmp_path)
+    assert any("from app.papers where withdrawn_at is null" in q for q in db.paper_queries())
+    exported = KB(root=tmp_path)
+    with pytest.raises(PublishError, match="找不到來源文獻 `withdrawn-rct`"):
+        publish_news(_story(id="withdrawn-rct", paperId="withdrawn-rct"), exported)
+    assert json.loads(exported.news_json.read_text(encoding="utf-8")) == []
+    # The same copy accepts a story for a paper that is not withdrawn, so the refusal above is about withdrawal.
+    publish_news(_story(id="ok-rct", paperId="ok-rct"), exported)
+    assert [s["paperId"] for s in json.loads(exported.news_json.read_text(encoding="utf-8"))] == ["ok-rct"]
+
+
+@needs_db
+def test_load_db_state_skips_withdrawn_and_backfill_papers_in_postgres() -> None:
+    if not DB_URL:
+        pytest.fail("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+    import psycopg
+
+    cases = {
+        "news-writer-ok": (None, False),
+        "news-writer-withdrawn": (datetime(2026, 12, 1, tzinfo=UTC), False),
+        "news-writer-backfill": (None, True),
+    }
+    with psycopg.connect(DB_URL) as conn, conn.transaction(force_rollback=True):
+        topic = conn.execute("select key from app.topics order by key limit 1").fetchone()
+        assert topic is not None
+        for paper_id, (withdrawn_at, backfill) in cases.items():
+            conn.execute(
+                "insert into app.papers (id, slug, topic_key, year, journal, study_type, regimen, endpoint, result,"
+                " bottom_line, source, reviewed_at, detail_html, withdrawn_at, backfill)"
+                " values (%s, %s, %s, 2026, 'NEJM', 'Phase 3 RCT', 'X', 'OS', 'HR 0.5', '結論', 'abstract', %s, '',"
+                " %s, %s)",
+                (paper_id, paper_id, topic[0], date(2026, 12, 1), withdrawn_at, backfill),
+            )
+        papers, _taken, _existing = news_writer._load_db_state(conn)
+    loaded = {p["id"] for p in papers}
+    assert "news-writer-ok" in loaded
+    assert not loaded & {"news-writer-withdrawn", "news-writer-backfill"}
