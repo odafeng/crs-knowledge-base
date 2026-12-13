@@ -634,6 +634,54 @@ def test_run_with_every_only_id_handled_lists_nothing(
     assert capsys.readouterr().err == ""
 
 
+def test_run_only_with_one_spaced_id_drafts_nothing_and_names_the_spaces(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # " ok-rct" is not the paper id "ok-rct": ids are compared as given, never stripped first (#525 review).
+    report, drafted, saved, _db, client = _run(monkeypatch, [" ok-rct"])
+    assert drafted == saved == []
+    assert client.calls == 0
+    assert report["written"] == [] and report["skipped"] == {}
+    assert report["unprocessed"] == [" ok-rct"]
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and repr(" ok-rct") in err
+    assert err.rstrip("\n").endswith("; has leading/trailing whitespace: ' ok-rct'")
+
+
+def test_main_exits_0_and_prints_the_unprocessed_ids(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = {"written": [], "skipped": {}, "unprocessed": ["nope"], "at": "2026-12-13T00:00:00+00:00", "dryRun": False}
+    calls: list[tuple[str, list[str] | None]] = []
+
+    def fake_run(url: str, only: list[str] | None = None, **_kw: Any) -> dict[str, Any]:
+        calls.append((url, only))
+        return report
+
+    monkeypatch.setattr(news_writer, "run", fake_run)
+    monkeypatch.setattr(news_writer, "ANTHROPIC_API_KEY", "fake-key")
+    # An unprocessed --only id is a warning, not a failure: the exit code stays 0 (#521).
+    assert news_writer.main(["--database-url", "postgresql://unused", "--only", "nope"]) == 0
+    assert calls == [("postgresql://unused", ["nope"])]
+    (line,) = capsys.readouterr().out.splitlines()
+    printed = json.loads(line)
+    assert printed == {"job": "news-writer", **report}
+    assert printed["unprocessed"] == ["nope"]
+
+
+def test_main_without_only_prints_no_unprocessed_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = {"written": [], "skipped": {}, "at": "2026-12-13T00:00:00+00:00", "dryRun": False}
+    monkeypatch.setattr(news_writer, "run", lambda _url, only=None, **_kw: report)
+    monkeypatch.setattr(news_writer, "ANTHROPIC_API_KEY", "fake-key")
+    assert news_writer.main(["--database-url", "postgresql://unused"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    printed = json.loads(line)
+    # The key exists only when --only named ids (#521).
+    assert printed == {"job": "news-writer", **report} and "unprocessed" not in printed
+
+
 def test_publish_path_cannot_write_news_for_a_withdrawn_paper(tmp_path: Path) -> None:
     # save() publishes inside content_session, whose KB is export_kb's copy of the database taken under the writer
     # lock. A paper withdrawn after run() loaded it is not in that copy, so publish_news refuses and nothing is written.

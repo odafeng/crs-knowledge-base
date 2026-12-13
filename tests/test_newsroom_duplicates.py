@@ -263,6 +263,15 @@ def test_a_second_candidate_of_the_same_story_in_one_run_is_held_not_published()
         assert stopped["status"] == "held_duplicate"
         assert stopped["reason"] == f"duplicate_story_key: event {event['id']}"
         assert "url" not in stopped and "http" not in json.dumps(stopped)
+        # Ids and the reason code only, no gate route (#523).
+        assert set(stopped) == {"candidate", "status", "reason", "event"}
+        # The summary counts it on its own, outside the gate routes and the held / rejected totals (#523).
+        draft = out["summary"]["draft"]
+        assert draft["held_duplicate"] == 1
+        assert draft["gate_routes"] == dict.fromkeys(
+            ("editorial_reject", "classification_hold", "gate_hold", "gate_reject"), 0
+        )
+        assert draft["held"] == draft["rejected"] == 0
         assert _held(conn, stopped["candidate"]) == ("held", stopped["reason"])
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
         # The duplicate is kept as pending_review so a human can see it; it was never published.
