@@ -8,6 +8,7 @@ import {
 import { Metadata } from "next";
 import Link from "next/link";
 import { AskSite } from "@/components/ask-site";
+import { CoverageRow } from "@/components/coverage-row";
 import { FeedbackForm } from "@/components/feedback-form";
 import { FollowedUpdates } from "@/components/followed-topics";
 import {
@@ -17,7 +18,7 @@ import {
 import { HomeLead } from "@/components/home-lead";
 import { RecentNewsTicker } from "@/components/recent-news-ticker";
 import { TopicMap } from "@/components/topic-map";
-import { Alerts, Entry, NewsCard, Status, JsonLd } from "@/components/reading";
+import { Alerts, Entry, NewsCard, JsonLd } from "@/components/reading";
 import { pickDailyClinicalInsight } from "@/lib/clinical-insight";
 import {
   getDailyPick,
@@ -37,7 +38,6 @@ import {
   withoutLead,
 } from "@/lib/lead";
 import { dayAfter, taipeiToday } from "@/lib/today";
-import { longDate } from "@/lib/dates";
 import { drugCounts, drugPath } from "@/lib/drugs";
 import {
   byDomain,
@@ -243,40 +243,12 @@ export default async function Home() {
                 最新核准給付資訊
               </h2>
               <ul className="board">
-                {latestCoverage(mcrc).map((row) => {
-                  const effective = longDate(row.effective);
-                  return (
-                    <li key={`${row.topic.key}/${row.regimen}`}>
-                      <Link href={topicPath(row.topic)}>{row.regimen}</Link>
-                      <span className="board__states">
-                        <Status
-                          regulator="nhi"
-                          value={row.nhi}
-                          prefix="健保 "
-                        />
-                        {effective && (
-                          <span>
-                            <time dateTime={row.effective}>{effective}</time>
-                            生效
-                          </span>
-                        )}
-                      </span>
-                      {row.rule ? (
-                        <a
-                          className="board__rule"
-                          href={row.rule}
-                          rel="noopener noreferrer"
-                        >
-                          給付規定 {row.clause}
-                        </a>
-                      ) : (
-                        <span className="board__rule">
-                          給付規定 {row.clause}
-                        </span>
-                      )}
-                    </li>
-                  );
-                })}
+                {latestCoverage(mcrc).map((row) => (
+                  <CoverageRow
+                    key={`${row.topic.key}/${row.regimen}`}
+                    row={row}
+                  />
+                ))}
               </ul>
               <p className="board__note">
                 日期取自健保署藥品給付規定的條文，是現行規定的生效日。
