@@ -277,3 +277,28 @@ def test_a_moved_row_leaves_sources_that_are_not_a_list_as_they_are(sources: obj
 def test_a_moved_row_without_sources_gains_none() -> None:
     row = auto._moved({"regimen": PEMBRO}, "9.69.", "20261001", NEW, TODAY)
     assert "sources" not in row and row["checkedAt"] == TODAY.isoformat()
+
+
+def moved_note(note: object) -> dict[str, Any]:
+    return auto._moved({"regimen": PEMBRO, "nhiNote": note}, "9.69.", "20261001", NEW, TODAY)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [None, 941, ["給付規定 9.69（115/10/1 版）"], {"text": "給付規定 9.69（115/10/1 版）"}, True,
+     "給付規定 9.69（115/10/1 版）".encode()],
+    ids=["None", "a number", "a list", "a dict", "a bool", "bytes"],
+)  # fmt: skip
+def test_a_moved_row_keeps_an_nhi_note_that_is_not_a_string_as_it_is(note: object) -> None:
+    row = moved_note(note)
+    assert row["nhiNote"] is note and type(row["nhiNote"]) is type(note)
+    assert row["checkedAt"] == TODAY.isoformat()
+
+
+def test_a_moved_row_moves_a_string_nhi_note_to_the_new_label_and_leaves_the_rest() -> None:
+    assert (
+        moved_note("給付規定 9.69（115/10/1 版）1.(11)：限一線")["nhiNote"]
+        == "給付規定 9.69（115/12/1 版）1.(11)：限一線"
+    )
+    assert moved_note("沒有版次標籤")["nhiNote"] == "沒有版次標籤"
+    assert "nhiNote" not in auto._moved({"regimen": PEMBRO}, "9.69.", "20261001", NEW, TODAY)

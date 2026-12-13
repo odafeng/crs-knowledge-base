@@ -7,7 +7,7 @@ import { CoverageRow } from "./coverage-row";
 const PDF =
   "https://info.nhi.gov.tw/api/INAE3000/INAE3000S01/getPDF?DurgFileName=9.134._20260501.pdf";
 
-const render = (effective: string) =>
+const render = (effective: string, rule: string | null = PDF) =>
   renderToStaticMarkup(
     createElement(CoverageRow, {
       row: {
@@ -16,7 +16,7 @@ const render = (effective: string) =>
         nhi: "covered",
         clause: "9.134",
         effective,
-        rule: PDF,
+        rule,
       },
     }),
   );
@@ -27,6 +27,20 @@ describe("CoverageRow (#510)", () => {
     expect(html).toContain(
       '<span><time dateTime="2026-05-01">2026 年 5 月 1 日</time>生效</span>',
     );
+  });
+
+  it("opens the rule PDF with rel=noopener noreferrer", () => {
+    const html = render("2026-05-01");
+    expect(html).toContain(
+      `<a class="board__rule" href="${PDF.replace(/&/g, "&amp;")}" rel="noopener noreferrer">給付規定 9.134</a>`,
+    );
+  });
+
+  it("shows the clause without a link when there is no rule URL", () => {
+    const html = render("2026-05-01", null);
+    expect(html).not.toContain('<a class="board__rule"');
+    expect(html).not.toContain("noopener");
+    expect(html).toContain('<span class="board__rule">給付規定 9.134</span>');
   });
 
   it.each([
