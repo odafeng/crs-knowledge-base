@@ -474,7 +474,7 @@ jobs:
             --image="$IMAGES/worker:$GITHUB_SHA" --service-account="$WORKER_RUNTIME" \
             --command=python --args=-m,newsroom.pipeline \
             --set-secrets="$SECRETS" --set-env-vars="$ENV" \
-            --max-retries=0 --task-timeout=900 --parallelism=1
+            --memory=1Gi --max-retries=0 --task-timeout=900 --parallelism=1
           gcloud run jobs add-iam-policy-binding newsroom-pipeline --project="$PROJECT" --region="$REGION" \
             --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none
           ARGS=(--project="$PROJECT" --location="$REGION" --schedule="30 7,12,18 * * *" --time-zone="Asia/Taipei"
