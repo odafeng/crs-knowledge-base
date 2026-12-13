@@ -205,6 +205,7 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         "status": "budget_stopped", "candidates": 5, "drafted": 2, "published": 1, "stored_draft": 0, "held": 1,
         "rejected": 1, "budget_stopped": 2, "not_selected": 0, "no_valid_short_title": 0,
         "budget_cap": "daily_drafts", "drafts_today": 3,
+        "gate_routes": {"editorial_reject": 1, "classification_hold": 0, "gate_hold": 1, "gate_reject": 0},
     }  # fmt: skip
     assert summary["auto_publish"] == 1
 
@@ -226,6 +227,191 @@ def test_the_summary_names_the_budget_cap_from_a_fixed_set_and_the_auto_publish_
     assert summary("spent https://leak.example", "yes")["draft"]["budget_cap"] == "none"
     assert summary(None, False)["auto_publish"] == 0 and summary(None, "yes")["auto_publish"] == 0
     assert pipeline.run_summary({}, "failed")["draft"]["budget_cap"] == "none"
+
+
+# --- gate_route counts (#483) -----------------------------------------------------------------------------------------
+
+GATE_ROUTES = ["editorial_reject", "classification_hold", "gate_hold", "gate_reject"]
+# What the summary held before #483; the alert view and the source health view read these keys.
+SUMMARY_KEYS = {
+    "job", "event", "today", "status", "auto_publish", "intake", "sources", "sources_fetched", "sources_with_items",
+    "direct_candidates_inserted", "direct_setup_failed", "draft",
+}  # fmt: skip
+DRAFT_KEYS = {
+    "status", "candidates", "drafted", "published", "stored_draft", "held", "rejected", "budget_stopped",
+    "not_selected", "no_valid_short_title", "budget_cap", "drafts_today",
+}  # fmt: skip
+LEAKS = ("http", "leak.example", "token=abc123", "外洩標題", "PERIQxA", "reason leak", "41%", "2026-12-12-leak")
+
+
+def _gate_out() -> dict[str, Any]:
+    """A draft stage that stopped candidates on every gate route, beside counts that are no gate route, with titles,
+    URLs, tokens and reasons wherever the stage keeps them."""
+    url = "https://leak.example/a?token=abc123"
+    return {
+        "today": "2026-12-12",
+        "auto_publish": True,
+        "intake": {"invalid": [f"#9: items[0] title 外洩標題 at {url}"]},
+        "draft": {
+            "status": "ok",
+            "candidates": 14,
+            "drafted": 10,
+            "counts": {
+                "rejected": 2,
+                "held_classification": 1,
+                "gate_hold": 3,
+                "gate_reject": 1,
+                "held_duplicate": 4,
+                "published": 1,
+                "stored_draft": 1,
+                "not_selected": 5,
+                "budget_stopped": 1,
+                "no_valid_short_title": 1,
+            },  # fmt: skip
+            "events": [{"id": "2026-12-12-leak", "risk_tier": "low", "published": True, "display_title": True}],
+            "rejections": [
+                {"url": url, "status": "gate_hold", "reason": "PERIQxA 41% reason leak"},
+                {
+                    "candidate": "外洩標題",
+                    "status": "held_duplicate",
+                    "reason": "reason leak",
+                    "event": "2026-12-12-leak",
+                },
+            ],
+        },
+    }
+
+
+def test_the_summary_counts_each_gate_route_and_they_add_up_to_held_and_rejected() -> None:
+    draft = pipeline.run_summary(_gate_out(), "ok")["draft"]
+    assert draft["gate_routes"] == {"editorial_reject": 2, "classification_hold": 1, "gate_hold": 3, "gate_reject": 1}
+    assert list(draft["gate_routes"]) == GATE_ROUTES
+    # held_duplicate is stored by the duplicate check, not stopped by a gate route: in neither total.
+    assert (draft["held"], draft["rejected"]) == (4, 3)
+    assert sum(draft["gate_routes"].values()) == draft["held"] + draft["rejected"]
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        {},
+        {"draft": "disabled"},
+        {"draft": {"status": "ok", "counts": {"published": 2, "held_duplicate": 1, "not_selected": 3}}},
+        {"draft": {"counts": {"rejected": "2", "held_classification": -1, "gate_hold": True, "gate_reject": None}}},
+    ],
+)
+def test_every_gate_route_is_listed_as_0_without_a_gate_stop(out: dict[str, Any]) -> None:
+    draft = pipeline.run_summary(out, "ok")["draft"]
+    assert draft["gate_routes"] == dict.fromkeys(GATE_ROUTES, 0)
+    assert draft["held"] == draft["rejected"] == 0
+
+
+def test_the_gate_route_counts_only_add_a_key_to_the_summary() -> None:
+    summary = pipeline.run_summary(_gate_out(), "ok")
+    assert set(summary) == SUMMARY_KEYS
+    assert set(summary["draft"]) - {"gate_routes"} == DRAFT_KEYS
+    assert summary["draft"] == {
+        "status": "ok", "candidates": 14, "drafted": 10, "published": 1, "stored_draft": 1, "held": 4, "rejected": 3,
+        "budget_stopped": 1, "not_selected": 5, "no_valid_short_title": 1, "budget_cap": "none", "drafts_today": 0,
+        "gate_routes": {"editorial_reject": 2, "classification_hold": 1, "gate_hold": 3, "gate_reject": 1},
+    }  # fmt: skip
+
+
+def test_the_gate_route_counts_carry_no_title_url_or_reason(capsys: pytest.CaptureFixture[str]) -> None:
+    out = _gate_out()
+    summary = pipeline.run_summary(out, "ok")
+    # A draft stage that kept its candidates as rows instead of a count still yields numbers only.
+    out["draft"]["candidates"] = [{"title": "外洩標題", "canonical_url": "https://leak.example/b?token=abc123"}]
+    rows = pipeline.run_summary(out, "ok")
+    assert rows["draft"]["candidates"] == 0
+    conn = RecordingConn()
+    pipeline._emit_summary(conn, summary)
+    (line,) = capsys.readouterr().out.splitlines()
+    assert json.loads(line) == conn.runs[0][2] == summary
+    for text in (json.dumps(summary, ensure_ascii=False), json.dumps(rows, ensure_ascii=False), line):
+        for leaked in LEAKS:
+            assert leaked not in text
+    assert "rejections" not in line and "events" not in line
+    assert all(isinstance(v, int) for v in json.loads(line)["draft"]["gate_routes"].values())
+
+
+def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from collections import Counter
+    from types import SimpleNamespace
+
+    from newsroom.editorial import BatchRunReport, BudgetGuard, DraftResult
+
+    keys = ["editorial", "classified", "hold-1", "hold-2", "reject", "duplicate", "passed", "unranked"]
+    candidates = [
+        {"dedup_key": k, "canonical_url": f"https://leak.example/{k}?token=abc123", "title": f"外洩標題 {k}"}
+        for k in keys
+    ]
+    statuses = {"editorial": "rejected", "classified": "held_classification"}
+    gate_routes = {"hold-1": "hold", "hold-2": "hold", "reject": "reject"}
+
+    def batch(cands: list[dict[str, Any]], **kwargs: Any) -> BatchRunReport:
+        drafts = []
+        for cand in cands[:-1]:  # the last one is not picked by the ranking
+            kwargs["fetcher"](cand["canonical_url"])
+            status = statuses.get(cand["dedup_key"], "drafted")
+            draft = None if status == "rejected" else _draft()
+            reason = f"reason leak {cand['title']}"
+            drafts.append(DraftResult(ok=draft is not None, candidate_key=cand["dedup_key"], status=status,
+                                      draft=draft, estimated_cost_usd=0.01, reason=reason))  # fmt: skip
+        return BatchRunReport(status="ok", selected_count=len(drafts), drafts=drafts)
+
+    def gate(draft: dict[str, Any], ctx: Any, auto_publish_enabled: bool) -> Any:
+        route = gate_routes.get(ctx.key)
+        if route is not None:
+            return SimpleNamespace(
+                passed=False, route=route, risk_tier="reject", violations=["PERIQxA 41% reason leak"]
+            )
+        return SimpleNamespace(passed=True, route="allow_auto_candidate", risk_tier="low", violations=[])
+
+    def duplicate(conn: Any, cand: dict[str, Any], category: str, today: date) -> Any:
+        return SimpleNamespace(reason_text=lambda: "reason leak") if cand["dedup_key"] == "duplicate" else None
+
+    marked: list[str | None] = []
+    monkeypatch.setattr(pipeline, "budget_for_today", lambda conn, today: BudgetGuard())
+    monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit: [dict(c) for c in candidates])
+    monkeypatch.setattr(pipeline, "run_editorial_batch", batch)
+    monkeypatch.setattr(
+        pipeline, "event_context", lambda cand, text, today, needs_manual: SimpleNamespace(key=cand["dedup_key"],
+                                                                                           category="clinical")
+    )  # fmt: skip
+    monkeypatch.setattr(pipeline, "evaluate_event_gate", gate)
+    monkeypatch.setattr(pipeline, "check_before_publish", duplicate)
+    monkeypatch.setattr(pipeline, "store_event", lambda *args, **kwargs: "2026-12-12-leak")
+    monkeypatch.setattr(pipeline, "apply_review_action", lambda conn, **kwargs: None)
+    monkeypatch.setattr(pipeline, "mark_candidate", lambda conn, key, status, reason, route=None: marked.append(route))
+    registry: Any = None
+    out = pipeline.draft_and_gate(
+        RecordingConn(),
+        today=TODAY,
+        fetcher=lambda url: b"<p>PERIQxA text</p>",
+        model_caller=lambda prompt, schema: ({}, 0.0),
+        model_name="test-model",
+        flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
+        registry=registry,
+    )
+    assert out["counts"] == {
+        "rejected": 1, "held_classification": 1, "gate_hold": 2, "gate_reject": 1, "held_duplicate": 1,
+        "published": 1, "not_selected": 1,
+    }  # fmt: skip
+    summary = pipeline.run_summary({"today": "2026-12-12", "draft": out}, "ok")
+    routes = summary["draft"]["gate_routes"]
+    assert routes == {"editorial_reject": 1, "classification_hold": 1, "gate_hold": 2, "gate_reject": 1}
+    # The very routes written to app.news_candidates, which /admin/newsroom/ and the alert mail count.
+    assert routes == Counter(route for route in marked if route is not None)
+    assert sum(routes.values()) == summary["draft"]["held"] + summary["draft"]["rejected"] == 5
+    pipeline._emit_summary(RecordingConn(), summary)
+    (line,) = capsys.readouterr().out.splitlines()
+    for leaked in LEAKS:
+        assert leaked not in line
+    # The draft stage's own row still keeps each stop's URL and reason (#336); only the summary line is printed.
+    assert any("leak.example" in r.get("url", "") for r in out["rejections"])
 
 
 def test_a_summary_row_that_cannot_be_stored_does_not_stop_the_run(capsys: pytest.CaptureFixture[str]) -> None:

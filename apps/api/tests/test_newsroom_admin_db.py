@@ -312,6 +312,12 @@ def test_a_mail_resend_took_but_never_recorded_is_retried_with_its_stored_payloa
     assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
     payload, cutoff, _ = stored("gate_failures")
     assert payload["text"].splitlines()[1:3] == ["held: 0", "rejected: 1"]
+    assert payload["text"].splitlines()[3:7] == [
+        "editorial_reject: 0",
+        "classification_hold: 0",
+        "gate_hold: 0",
+        "gate_reject: 1",
+    ]
 
     # Resend took the mail, but the answer timed out and the row was never marked. Since then the gate stopped one
     # more candidate, so a fresh mail would read "rejected: 2"; and the same key with another body is a 409.
@@ -353,6 +359,47 @@ def test_a_candidate_stopped_after_the_cutoff_is_counted_in_the_next_mail(
     assert "gate_failures" in send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=tomorrow)["sent"]
     (mail,) = [r for r in requests if r["key"] == f"newsroom-alert/gate_failures/{tomorrow.astimezone(TAIPEI).date()}"]
     assert mail["body"]["text"].splitlines()[1:3] == ["held: 1", "rejected: 0"]
+    assert mail["body"]["text"].splitlines()[3:7] == [
+        "editorial_reject: 0",
+        "classification_hold: 1",
+        "gate_hold: 0",
+        "gate_reject: 0",
+    ]
+
+
+def test_the_gate_failure_mail_counts_each_route_and_the_routes_add_up_to_held_and_rejected(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        add_run(conn, now - timedelta(hours=2))
+        publish_event(conn, now - timedelta(hours=3))
+        add_candidate(conn, "editorial", "editorial_reject")
+        add_candidate(conn, "classified", "classification_hold", status="held")
+        add_candidate(conn, "hold-1", "gate_hold")
+        add_candidate(conn, "hold-2", "gate_hold")
+        add_candidate(conn, "hold-3", "gate_hold", status="held")
+        add_candidate(conn, "reject-1", "gate_reject")
+        add_candidate(conn, "reject-2", "gate_reject")
+        add_candidate(conn, "baseline", None)  # closed without a gate route: in no count
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
+    (request,) = requests
+    text = request["body"]["text"]
+    assert text.splitlines()[1:7] == [
+        "held: 4",
+        "rejected: 3",
+        "editorial_reject: 1",
+        "classification_hold: 1",
+        "gate_hold: 3",
+        "gate_reject: 2",
+    ]
+    numbers = {key: int(value) for key, value in (line.split(": ") for line in text.splitlines()[1:7])}
+    routes = ("editorial_reject", "classification_hold", "gate_hold", "gate_reject")
+    assert sum(numbers[r] for r in routes) == numbers["held"] + numbers["rejected"]
+    for key in ("editorial", "classified", "hold-1", "hold-3", "reject-2", "baseline"):
+        assert f"example.test/{key}" not in text and f"<b>{key}</b>" not in text and f"reason {key}" not in text
+    assert stored("gate_failures")[0] == request["body"]
 
 
 def test_quiet_days_with_auto_publish_off_or_the_daily_cap_used_up_mail_nothing(

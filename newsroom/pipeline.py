@@ -730,6 +730,15 @@ INTAKE_COUNTS = (
 
 BUDGET_CAPS = frozenset({"monthly", "daily_candidates", "daily_drafts"})
 
+# Each gate_route mark_candidate writes, with the draft count that records it. The summary lists all four, 0 included,
+# so their sum is draft.held + draft.rejected and the log tells which check stopped what (#483).
+GATE_ROUTE_COUNTS = {
+    "editorial_reject": "rejected",
+    "classification_hold": "held_classification",
+    "gate_hold": "gate_hold",
+    "gate_reject": "gate_reject",
+}
+
 
 def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
@@ -791,6 +800,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "stored_draft": _count(counts.get("stored_draft")),
             "held": _count(counts.get("held_classification")) + _count(counts.get("gate_hold")),
             "rejected": _count(counts.get("rejected")) + _count(counts.get("gate_reject")),
+            "gate_routes": {route: _count(counts.get(key)) for route, key in GATE_ROUTE_COUNTS.items()},
             "budget_stopped": _count(counts.get("budget_stopped")),
             "not_selected": _count(counts.get("not_selected")),
             "no_valid_short_title": _count(counts.get("no_valid_short_title")),
