@@ -143,6 +143,85 @@ expect 1 "$r" "previous SHA with newline then --output=... -> build" \
   VERCEL_GIT_PREVIOUS_SHA="$sha$nl--output=$tmp/nl-should-not-exist"
 expect_absent "$tmp/nl-should-not-exist" "previous SHA newline injection created no file"
 
+# --- #509: format check, ref names, uppercase hex -------------------------------
+# Docs-only since the base commit, so an accepted value skips (exit 0) and a rejected one builds.
+r=$(new_repo refs)
+refbase=$(git -C "$r" rev-parse HEAD)
+# Make sure the base SHA contains a-f, so its uppercase form differs from the lowercase one.
+n=0
+while :; do
+  case "$refbase" in
+    *[abcdef]*) break ;;
+  esac
+  n=$((n + 1))
+  commit_file "$r" docs/letters.md "docs only $n"
+  refbase=$(git -C "$r" rev-parse HEAD)
+done
+commit_file "$r" docs/after.md "docs only"
+upper=$(printf '%s' "$refbase" | tr 'abcdef' 'ABCDEF')
+upper7=$(printf '%.7s' "$upper")
+case "$upper7" in
+  *[ABCDEF]*) ;;
+  *)
+    # First 7 chars are digits only; use the full uppercase SHA for the short-form check too.
+    upper7=$upper
+    ;;
+esac
+expect 0 "$r" "previous SHA, uppercase 40 hex chars, docs-only -> skip" VERCEL_GIT_PREVIOUS_SHA="$upper"
+expect 0 "$r" "previous SHA, uppercase short hex, docs-only -> skip" VERCEL_GIT_PREVIOUS_SHA="$upper7"
+git -C "$r" branch -f main HEAD 2>/dev/null || true
+expect 1 "$r" "previous SHA is ref name 'main' -> build" VERCEL_GIT_PREVIOUS_SHA=main
+expect 1 "$r" "previous SHA is ref expression 'HEAD~1' -> build" VERCEL_GIT_PREVIOUS_SHA='HEAD~1'
+expect 1 "$r" "previous SHA is ref name 'origin/main' -> build" VERCEL_GIT_PREVIOUS_SHA=origin/main
+
+# --- #509: regression, tab / CR / glob / full-width / rev expressions -> build ---
+tab=$(printf '\t')
+cr=$(printf '\r')
+short7=$(printf '%.7s' "$refbase")
+expect 1 "$r" "previous SHA with tab -> build" VERCEL_GIT_PREVIOUS_SHA="$short7$tab"
+expect 1 "$r" "previous SHA with leading tab -> build" VERCEL_GIT_PREVIOUS_SHA="$tab$short7"
+expect 1 "$r" "previous SHA with CR -> build" VERCEL_GIT_PREVIOUS_SHA="$short7$cr"
+expect 1 "$r" "previous SHA with trailing CRLF -> build" VERCEL_GIT_PREVIOUS_SHA="$short7$cr$nl"
+expect 1 "$r" "previous SHA glob '*' -> build" VERCEL_GIT_PREVIOUS_SHA='*'
+expect 1 "$r" "previous SHA glob '?' -> build" VERCEL_GIT_PREVIOUS_SHA='?'
+expect 1 "$r" "previous SHA glob '[a-f]' -> build" VERCEL_GIT_PREVIOUS_SHA='[a-f]'
+expect 1 "$r" "previous SHA hex with trailing glob '*' -> build" VERCEL_GIT_PREVIOUS_SHA="$short7*"
+expect 1 "$r" "previous SHA hex with glob '?' -> build" VERCEL_GIT_PREVIOUS_SHA="$short7?"
+expect 1 "$r" "previous SHA full-width hex digits -> build" \
+  VERCEL_GIT_PREVIOUS_SHA='ａｂｃ１２３４'
+expect 1 "$r" "previous SHA hex with full-width space -> build" \
+  VERCEL_GIT_PREVIOUS_SHA="${short7}　"
+expect 1 "$r" "previous SHA rev expression '^' -> build" VERCEL_GIT_PREVIOUS_SHA="$short7^"
+expect 1 "$r" "previous SHA rev expression '~1' -> build" VERCEL_GIT_PREVIOUS_SHA="$short7~1"
+expect 1 "$r" "previous SHA rev expression '..' -> build" \
+  VERCEL_GIT_PREVIOUS_SHA="$short7..$(printf '%.7s' "$(git -C "$r" rev-parse HEAD)")"
+expect 1 "$r" "previous SHA rev expression '@{u}' -> build" VERCEL_GIT_PREVIOUS_SHA="$short7@{u}"
+expect 1 "$r" "previous SHA rev expression '@{u}' alone -> build" VERCEL_GIT_PREVIOUS_SHA='@{u}'
+
+# --- #509: git diff failure -> build --------------------------------------------
+# A fake 'git' earlier on PATH fails only 'git diff' with exit 128 and passes everything else
+# through, so the base SHA is valid and reachable and only the comparison fails.
+real_git=$(command -v git)
+shim="$tmp/gitshim"
+mkdir -p "$shim"
+cat >"$shim/git" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+  if [ "\$a" = diff ]; then
+    echo "fake git: diff failure" >&2
+    exit 128
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$shim/git"
+expect 0 "$r" "previous SHA valid, docs-only, real git (control) -> skip" \
+  VERCEL_GIT_PREVIOUS_SHA="$refbase"
+expect 1 "$r" "previous SHA valid, docs-only, git diff fails (exit 128) -> build" \
+  PATH="$shim:$PATH" VERCEL_GIT_PREVIOUS_SHA="$refbase"
+expect 1 "$r" "previous SHA well-formed but nonexistent -> build" \
+  VERCEL_GIT_PREVIOUS_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+
 # --- guthub-prod preview rule and project-id fallback ---------------------------
 r=$(new_repo prod)
 # The temp repo needs the script and config where ignoreCommand looks for them.
