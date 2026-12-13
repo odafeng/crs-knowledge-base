@@ -254,9 +254,15 @@ class FetchResult:
 
 @dataclass
 class SourceHealth:
+    """One source's poll. items_collected is what the parser kept after its keyword, stage and host filters (the
+    summary's `parsed`); items_raw is how many items the fetched response held before any of them (#452): RSS items or
+    Atom entries, HTML anchors, Crossref works, ClinicalTrials.gov studies, TSCRS list entries, regulatory findings.
+    A failed poll has 0 for both; so does a not-modified answer, which reads the same as an empty feed."""
+
     source_id: str
     ok: bool
     items_collected: int = 0
+    items_raw: int = 0
     last_success_at: str | None = None
     last_error: str | None = None
     last_error_at: str | None = None
@@ -508,6 +514,10 @@ def deduplicate_events(events: list[CandidateEvent]) -> list[CandidateEvent]:
 
 _CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
 
+# A parser given a tally writes tally["raw"]: the items its input held before any filter, title and link checks
+# included (#452). The events it returns are unchanged.
+type Tally = dict[str, int]
+
 
 def _strip_html(raw: str) -> str:
     # Some feeds (onclive.com) escape their CDATA, so the marker reaches the text and would swallow it as one tag.
@@ -549,8 +559,10 @@ def _extract_identifiers(text: str) -> tuple[str | None, str | None]:
     return (doi_m.group(1).rstrip(".,;)") if doi_m else None, nct_m.group(1).upper() if nct_m else None)
 
 
-def parse_regulatory_watch_findings(findings: list[Any]) -> list[CandidateEvent]:
+def parse_regulatory_watch_findings(findings: list[Any], *, tally: Tally | None = None) -> list[CandidateEvent]:
     """Bridge existing G5 scripts/regulatory_watch.py findings into Newsroom CandidateEvents."""
+    if tally is not None:
+        tally["raw"] = len(findings)
     events: list[CandidateEvent] = []
     for f in findings:
         title = str(getattr(f, "title", "")).strip()
@@ -610,11 +622,14 @@ def _https_fda_link(link: str) -> str | None:
     return urllib.parse.urlunsplit(("https", _FDA_HOST, parts.path, parts.query, ""))
 
 
-def parse_fda_oncology_feed(xml_bytes: bytes) -> list[CandidateEvent]:
+def parse_fda_oncology_feed(xml_bytes: bytes, *, tally: Tally | None = None) -> list[CandidateEvent]:
     """Parse FDA Drug/Oncology RSS feed, keeping strictly colorectal/rectal/anal cancer approvals."""
     root = ET.fromstring(xml_bytes)
+    items = root.findall(".//item")
+    if tally is not None:
+        tally["raw"] = len(items)
     events: list[CandidateEvent] = []
-    for item in root.findall(".//item"):
+    for item in items:
         title = _strip_html(item.findtext("title") or "")
         link = _https_fda_link((item.findtext("link") or "").strip())
         desc = _strip_html(item.findtext("description") or "")
@@ -651,10 +666,13 @@ def parse_clinicaltrials_v2(
     json_bytes: bytes,
     *,
     previous_states: dict[str, dict[str, Any]] | None = None,
+    tally: Tally | None = None,
 ) -> list[CandidateEvent]:
     """Parse ClinicalTrials.gov API v2 studies, ignoring routine administrative/contact edits."""
     data = json.loads(json_bytes.decode("utf-8"))
     studies = data.get("studies") or []
+    if tally is not None:
+        tally["raw"] = len(studies)
     prev_map = previous_states or {}
     events: list[CandidateEvent] = []
 
@@ -813,14 +831,19 @@ def parse_society_rss_or_html(
     base_url: str,
     geography: str,
     default_domain: str,
+    tally: Tally | None = None,
 ) -> list[CandidateEvent]:
-    """Parse RSS/Atom XML or anchor-list HTML for ASCRS/ESCP, TSCRS (crs.org.tw), and ERAS/ESGE."""
+    """Parse RSS/Atom XML or anchor-list HTML for ASCRS/ESCP, TSCRS (crs.org.tw), and ERAS/ESGE.
+
+    The raw count of an HTML page is every anchor with an href, navigation and mailto links included."""
     text = body.decode("utf-8", errors="replace").strip()
     events: list[CandidateEvent] = []
 
     if text.startswith("<?xml") or "<rss" in text[:400].lower() or "<feed" in text[:400].lower():
         root = ET.fromstring(body)
         items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+        if tally is not None:
+            tally["raw"] = len(items)
         for item in items:
             title = _strip_html(item.findtext("title") or item.findtext("{http://www.w3.org/2005/Atom}title") or "")
             link = (item.findtext("link") or "").strip()
@@ -857,7 +880,10 @@ def parse_society_rss_or_html(
         return events
 
     # Minimal anchor extraction for society news/guidelines HTML pages (e.g., crs.org.tw / erassociety.org).
-    for m in re.finditer(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', text, re.IGNORECASE | re.DOTALL):
+    anchors = list(re.finditer(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', text, re.IGNORECASE | re.DOTALL))
+    if tally is not None:
+        tally["raw"] = len(anchors)
+    for m in anchors:
         href, label = m.group(1).strip(), _strip_html(m.group(2))
         if len(label) < 8 or href.startswith("#") or href.startswith("mailto:"):
             continue
@@ -898,7 +924,9 @@ _TSCRS_RELEVANT_RE = re.compile(
 _TSCRS_SKIPPED_CATEGORIES = frozenset({"3", "5"})
 
 
-def parse_tscrs_news(list_html: bytes, *, base_url: str, fetch: Callable[[str], FetchResult]) -> list[CandidateEvent]:
+def parse_tscrs_news(
+    list_html: bytes, *, base_url: str, fetch: Callable[[str], FetchResult], tally: Tally | None = None
+) -> list[CandidateEvent]:
     """TSCRS (crs.org.tw) news. The list page draws its items with Vue from an array kept in one of its page-*.js
     files, so the page itself has no item links; that array is read instead."""
     html = list_html.decode("utf-8", errors="replace")
@@ -914,6 +942,8 @@ def parse_tscrs_news(list_html: bytes, *, base_url: str, fetch: Callable[[str], 
             break
     if not isinstance(items, list):
         raise ValueError("TSCRS news data not found in the list page scripts")
+    if tally is not None:
+        tally["raw"] = sum(isinstance(item, dict) for item in items)
     events: list[CandidateEvent] = []
     for item in items:
         if not isinstance(item, dict):
@@ -1003,14 +1033,19 @@ def _crc_news(title: str, summary: str) -> bool:
     return bool(_CRC_RE.search(f"{title} {summary}"))
 
 
-def parse_oncology_news_feed(xml_bytes: bytes, *, source_id: str, evidence_status: str) -> list[CandidateEvent]:
+def parse_oncology_news_feed(
+    xml_bytes: bytes, *, source_id: str, evidence_status: str, tally: Tally | None = None
+) -> list[CandidateEvent]:
     """Oncology trade news or press-release RSS, kept only when the title or summary names colorectal cancer.
 
     Both report what someone else announced, so every item starts at the press_release evidence ceiling and the
     event gate re-checks the draft against the article it re-fetches."""
     root = ET.fromstring(xml_bytes)
+    items = root.findall(".//item")
+    if tally is not None:
+        tally["raw"] = len(items)
     events: list[CandidateEvent] = []
-    for item in root.findall(".//item"):
+    for item in items:
         title = _strip_html(item.findtext("title") or "")
         link = (item.findtext("link") or "").strip()
         summary = _strip_html(item.findtext("description") or "")[:2000]
@@ -1087,10 +1122,14 @@ def crossref_url(today: datetime | None = None, *, days: int = ONLINE_FIRST_DAYS
     return f"https://api.crossref.org/works?{urllib.parse.urlencode(query)}"
 
 
-def parse_crossref_works(json_bytes: bytes, *, source_id: str = "journals-online-first") -> list[CandidateEvent]:
+def parse_crossref_works(
+    json_bytes: bytes, *, source_id: str = "journals-online-first", tally: Tally | None = None
+) -> list[CandidateEvent]:
     """Colorectal research papers among the works Crossref lists; the DOI link is what the draft re-fetches."""
     data = json.loads(json_bytes.decode("utf-8"))
     items = (data.get("message") or {}).get("items") or []
+    if tally is not None:
+        tally["raw"] = len(items)
     events: list[CandidateEvent] = []
     for work in items:
         doi = str(work.get("DOI") or "").strip().lower()
@@ -1142,15 +1181,24 @@ def fetch_feed(url: str, fetch: Callable[[str], FetchResult]) -> bytes:
         return _gunzip_capped(archived.body)
 
 
-def _fda_items(src: SourceDefinition, fetch: Callable[[str], FetchResult]) -> list[CandidateEvent]:
-    """Every FDA feed of the source; it fails only when all of them fail, with each one's reason."""
+def _fda_items(
+    src: SourceDefinition, fetch: Callable[[str], FetchResult], tally: Tally | None = None
+) -> list[CandidateEvent]:
+    """Every FDA feed of the source; it fails only when all of them fail, with each one's reason.
+
+    The raw count adds up the items of the feeds that were read; a failed feed adds none."""
     items: list[CandidateEvent] = []
     errors: list[str] = []
+    raw = 0
     for url in (src.base_url, *src.extra_urls):
+        feed: Tally = {}
         try:
-            items.extend(parse_fda_oncology_feed(fetch_feed(url, fetch)))
+            items.extend(parse_fda_oncology_feed(fetch_feed(url, fetch), tally=feed))
+            raw += feed.get("raw", 0)
         except Exception as exc:
             errors.append(str(exc))
+    if tally is not None:
+        tally["raw"] = raw
     if len(errors) == 1 + len(src.extra_urls):
         raise RuntimeError("; ".join(errors))
     return deduplicate_events(items)
@@ -1193,25 +1241,29 @@ def collect_sources(
     for src in sources:
         if not src.enabled:
             continue
+        # The parser writes the response's item count before any filter here (#452); nothing read leaves it empty.
+        tally: Tally = {}
         try:
             if src.id == "tw-nhi-tfda":
-                items = parse_regulatory_watch_findings(regulatory_findings_fn() if regulatory_findings_fn else [])
+                items = parse_regulatory_watch_findings(
+                    regulatory_findings_fn() if regulatory_findings_fn else [], tally=tally
+                )
             elif src.id == "fda-oncology":
-                items = _fda_items(src, fetch_fn)
+                items = _fda_items(src, fetch_fn, tally)
             elif src.source_type in ("news", "press_release"):
                 items = parse_oncology_news_feed(
-                    fetch_fn(src.base_url).body, source_id=src.id, evidence_status="press_release"
+                    fetch_fn(src.base_url).body, source_id=src.id, evidence_status="press_release", tally=tally
                 )
             elif src.id == "journals-online-first":
-                items = parse_crossref_works(fetch_fn(crossref_url()).body, source_id=src.id)
+                items = parse_crossref_works(fetch_fn(crossref_url()).body, source_id=src.id, tally=tally)
             else:
                 res = fetch_fn(src.base_url)
                 if res.not_modified:
                     items = []
                 elif src.id == "clinicaltrials-gov":
-                    items = [ev for ev in parse_clinicaltrials_v2(res.body) if _ctgov_newsworthy(ev)]
+                    items = [ev for ev in parse_clinicaltrials_v2(res.body, tally=tally) if _ctgov_newsworthy(ev)]
                 elif src.id == "tw-crs-society":
-                    items = parse_tscrs_news(res.body, base_url=src.base_url, fetch=fetch_fn)
+                    items = parse_tscrs_news(res.body, base_url=src.base_url, fetch=fetch_fn, tally=tally)
                 else:
                     default_domain = src.default_domains[0] if src.default_domains else "colorectal-oncology"
                     items = parse_society_rss_or_html(
@@ -1220,6 +1272,7 @@ def collect_sources(
                         base_url=src.base_url,
                         geography=src.geography,
                         default_domain=default_domain,
+                        tally=tally,
                     )
             all_events.extend(items)
             health_reports.append(
@@ -1227,15 +1280,18 @@ def collect_sources(
                     source_id=src.id,
                     ok=True,
                     items_collected=len(items),
+                    items_raw=tally.get("raw", 0),
                     last_success_at=now_iso,
                 )
             )
         except Exception as exc:
+            # A parser that counted its items and then raised read nothing usable: raw is 0 like parsed.
             health_reports.append(
                 SourceHealth(
                     source_id=src.id,
                     ok=False,
                     items_collected=0,
+                    items_raw=0,
                     last_error=str(exc)[:500],
                     last_error_at=now_iso,
                 )

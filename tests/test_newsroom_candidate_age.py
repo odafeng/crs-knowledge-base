@@ -236,7 +236,7 @@ def test_baseline_and_fresh_on_first_poll_still_apply_to_recent_items() -> None:
         "https://www.onclive.com/view/older": "rejected",
     }
     assert out["sources"]["onclive"] == {
-        "ok": True, "items": 3, "new": 1, "baseline": 1, "known": 0, "stale": 1, "undated": 0, "future": 0,
+        "ok": True, "items": 3, "raw": 3, "new": 1, "baseline": 1, "known": 0, "stale": 1, "undated": 0, "future": 0,
     }  # fmt: skip
 
 
@@ -250,7 +250,7 @@ def test_the_run_summary_reports_stale_and_undated_per_source() -> None:
     )
     summary = pipeline.run_summary({"direct": direct}, "ok")
     assert summary["sources"]["onclive"] == {
-        "fetched": 1, "parsed": 3, "new": 1, "baseline": 0, "known": 0, "stale": 1, "undated": 1, "future": 0,
+        "fetched": 1, "raw": 3, "parsed": 3, "new": 1, "baseline": 0, "known": 0, "stale": 1, "undated": 1, "future": 0,
     }  # fmt: skip
 
 
