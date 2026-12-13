@@ -435,6 +435,32 @@ OTHER_DATES = {
     "later-release": _ncbi_variant("22nd November 2031", "311122"),
     "two-digit-day": _ncbi_variant("2nd March 2026", "260302"),
     "other-year-only": _ncbi_variant("1st January 2030", "300101"),
+    # A later annual DTD release: the public ID carries 2026 and the file name 260101.
+    "next-annual-release": _ncbi_variant("1st January 2026", "260101"),
+    "third-day": _ncbi_variant("3rd February 2026", "260203"),
+    "fifteenth-day": _ncbi_variant("15th September 2027", "270915"),
+}
+# Every day of a month with each of the twelve month names, so a DTD released on any day of any month still passes.
+PLAUSIBLE_DATES = {
+    f"{day}-{month}": _ncbi_variant(f"{day}{suffix} {month} 2028", f"28{number:02d}{int(day):02d}")
+    for day, suffix in (("1", "st"), ("2", "nd"), ("3", "rd"), ("4", "th"), ("11", "th"), ("21", "st"), ("31", "st"))
+    for number, month in enumerate(
+        [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ],
+        start=1,
+    )
 }
 
 
@@ -445,6 +471,23 @@ def test_a_different_ncbi_dtd_date_is_accepted(reader: str, decl: str, monkeypat
     reject_dtd(_efetch_body(decl), allow_ncbi_dtd=True)
     _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body(decl))
     assert run()
+
+
+@pytest.mark.parametrize("decl", PLAUSIBLE_DATES.values(), ids=PLAUSIBLE_DATES.keys())
+def test_any_plausible_ncbi_dtd_release_date_is_accepted(decl: str) -> None:
+    """Archer: an annual NCBI DTD bump, on any day of any month, must not break PubMed."""
+    assert ncbi_doctype_end(decl, 0) == len(decl)
+    reject_dtd(_efetch_body(decl), allow_ncbi_dtd=True)
+
+
+def test_the_fixture_carries_the_doctype_paul_verified() -> None:
+    """The efetch fixture's DOCTYPE is the one Paul read from a real public NCBI efetch response."""
+    real = (
+        '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN"'
+        ' "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">'
+    )
+    assert real == NCBI_DECL
+    assert ncbi_doctype_end(real, 0) == len(real)
 
 
 DIFFERENT_LOCATION = {
