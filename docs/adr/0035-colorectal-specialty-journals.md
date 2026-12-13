@@ -21,7 +21,7 @@ The maintainer decided on 2026-11-30 that single-centre retrospective studies fr
 
 ## Consequences
 - More papers reach the site. A dry run over the same 60 days found about 90 topic-matched candidates in the four journals, about 1.5 a day; how many publish depends on the classifier.
-- The average entry is weaker evidence. Single-centre retrospective studies carry selection bias and are rarely practice-changing. They get no news story, since news still needs score 4 or more (ADR-0032).
+- The average entry is weaker evidence. Single-centre retrospective studies carry selection bias and are rarely practice-changing. They get no news story, since news needs score 4 or more, or score 3 for a trial or guideline (ADR-0032, ADR-0058).
 - Classification spend rises roughly with the extra candidates. Letters and comments go to the cheaper commentary triage.
 - The exception is keyed to a hand-kept journal list. A strong retrospective study elsewhere still scores 2, and adding a journal to the list is a judgement call with no automatic quality check while journal indexing (K15 #315) is blocked.
 - The rule lives in a prompt, so it is the model, not code, that applies it. A paper can still land at 2 if the model reads it as a small case series.

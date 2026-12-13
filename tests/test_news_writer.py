@@ -142,11 +142,20 @@ def test_is_newsworthy_and_select_candidates() -> None:
     assert not news_writer.is_newsworthy({"studyType": "Retrospective cohort"}, score=4)
     assert news_writer.is_newsworthy({"studyType": "Prospective cohort"}, score=5)
     assert news_writer.is_newsworthy({"studyType": "Phase 3 RCT"}, score=4)
-    # A plain RCT (no phase, #316) is a major study too; a score-3 one still gets no story.
+    # A plain RCT (no phase, #316) is a major study too.
     assert news_writer.is_newsworthy({"studyType": "RCT"}, score=4)
-    assert not news_writer.is_newsworthy({"studyType": "RCT"}, score=3)
-    # Score-3 papers auto-publish (K14 #308, ADR-0032) but never get an automatic story.
-    assert not news_writer.is_newsworthy({"studyType": "Phase 3 RCT"}, score=3)
+    # Score-3 trials and guidelines get a story (ADR-0058) ...
+    assert news_writer.is_newsworthy({"studyType": "RCT"}, score=3)
+    assert news_writer.is_newsworthy({"studyType": "Phase 3 RCT"}, score=3)
+    assert news_writer.is_newsworthy({"studyType": "Phase 2 single-arm"}, score=3)
+    assert news_writer.is_newsworthy({"studyType": "Pooled analysis of RCTs"}, score=3)
+    assert news_writer.is_newsworthy({"studyType": "Guideline"}, score=3)
+    # ... but score-3 meta-analyses, cohorts and early-phase studies do not.
+    assert not news_writer.is_newsworthy({"studyType": "Meta-analysis"}, score=3)
+    assert not news_writer.is_newsworthy({"studyType": "Retrospective cohort"}, score=3)
+    assert not news_writer.is_newsworthy({"studyType": "Phase 1-2"}, score=3)
+    # Below 3 nothing gets a story, whatever the design.
+    assert not news_writer.is_newsworthy({"studyType": "Phase 3 RCT"}, score=2)
     # Capped at MAX_STORIES_PER_RUN (2), score 5 Phase 3 first, then score 5 cohort
     assert news_writer.select_candidates(published) == ["phase3-2026", "cohort-breakthrough"]
 

@@ -31,9 +31,11 @@ if str(ROOT) not in sys.path:
 from newsroom.gate import unsupported
 
 MAX_STORIES_PER_RUN = 2
-# Only high-impact papers get a story, even though score-3 papers auto-publish (ADR-0032 / K14 #308).
+# Only high-impact papers get a story, even though every score-3 paper auto-publishes (ADR-0032 / K14 #308): score 4+ major studies, score 5 anything, and score-3 trials and guidelines (ADR-0058).
 NEWS_SCORE_THRESHOLD = 4
 MAJOR_STUDY_TYPES = ("Phase 3", "Phase 2", "RCT", "Meta-analysis", "Guideline", "Pooled analysis")
+# Score-3 trials and guidelines get a story too (ADR-0058); score-3 meta-analyses and cohorts do not.
+SCORE3_STUDY_TYPES = ("Phase 3", "Phase 2", "RCT", "Guideline", "Pooled analysis")
 NEWS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TAG_RE = re.compile(r"<[A-Za-z/!]")
@@ -195,7 +197,11 @@ def is_newsworthy(paper: dict[str, Any], score: int | None = None) -> bool:
     study_type = str(paper.get("studyType") or paper.get("study_type") or "")
     major = any(marker in study_type for marker in MAJOR_STUDY_TYPES)
     if score is not None:
-        return score >= NEWS_SCORE_THRESHOLD and major
+        if score >= NEWS_SCORE_THRESHOLD:
+            return major
+        if score == 3:
+            return any(marker in study_type for marker in SCORE3_STUDY_TYPES)
+        return False
     return major
 
 
