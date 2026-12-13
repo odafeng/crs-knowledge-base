@@ -207,6 +207,7 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         "rejected": 1, "budget_stopped": 2, "not_selected": 0, "no_valid_short_title": 0,
         "budget_cap": "daily_drafts", "drafts_today": 3,
         "gate_routes": {"editorial_reject": 1, "classification_hold": 0, "gate_hold": 1, "gate_reject": 0},
+        "held_duplicate": 0,
     }  # fmt: skip
     assert summary["auto_publish"] == 1
 
@@ -310,11 +311,13 @@ def test_every_gate_route_is_listed_as_0_without_a_gate_stop(out: dict[str, Any]
 def test_the_gate_route_counts_only_add_a_key_to_the_summary() -> None:
     summary = pipeline.run_summary(_gate_out(), "ok")
     assert set(summary) == SUMMARY_KEYS
-    assert set(summary["draft"]) - {"gate_routes"} == DRAFT_KEYS
+    # gate_routes (#483) and held_duplicate (#523) are the only draft keys added since.
+    assert set(summary["draft"]) == DRAFT_KEYS | {"gate_routes", "held_duplicate"}
     assert summary["draft"] == {
         "status": "ok", "candidates": 14, "drafted": 10, "published": 1, "stored_draft": 1, "held": 4, "rejected": 3,
         "budget_stopped": 1, "not_selected": 5, "no_valid_short_title": 1, "budget_cap": "none", "drafts_today": 0,
         "gate_routes": {"editorial_reject": 2, "classification_hold": 1, "gate_hold": 3, "gate_reject": 1},
+        "held_duplicate": 4,
     }  # fmt: skip
 
 
@@ -336,12 +339,56 @@ def test_the_gate_route_counts_carry_no_title_url_or_reason(capsys: pytest.Captu
     assert all(isinstance(v, int) for v in json.loads(line)["draft"]["gate_routes"].values())
 
 
-def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from collections import Counter
+# --- held_duplicate count (#523) --------------------------------------------------------------------------------------
+
+
+def test_the_summary_counts_held_duplicates_apart_from_the_gate_routes() -> None:
+    out = _gate_out()
+    out["draft"]["counts"]["held_duplicate"] = 2
+    draft = pipeline.run_summary(out, "ok")["draft"]
+    assert draft["held_duplicate"] == 2
+    # Not a gate route and in neither total: the four routes and held + rejected are what they were without it.
+    assert draft["gate_routes"] == {"editorial_reject": 2, "classification_hold": 1, "gate_hold": 3, "gate_reject": 1}
+    assert (draft["held"], draft["rejected"]) == (4, 3)
+    assert sum(draft["gate_routes"].values()) == draft["held"] + draft["rejected"]
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        {},
+        {"draft": "disabled"},
+        {"draft": {"status": "ok", "counts": {"published": 2, "gate_hold": 1}}},
+        {"draft": {"counts": {"held_duplicate": "2"}}},
+        {"draft": {"counts": {"held_duplicate": -1}}},
+        {"draft": {"counts": {"held_duplicate": True}}},
+    ],
+)
+def test_the_held_duplicate_count_is_0_without_one(out: dict[str, Any]) -> None:
+    assert pipeline.run_summary(out, "ok")["draft"]["held_duplicate"] == 0
+
+
+def test_the_held_duplicate_count_carries_no_title_url_or_reason(capsys: pytest.CaptureFixture[str]) -> None:
+    summary = pipeline.run_summary(_gate_out(), "ok")
+    pipeline._emit_summary(RecordingConn(), summary)
+    (line,) = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["draft"]["held_duplicate"] == 4
+    for leaked in LEAKS:
+        assert leaked not in line
+    assert "rejections" not in line
+
+
+HELD_EVENT = "2026-12-12-leak"
+MATCHED_EVENT = "2026-12-01-abc"
+
+
+def _stop_on_every_route(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], list[tuple[str, str | None]]]:
+    """draft_and_gate over one candidate per stop (editorial, classification, gate hold twice, gate reject, duplicate),
+    one published and one not ranked. Every candidate has a URL with a token and a Chinese title, every reason names
+    them, the gate's says "PERIQxA 41%". Returns the stage's output and each (dedup key, route) mark_candidate got."""
     from types import SimpleNamespace
 
+    from newsroom.duplicates import DUPLICATE_STORY_KEY, DuplicateHit
     from newsroom.editorial import BatchRunReport, BudgetGuard, DraftResult
 
     keys = ["editorial", "classified", "hold-1", "hold-2", "reject", "duplicate", "passed", "unranked"]
@@ -358,7 +405,7 @@ def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
             kwargs["fetcher"](cand["canonical_url"])
             status = statuses.get(cand["dedup_key"], "drafted")
             draft = None if status == "rejected" else _draft()
-            reason = f"reason leak {cand['title']}"
+            reason = f"reason leak {cand['title']} {cand['canonical_url']}"
             drafts.append(DraftResult(ok=draft is not None, candidate_key=cand["dedup_key"], status=status,
                                       draft=draft, estimated_cost_usd=0.01, reason=reason))  # fmt: skip
         return BatchRunReport(status="ok", selected_count=len(drafts), drafts=drafts)
@@ -372,9 +419,9 @@ def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
         return SimpleNamespace(passed=True, route="allow_auto_candidate", risk_tier="low", violations=[])
 
     def duplicate(conn: Any, cand: dict[str, Any], category: str, today: date) -> Any:
-        return SimpleNamespace(reason_text=lambda: "reason leak") if cand["dedup_key"] == "duplicate" else None
+        return DuplicateHit(DUPLICATE_STORY_KEY, (MATCHED_EVENT,)) if cand["dedup_key"] == "duplicate" else None
 
-    marked: list[str | None] = []
+    marked: list[tuple[str, str | None]] = []
     monkeypatch.setattr(pipeline, "budget_for_today", lambda conn, today: BudgetGuard())
     monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit: [dict(c) for c in candidates])
     monkeypatch.setattr(pipeline, "run_editorial_batch", batch)
@@ -384,9 +431,11 @@ def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
     )  # fmt: skip
     monkeypatch.setattr(pipeline, "evaluate_event_gate", gate)
     monkeypatch.setattr(pipeline, "check_before_publish", duplicate)
-    monkeypatch.setattr(pipeline, "store_event", lambda *args, **kwargs: "2026-12-12-leak")
+    monkeypatch.setattr(pipeline, "store_event", lambda *args, **kwargs: HELD_EVENT)
     monkeypatch.setattr(pipeline, "apply_review_action", lambda conn, **kwargs: None)
-    monkeypatch.setattr(pipeline, "mark_candidate", lambda conn, key, status, reason, route=None: marked.append(route))
+    monkeypatch.setattr(
+        pipeline, "mark_candidate", lambda conn, key, status, reason, route=None: marked.append((key, route))
+    )
     registry: Any = None
     out = pipeline.draft_and_gate(
         RecordingConn(),
@@ -397,6 +446,15 @@ def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
         flags=NewsroomFlags(collect_enabled=True, draft_enabled=True, auto_publish_enabled=True),
         registry=registry,
     )
+    return out, marked
+
+
+def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from collections import Counter
+
+    out, marked = _stop_on_every_route(monkeypatch)
     assert out["counts"] == {
         "rejected": 1, "held_classification": 1, "gate_hold": 2, "gate_reject": 1, "held_duplicate": 1,
         "published": 1, "not_selected": 1,
@@ -405,14 +463,39 @@ def test_draft_and_gate_counts_reach_the_summary_by_gate_route(
     routes = summary["draft"]["gate_routes"]
     assert routes == {"editorial_reject": 1, "classification_hold": 1, "gate_hold": 2, "gate_reject": 1}
     # The very routes written to app.news_candidates, which /admin/newsroom/ and the alert mail count.
-    assert routes == Counter(route for route in marked if route is not None)
+    assert routes == Counter(route for _key, route in marked if route is not None)
     assert sum(routes.values()) == summary["draft"]["held"] + summary["draft"]["rejected"] == 5
+    # The duplicate the stage held reaches the summary under its own count, outside the routes (#523).
+    assert summary["draft"]["held_duplicate"] == 1
     pipeline._emit_summary(RecordingConn(), summary)
     (line,) = capsys.readouterr().out.splitlines()
     for leaked in LEAKS:
         assert leaked not in line
-    # The draft stage's own row still keeps each stop's URL and reason (#336); only the summary line is printed.
-    assert any("leak.example" in r.get("url", "") for r in out["rejections"])
+
+
+def test_draft_rejections_keep_candidate_ids_and_route_codes_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    out, marked = _stop_on_every_route(monkeypatch)
+    # #523: no URL and no reason text; the reason stays in app.news_candidates.rejection_reason.
+    assert out["rejections"] == [
+        {"candidate": "editorial", "status": "rejected", "route": "editorial_reject"},
+        {"candidate": "classified", "status": "held", "route": "classification_hold"},
+        {"candidate": "hold-1", "status": "gate_hold", "route": "gate_hold"},
+        {"candidate": "hold-2", "status": "gate_hold", "route": "gate_hold"},
+        {"candidate": "reject", "status": "gate_reject", "route": "gate_reject"},
+        # A held duplicate has no route: its fixed reason code with the matched ids, and the held event (ADR-0049).
+        {
+            "candidate": "duplicate",
+            "status": "held_duplicate",
+            "reason": f"duplicate_story_key: event {MATCHED_EVENT}",
+            "event": HELD_EVENT,
+        },
+    ]
+    # Each stop names the route mark_candidate wrote for that candidate.
+    written = {key: route for key, route in marked if route is not None}
+    assert {r["candidate"]: r["route"] for r in out["rejections"] if "route" in r} == written
+    text = json.dumps(out["rejections"], ensure_ascii=False)
+    for leaked in ("http", "leak.example", "token=abc123", "外洩標題", "PERIQxA", "41%", "reason leak"):
+        assert leaked not in text
 
 
 def test_a_summary_row_that_cannot_be_stored_does_not_stop_the_run(capsys: pytest.CaptureFixture[str]) -> None:
@@ -594,11 +677,14 @@ def test_auto_publish_flag_publishes_a_passing_event_and_the_gate_blocks_an_inve
         )
         assert blocked["draft"]["counts"] == {"gate_hold": 1}
         (stopped,) = blocked["draft"]["rejections"]
-        assert stopped["url"] == other_url and stopped["status"] == "gate_hold" and "41" in stopped["reason"]
         reason = conn.execute(
-            "select status, rejection_reason from app.news_candidates where external_id = 'abscess-b-2026'"
+            "select status, rejection_reason, dedup_key, gate_route from app.news_candidates"
+            " where external_id = 'abscess-b-2026'"
         ).fetchone()
         assert reason is not None and reason[0] == "rejected" and "41" in reason[1]
+        # The stage row names the candidate and the route; its URL and the reason stay in app.news_candidates (#523).
+        assert stopped == {"candidate": reason[2], "status": "gate_hold", "route": reason[3]}
+        assert reason[3] == "gate_hold" and "41" not in json.dumps(stopped) and "http" not in json.dumps(stopped)
         assert conn.execute("select count(*) from app.public_news_events").fetchone() == (1,)
 
 
@@ -678,8 +764,17 @@ def test_a_source_that_cannot_be_fetched_is_logged_with_its_reason() -> None:
         )
         assert out["draft"]["counts"] == {"rejected": 1} and calls == []
         (stopped,) = out["draft"]["rejections"]
-        assert stopped["url"] == TRIAL_URL and stopped["status"] == "rejected"
-        assert "primary source fetch failed" in stopped["reason"] and "403" in stopped["reason"]
+        row = conn.execute(
+            "select dedup_key, rejection_reason, gate_route from app.news_candidates where canonical_url = %s",
+            (TRIAL_URL,),
+        ).fetchone()
+        assert row is not None
+        # The reason is on the candidate row; the stage row keeps the candidate's key and route only (#523).
+        assert "primary source fetch failed" in row[1] and "403" in row[1]
+        assert stopped == {"candidate": row[0], "status": "rejected", "route": "editorial_reject"} and row[2] == (
+            "editorial_reject"
+        )
+        assert "403" not in json.dumps(stopped) and "http" not in json.dumps(stopped)
 
 
 TSCRS_OLD = "https://www.crs.org.tw/zh-tw/news/view-131"

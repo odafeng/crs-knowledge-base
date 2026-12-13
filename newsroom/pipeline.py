@@ -582,13 +582,12 @@ def draft_and_gate(
     )
     counts: dict[str, int] = {}
     events: list[dict[str, Any]] = []
-    # Why each candidate stopped, printed with the run summary so a failure is visible without reading the DB (#336).
+    # Which candidate stopped and at which check, kept in the draft stage row (#336). Ids and route codes only: no URL
+    # and no reason text, which stay in app.news_candidates.rejection_reason (#523).
     rejections: list[dict[str, str]] = []
 
-    def stop(cand: dict[str, Any], status: str, reason: str | None) -> None:
-        rejections.append(
-            {"url": str(cand.get("canonical_url") or ""), "status": status, "reason": (reason or "")[:500]}
-        )
+    def stop(cand: dict[str, Any], status: str, route: str) -> None:
+        rejections.append({"candidate": str(cand["dedup_key"]), "status": status, "route": route})
 
     cost = 0.0
     for result in report.drafts:
@@ -602,12 +601,12 @@ def draft_and_gate(
         if result.status == "rejected" or result.draft is None:
             mark_candidate(conn, cand["dedup_key"], "rejected", result.reason, "editorial_reject")
             counts["rejected"] = counts.get("rejected", 0) + 1
-            stop(cand, "rejected", result.reason)
+            stop(cand, "rejected", "editorial_reject")
             continue
         if result.status == "held_classification":
             mark_candidate(conn, cand["dedup_key"], "held", result.reason, "classification_hold")
             counts["held_classification"] = counts.get("held_classification", 0) + 1
-            stop(cand, "held", result.reason)
+            stop(cand, "held", "classification_hold")
             continue
         verified_text = extract_plain_source_text(fetched[cand["canonical_url"]])
         ctx = event_context(cand, verified_text, today, needs_manual=False)
@@ -615,7 +614,7 @@ def draft_and_gate(
         if not gate.passed:
             mark_candidate(conn, cand["dedup_key"], "rejected", "; ".join(gate.violations)[:2000], f"gate_{gate.route}")
             counts[f"gate_{gate.route}"] = counts.get(f"gate_{gate.route}", 0) + 1
-            stop(cand, f"gate_{gate.route}", "; ".join(gate.violations))
+            stop(cand, f"gate_{gate.route}", f"gate_{gate.route}")
             continue
         duplicate = check_before_publish(conn, cand, ctx.category, today)
         if duplicate is not None:
@@ -812,6 +811,8 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "held": _count(counts.get("held_classification")) + _count(counts.get("gate_hold")),
             "rejected": _count(counts.get("rejected")) + _count(counts.get("gate_reject")),
             "gate_routes": {route: _count(counts.get(key)) for route, key in GATE_ROUTE_COUNTS.items()},
+            # Stored for review by the duplicate check (ADR-0049): no gate route, so in neither held nor rejected (#523).
+            "held_duplicate": _count(counts.get("held_duplicate")),
             "budget_stopped": _count(counts.get("budget_stopped")),
             "not_selected": _count(counts.get("not_selected")),
             "no_valid_short_title": _count(counts.get("no_valid_short_title")),
