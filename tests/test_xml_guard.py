@@ -559,6 +559,7 @@ DIFFERENT_LOCATION = {
     "legacy-ftp-scheme": _legacy_url_variant("http://", "ftp://"),
     "legacy-no-scheme": _legacy_url_variant("http://", ""),
     "legacy-scheme-relative": _legacy_url_variant("http://", "//"),
+    "legacy-empty-scheme": _legacy_url_variant("http://", "://"),
     "legacy-other-ncbi-label": _legacy_url_variant("www.ncbi.nlm", "www.evil.nlm"),
     "legacy-other-nlm-label": _legacy_url_variant("ncbi.nlm.nih", "ncbi.evil.nih"),
     "legacy-other-nih-label": _legacy_url_variant("nlm.nih.gov", "nlm.evil.gov"),
