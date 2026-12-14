@@ -62,7 +62,11 @@ def _run_optimised(snippet: str, version: str) -> subprocess.CompletedProcess[st
         f"m.EXPAT_VERSION = {version!r}; sys.modules['pyexpat'] = m; "
     )
     return subprocess.run(
-        [sys.executable, "-O", "-c", prelude + snippet], capture_output=True, text=True, check=False, timeout=60
+        [sys.executable, "-I", "-B", "-O", "-c", prelude + snippet],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
 
 
@@ -77,15 +81,19 @@ def test_both_images_run_the_same_check() -> None:
 
 @pytest.mark.parametrize("version", ["expat_2.7.0", "expat_2.9.0", "expat_2.10.1", "expat_3.0.0"])
 @pytest.mark.parametrize("dockerfile", DOCKERFILES)
-def test_a_current_expat_passes(dockerfile: str, version: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_current_expat_passes_and_prints_its_version(
+    dockerfile: str, version: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The build log shows which libexpat the image got even when the check passes (#537)."""
     _fake_pyexpat(version, monkeypatch)
     _assert_passes(_snippet(dockerfile))
+    assert capsys.readouterr().out == version + "\n"
 
 
 @pytest.mark.parametrize("version", ["expat_2.6.4", "expat_2.0.1", "expat_1.95.8", "expat_2.6.99"])
 @pytest.mark.parametrize("dockerfile", DOCKERFILES)
 def test_an_old_expat_fails_the_build_with_systemexit(
-    dockerfile: str, version: str, monkeypatch: pytest.MonkeyPatch
+    dockerfile: str, version: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """sys.exit with a string prints it to stderr and exits 1, so the RUN step fails and names the version."""
     snippet = _snippet(dockerfile)
@@ -94,17 +102,43 @@ def test_an_old_expat_fails_the_build_with_systemexit(
     with pytest.raises(SystemExit) as info:
         _run(snippet, version, monkeypatch)
     assert info.value.code == "expat too old: " + version
+    assert capsys.readouterr().out == version + "\n"
 
 
-@pytest.mark.parametrize("version", ["expat", ""])
+@pytest.mark.parametrize(
+    ("version", "error"),
+    [
+        pytest.param("expat", IndexError, id="no-underscore"),
+        pytest.param("", IndexError, id="empty"),
+        pytest.param("expat_2.x.0", ValueError, id="non-numeric-part"),
+    ],
+)
 @pytest.mark.parametrize("dockerfile", DOCKERFILES)
-def test_an_unparseable_expat_fails_the_build(dockerfile: str, version: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No '_' in the version string: split('_')[1] raises IndexError, an uncaught error that exits non-zero."""
+def test_an_unparseable_expat_fails_the_build(
+    dockerfile: str,
+    version: str,
+    error: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No '_' makes split('_')[1] raise IndexError and a non-numeric part makes int() raise ValueError; either is an
+    uncaught error that exits non-zero, after the raw version string has been printed."""
     snippet = _snippet(dockerfile)
     assert snippet.strip()
     assert "EXPAT_VERSION" in snippet
-    with pytest.raises(IndexError):
+    with pytest.raises(error) as info:
         _run(snippet, version, monkeypatch)
+    assert type(info.value) is error
+    assert capsys.readouterr().out == version + "\n"
+
+
+def test_the_optimised_run_is_isolated() -> None:
+    """-I keeps PYTHON* variables and the user site out of the child, so only the snippet decides the outcome; it also
+    drops PYTHONDONTWRITEBYTECODE, hence -B, or -O would write opt-1 .pyc files into the interpreter's stdlib."""
+    result = _run_optimised(
+        "print(sys.flags.isolated, sys.flags.optimize, sys.flags.dont_write_bytecode)", "expat_2.7.0"
+    )
+    assert result.stdout == "1 1 1\n", result.stderr
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES)
@@ -113,12 +147,14 @@ def test_the_check_still_fails_an_old_expat_under_python_o(dockerfile: str) -> N
     result = _run_optimised(_snippet(dockerfile), "expat_2.6.4")
     assert result.returncode != 0
     assert "expat too old: expat_2.6.4" in result.stderr
+    assert result.stdout == "expat_2.6.4\n"
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES)
 def test_the_check_passes_a_current_expat_under_python_o(dockerfile: str) -> None:
     result = _run_optimised(_snippet(dockerfile), "expat_2.7.0")
     assert result.returncode == 0, result.stderr
+    assert result.stdout == "expat_2.7.0\n"
 
 
 def test_the_worker_checks_right_after_its_base_image() -> None:
@@ -144,5 +180,6 @@ def test_the_api_checks_in_its_runtime_stage_before_dropping_root() -> None:
     reason=f"this interpreter links {pyexpat.EXPAT_VERSION}, older than the 2.7.0 the images require",
 )
 @pytest.mark.parametrize("dockerfile", DOCKERFILES)
-def test_the_check_passes_on_this_interpreters_real_expat(dockerfile: str) -> None:
+def test_the_check_passes_on_this_interpreters_real_expat(dockerfile: str, capsys: pytest.CaptureFixture[str]) -> None:
     _assert_passes(_snippet(dockerfile))
+    assert capsys.readouterr().out == pyexpat.EXPAT_VERSION + "\n"

@@ -12,7 +12,7 @@ RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim
 # Same libexpat floor as worker/Dockerfile: the slim tag floats, so fail the build below expat 2.7.0 (#535).
-RUN python -c "import pyexpat, sys; v = tuple(int(p) for p in pyexpat.EXPAT_VERSION.split('_')[1].split('.')); sys.exit(0 if v >= (2, 7, 0) else 'expat too old: ' + pyexpat.EXPAT_VERSION)"
+RUN python -c "import pyexpat, sys; print(pyexpat.EXPAT_VERSION); v =tuple(int(p) for p in pyexpat.EXPAT_VERSION.split('_')[1].split('.')); sys.exit(0 if v >= (2, 7, 0) else 'expat too old: ' + pyexpat.EXPAT_VERSION)"
 WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 GUTHUB_ENVIRONMENT=production
