@@ -61,8 +61,11 @@ def test_a_current_expat_passes(dockerfile: str, version: str, monkeypatch: pyte
 def test_an_old_or_unparseable_expat_fails_the_build(
     dockerfile: str, version: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    snippet = _snippet(dockerfile)
+    assert snippet.strip()
+    assert "EXPAT_VERSION" in snippet
     with pytest.raises(Exception):  # noqa: B017 - any exception makes `RUN python -c` exit non-zero
-        _run(_snippet(dockerfile), version, monkeypatch)
+        _run(snippet, version, monkeypatch)
 
 
 def test_the_worker_checks_right_after_its_base_image() -> None:
