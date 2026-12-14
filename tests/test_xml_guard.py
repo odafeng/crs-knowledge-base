@@ -660,7 +660,7 @@ fetch_pubmed.main()
 """
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "PYTHONDONTWRITEBYTECODE")}
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=False
+        [sys.executable, "-I", "-B", "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=False
     )
     assert result.returncode != 0
     assert result.stderr.strip().splitlines()[-1] == f"newsroom.xml_guard.UnsafeXMLError: {NOT_ALLOWLISTED}"
@@ -874,7 +874,7 @@ def test_the_guard_imports_where_the_worker_runs(cwd: str, path: str, imports: s
     )
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "PYTHONDONTWRITEBYTECODE")}
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code], cwd=ROOT / cwd, env=env, capture_output=True, text=True, check=False
+        [sys.executable, "-I", "-B", "-c", code], cwd=ROOT / cwd, env=env, capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "newsroom.xml_guard"
