@@ -15,6 +15,8 @@ import psycopg
 import requests
 from pywebpush import WebPushException, webpush
 
+from guthub_api.headline import plain_headline
+
 logger = logging.getLogger("guthub_api.announce")
 
 GONE = {404, 410}  # the push service says this subscription no longer exists
@@ -44,7 +46,7 @@ def newsroom_notify_enabled(override: bool | None = None) -> bool:
 def payload(news_id: str, headline: list[str], dek: str) -> str:
     """What sw.js receives: the notification text and the story's path on the site."""
     return json.dumps(
-        {"title": "".join(headline), "body": dek, "url": f"/news/{news_id}/", "tag": news_id}, ensure_ascii=False
+        {"title": plain_headline(headline), "body": dek, "url": f"/news/{news_id}/", "tag": news_id}, ensure_ascii=False
     )
 
 

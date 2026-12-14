@@ -1,6 +1,7 @@
 // Labels, paths and presentation rules shared by the reading pages. Values mirror sitegen/config.py, urls.py and
 // render.py so the Next.js pages keep the current site's URLs, wording and ordering.
 import type { components } from "./api.generated";
+import { plainHeadline } from "./plain-headline";
 import { safeExternalUrl } from "./safe-href";
 import {
   TAXONOMY_DOMAINS,
@@ -210,7 +211,7 @@ export const isAutoPublished = (item: { review?: { status: string } }) =>
   item.review?.status === "auto";
 
 export const headline = (item: Pick<News, "headline">) =>
-  item.headline.join("");
+  plainHeadline(item.headline);
 
 /** sitegen titles a paper as "regimen（journal year）". */
 export const paperTitle = (

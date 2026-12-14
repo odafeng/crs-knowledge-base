@@ -387,6 +387,46 @@ def test_search_uses_pg_trgm_indexes(client: TestClient) -> None:
     assert "news_search_text_trgm_idx" in news_plan, news_plan
 
 
+def test_search_news_title_keeps_latin_headline_segments_apart(client: TestClient) -> None:
+    """#547: a hit's title puts one space between Latin segments; a Chinese title is unchanged; matching is not."""
+    assert DB_URL
+    pid, adage, chinese = "plain-headline-547", "plain-headline-547-adage", "plain-headline-547-zh"
+    token = "zqplainheadline"
+    segments = {
+        adage: ["ADAGE：", "年長者輔助化療加 oxaliplatin", "grade 3-5 毒性 58.4%"],
+        chinese: ["年長者：", "輔助化療", "毒性較高"],
+    }
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        try:
+            topic = conn.execute("select key from app.topics order by key limit 1").fetchone()
+            assert topic is not None
+            conn.execute(
+                "insert into app.papers (id, slug, topic_key, year, journal, study_type, regimen, endpoint, result,"
+                " bottom_line, source, reviewed_at, detail_html) values (%s, %s, %s, 2026, 'JCO', 'Phase 3 RCT',"
+                " 'CAPOX', 'DFS', 'HR 0.9', '結論', 'abstract', '2034-03-01', '')",
+                (pid, pid, topic[0]),
+            )
+            for news_id, headline in segments.items():
+                conn.execute(
+                    "insert into app.news (id, paper_id, published_at, headline, dek, key, body, review_status)"
+                    " values (%s, %s, '2034-03-01', %s, %s, '{}', '[]', 'accepted')",
+                    (news_id, pid, Jsonb(headline), f"{token} 摘要"),
+                )
+            hits = all_pages(client, "/search", q=token)
+            for hit in hits:
+                schema("SearchHit").validate(hit)
+            titles = {h["id"]: h["title"] for h in hits if h["kind"] == "news"}
+            assert {h["id"] for h in hits} == {adage, chinese}
+            assert titles[adage] == "ADAGE：年長者輔助化療加 oxaliplatin grade 3-5 毒性 58.4%"
+            assert "oxaliplatin grade 3-5" in titles[adage]
+            assert titles[chinese] == "".join(segments[chinese])
+            # Matching still reads search_text, which keeps its plain join: only the displayed title changed.
+            assert adage in {h["id"] for h in all_pages(client, "/search", q="oxaliplatingrade 3-5")}
+        finally:
+            conn.execute("delete from app.news where paper_id = %s", (pid,))
+            conn.execute("delete from app.papers where id = %s", (pid,))
+
+
 # --- withdrawn content ---------------------------------------------------------------------------------------------
 
 

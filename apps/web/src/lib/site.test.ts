@@ -8,6 +8,7 @@ import {
   extractPmid,
   feedList,
   formatWeekSummary,
+  headline,
   paperPath,
   plateKicker,
   specialtyPath,
@@ -494,5 +495,24 @@ describe("navigation, reading log and feeds mirrored from sitegen", () => {
         paperPath(p),
       ),
     ).toEqual(["/papers/ai-tme/"]);
+  });
+});
+
+describe("a news headline as plain text (#547)", () => {
+  it("puts one space between Latin segments and leaves Chinese ones joined", () => {
+    const adage = {
+      ...story("adage", "p"),
+      headline: [
+        "ADAGE：",
+        "年長者輔助化療加 oxaliplatin",
+        "grade 3-5 毒性 58.4%",
+      ],
+    };
+    expect(headline(adage)).toBe(
+      "ADAGE：年長者輔助化療加 oxaliplatin grade 3-5 毒性 58.4%",
+    );
+    expect(headline(adage)).toContain("oxaliplatin grade 3-5");
+    const chinese = ["年長者：", "輔助化療", "毒性較高"];
+    expect(headline({ headline: chinese })).toBe(chinese.join(""));
   });
 });

@@ -44,6 +44,7 @@ from psycopg.rows import dict_row
 
 from guthub_api.conference import season_on
 from guthub_api.daily import TAIPEI, Candidate, collect, collect_window, item_text, pick_text, ranked, site_link
+from guthub_api.headline import plain_headline
 from guthub_api.story import collapse_same_story
 
 LINE_API = "https://api.line.me"
@@ -127,7 +128,7 @@ def _titles_for_paths(conn: Any, paths: set[str]) -> list[str]:
         )
     if news_ids:
         titles.extend(
-            "".join(r["headline"]) if isinstance(r["headline"], list) else str(r["headline"])
+            plain_headline(r["headline"]) if isinstance(r["headline"], list) else str(r["headline"])
             for r in cur.execute("select headline from app.public_news where id = any(%s)", (news_ids,)).fetchall()
             if r.get("headline")
         )
