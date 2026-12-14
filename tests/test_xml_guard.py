@@ -498,6 +498,16 @@ def _legacy_variant(old: str, new: str) -> str:
     return variant
 
 
+_LEGACY_URL = "http://www.ncbi.nlm.nih.gov/corehtml/query/DTD/pubmed_140101.dtd"
+
+
+def _legacy_url_variant(old: str, new: str) -> str:
+    """The legacy declaration with one part of its system URL swapped, leaving the public ID as it is."""
+    url = _LEGACY_URL.replace(old, new)
+    assert url != _LEGACY_URL, old
+    return _legacy_variant(_LEGACY_URL, url)
+
+
 DIFFERENT_LOCATION = {
     "other-host": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlm.nih.example"),
     "host-suffix": NCBI_DECL.replace("dtd.nlm.nih.gov/", "dtd.nlm.nih.gov.evil.example/"),
@@ -539,6 +549,22 @@ DIFFERENT_LOCATION = {
     "legacy-no-slash-after-dtd-dir": _legacy_variant("/corehtml/query/DTD/", "/corehtml/query/DTD"),
     "legacy-other-top-dir": _legacy_variant("/corehtml/query/DTD/", "/other/query/DTD/"),
     "legacy-traversal-after-dtd-dir": _legacy_variant("/corehtml/query/DTD/", "/corehtml/query/DTD/../"),
+    # Every other token of the legacy URL is required and literal too: one missing or swapped part each (#544).
+    "legacy-no-dtd-suffix": _legacy_url_variant("140101.dtd", "140101"),
+    "legacy-no-pubmed-prefix": _legacy_url_variant("pubmed_140101", "140101"),
+    "legacy-no-www": _legacy_url_variant("//www.ncbi.", "//ncbi."),
+    "legacy-no-slash-before-corehtml": _legacy_url_variant(".gov/corehtml/", ".govcorehtml/"),
+    "legacy-no-slash-before-query": _legacy_url_variant("/corehtml/query/", "/corehtmlquery/"),
+    "legacy-no-slash-before-dtd-dir": _legacy_url_variant("/query/DTD/", "/queryDTD/"),
+    "legacy-ftp-scheme": _legacy_url_variant("http://", "ftp://"),
+    "legacy-no-scheme": _legacy_url_variant("http://", ""),
+    "legacy-scheme-relative": _legacy_url_variant("http://", "//"),
+    "legacy-empty-scheme": _legacy_url_variant("http://", "://"),
+    "legacy-other-ncbi-label": _legacy_url_variant("www.ncbi.nlm", "www.evil.nlm"),
+    "legacy-other-nlm-label": _legacy_url_variant("ncbi.nlm.nih", "ncbi.evil.nih"),
+    "legacy-other-nih-label": _legacy_url_variant("nlm.nih.gov", "nlm.evil.gov"),
+    "legacy-other-tld": _legacy_url_variant("nih.gov/", "nih.com/"),
+    "legacy-other-query-dir": _legacy_url_variant("/corehtml/query/DTD/", "/corehtml/evil/DTD/"),
     # dtd.nlm.nih.gov is allowed over https only; the legacy www.ncbi.nlm.nih.gov location keeps http too.
     "plain-http": NCBI_DECL.replace("https://dtd.nlm.nih.gov/", "http://dtd.nlm.nih.gov/"),
 }
@@ -658,7 +684,7 @@ fetch_pubmed.time.sleep = lambda s: None
 sys.argv = ["fetch_pubmed.py", "--topic", "mCRC-BRAF-V600E", "--dry-run"]
 fetch_pubmed.main()
 """
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "PYTHONDONTWRITEBYTECODE")}
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG")}
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=False
     )
@@ -872,7 +898,7 @@ def test_the_guard_imports_where_the_worker_runs(cwd: str, path: str, imports: s
         f"import sys; sys.path.insert(0, {str(ROOT / path)!r}); {imports}; "
         "from newsroom.xml_guard import safe_fromstring; print(safe_fromstring.__module__)"
     )
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "PYTHONDONTWRITEBYTECODE")}
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG")}
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", code], cwd=ROOT / cwd, env=env, capture_output=True, text=True, check=False
     )
