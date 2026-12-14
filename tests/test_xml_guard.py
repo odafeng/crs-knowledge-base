@@ -490,6 +490,14 @@ def test_the_fixture_carries_the_doctype_paul_verified() -> None:
     assert ncbi_doctype_end(real, 0) == len(real)
 
 
+def _legacy_variant(old: str, new: str) -> str:
+    """The accepted legacy www.ncbi.nlm.nih.gov declaration with one part swapped; fails if `old` is not in it."""
+    legacy = NCBI_ACCEPTED["older-ncbi-location"]
+    variant = legacy.replace(old, new)
+    assert variant != legacy, old
+    return variant
+
+
 DIFFERENT_LOCATION = {
     "other-host": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlm.nih.example"),
     "host-suffix": NCBI_DECL.replace("dtd.nlm.nih.gov/", "dtd.nlm.nih.gov.evil.example/"),
@@ -519,6 +527,18 @@ DIFFERENT_LOCATION = {
         "www.ncbi.nlm.nih.gov", "www.ncbi.nlm.nihXgov"
     ),
     "legacy-extension-dot-replaced": NCBI_ACCEPTED["older-ncbi-location"].replace("140101.dtd", "140101Xdtd"),
+    # The legacy branch's six-digit file date and its /corehtml/query/DTD/ path are as strict as the current ones (#540).
+    "legacy-short-file-date": _legacy_variant("pubmed_140101", "pubmed_14010"),
+    "legacy-long-file-date": _legacy_variant("pubmed_140101", "pubmed_1401011"),
+    "legacy-letter-in-file-date": _legacy_variant("pubmed_140101", "pubmed_14010a"),
+    "legacy-letter-o-in-file-date": _legacy_variant("pubmed_140101", "pubmed_1401O1"),
+    "legacy-fullwidth-digit-in-file-date": _legacy_variant("pubmed_140101", "pubmed_14０101"),
+    "legacy-lowercase-dtd-dir": _legacy_variant("/corehtml/query/DTD/", "/corehtml/query/dtd/"),
+    "legacy-other-dtd-dir": _legacy_variant("/corehtml/query/DTD/", "/corehtml/query/DTD2/"),
+    "legacy-corehtml-slash-replaced": _legacy_variant("/corehtml/query/DTD/", "/corehtmlXquery/DTD/"),
+    "legacy-no-slash-after-dtd-dir": _legacy_variant("/corehtml/query/DTD/", "/corehtml/query/DTD"),
+    "legacy-other-top-dir": _legacy_variant("/corehtml/query/DTD/", "/other/query/DTD/"),
+    "legacy-traversal-after-dtd-dir": _legacy_variant("/corehtml/query/DTD/", "/corehtml/query/DTD/../"),
     # dtd.nlm.nih.gov is allowed over https only; the legacy www.ncbi.nlm.nih.gov location keeps http too.
     "plain-http": NCBI_DECL.replace("https://dtd.nlm.nih.gov/", "http://dtd.nlm.nih.gov/"),
 }
