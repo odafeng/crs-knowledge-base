@@ -3,6 +3,8 @@
 # Runtime environment: GUTHUB_CONTENT_DATABASE_URL, ANTHROPIC_API_KEY, GH_TOKEN, GITHUB_REPOSITORY; optional
 # NCBI_API_KEY, LINE_CHANNEL_ACCESS_TOKEN, LINE_USER_ID.
 FROM python:3.12-slim
+# The XML guard (#530) assumes a current libexpat and the slim tag floats: fail the build below expat 2.7.0 (#535).
+RUN python -c "import pyexpat; v = tuple(int(p) for p in pyexpat.EXPAT_VERSION.split('_')[1].split('.')); assert v >= (2, 7, 0), pyexpat.EXPAT_VERSION"
 
 # gh opens the review issues for held papers; pinned and checked against the release checksums.
 ARG GH_VERSION=2.103.3
