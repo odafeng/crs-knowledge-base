@@ -500,6 +500,12 @@ DIFFERENT_LOCATION = {
     "file-scheme": NCBI_DECL.replace("https://dtd.nlm.nih.gov/ncbi/pubmed/out/", "file:///etc/"),
     "other-extension": NCBI_DECL.replace(".dtd", ".ent"),
     "other-public-prefix": NCBI_DECL.replace("-//NLM//DTD PubMedArticle", "-//NLM//DTD Evil"),
+    # Each dot of the host is a literal dot, not "any character" (#535).
+    "host-first-dot-replaced": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtdXnlm.nih.gov"),
+    "host-second-dot-replaced": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlmXnih.gov"),
+    "host-third-dot-replaced": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlm.nihXgov"),
+    # dtd.nlm.nih.gov is allowed over https only; the legacy www.ncbi.nlm.nih.gov location keeps http too.
+    "plain-http": NCBI_DECL.replace("https://dtd.nlm.nih.gov/", "http://dtd.nlm.nih.gov/"),
 }
 
 
@@ -533,6 +539,28 @@ NON_DIGIT_DATES = {
 @pytest.mark.parametrize("decl", NON_DIGIT_DATES.values(), ids=NON_DIGIT_DATES.keys())
 @pytest.mark.parametrize("reader", EFETCH_READERS)
 def test_a_non_digit_in_the_date_segment_is_rejected(
+    reader: str, decl: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
+) -> None:
+    assert ncbi_doctype_end(decl, 0) is None
+    _fake, run = EFETCH_READERS[reader](monkeypatch, _efetch_body(decl))
+    _assert_refused(_refusal(reader, run), NOT_ALLOWLISTED)
+    assert no_parse == []
+
+
+# Days written in digits but outside 1..31 (#535); the accepted days are covered by PLAUSIBLE_DATES.
+OUT_OF_RANGE_DAYS = {
+    "day-0th": _ncbi_variant("0th January 2026", "260100"),
+    "day-00th": _ncbi_variant("00th January 2026", "260100"),
+    "day-32nd": _ncbi_variant("32nd January 2026", "260132"),
+    "day-33rd": _ncbi_variant("33rd January 2026", "260133"),
+    "day-40th": _ncbi_variant("40th January 2026", "260140"),
+    "day-99th": _ncbi_variant("99th January 2026", "260199"),
+}
+
+
+@pytest.mark.parametrize("decl", OUT_OF_RANGE_DAYS.values(), ids=OUT_OF_RANGE_DAYS.keys())
+@pytest.mark.parametrize("reader", EFETCH_READERS)
+def test_a_day_outside_1_to_31_is_rejected(
     reader: str, decl: str, monkeypatch: pytest.MonkeyPatch, no_parse: list[Any]
 ) -> None:
     assert ncbi_doctype_end(decl, 0) is None
