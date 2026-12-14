@@ -504,6 +504,21 @@ DIFFERENT_LOCATION = {
     "host-first-dot-replaced": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtdXnlm.nih.gov"),
     "host-second-dot-replaced": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlmXnih.gov"),
     "host-third-dot-replaced": NCBI_DECL.replace("dtd.nlm.nih.gov", "dtd.nlm.nihXgov"),
+    "extension-dot-replaced": NCBI_DECL.replace("250101.dtd", "250101Xdtd"),
+    # The same for the legacy www.ncbi.nlm.nih.gov branch: each host dot and the dot of .dtd (#537).
+    "legacy-host-first-dot-replaced": NCBI_ACCEPTED["older-ncbi-location"].replace(
+        "www.ncbi.nlm.nih.gov", "wwwXncbi.nlm.nih.gov"
+    ),
+    "legacy-host-second-dot-replaced": NCBI_ACCEPTED["older-ncbi-location"].replace(
+        "www.ncbi.nlm.nih.gov", "www.ncbiXnlm.nih.gov"
+    ),
+    "legacy-host-third-dot-replaced": NCBI_ACCEPTED["older-ncbi-location"].replace(
+        "www.ncbi.nlm.nih.gov", "www.ncbi.nlmXnih.gov"
+    ),
+    "legacy-host-fourth-dot-replaced": NCBI_ACCEPTED["older-ncbi-location"].replace(
+        "www.ncbi.nlm.nih.gov", "www.ncbi.nlm.nihXgov"
+    ),
+    "legacy-extension-dot-replaced": NCBI_ACCEPTED["older-ncbi-location"].replace("140101.dtd", "140101Xdtd"),
     # dtd.nlm.nih.gov is allowed over https only; the legacy www.ncbi.nlm.nih.gov location keeps http too.
     "plain-http": NCBI_DECL.replace("https://dtd.nlm.nih.gov/", "http://dtd.nlm.nih.gov/"),
 }
