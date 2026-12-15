@@ -27,3 +27,6 @@ Nothing on the site marks a paper as new except its listing date, `coalesce(revi
 - The listing date of a backfilled paper is the day it was added. The page's year and journal say when it was actually published.
 - The flag is one more rule each future "new" surface must respect. A new list built on `publishedAt()` without `updates()` would show backfilled papers as new.
 - Each run costs money (about USD 0.08 per model call at 2026-12 prices). It needs the maintainer's go-ahead and a Cloud Run job execution with the backfill arguments.
+
+### Note (#566)
+Paper Watch's publish path (`scripts/publish.py`, `build_entry`) writes `reviewedAt` and `review.publishedAt` as today and never writes `addedAt`. So `app.papers.added_at` is only filled for papers added by hand, where `import_content.py` maps `addedAt` to `added_at`. For Paper Watch papers the listing date above therefore comes from `review_published_at`, the first term of the coalesce. `added_at` is not deprecated: `daily.py` and `content.py` in apps/api, `publishedAt` in apps/web `site.ts`, the `public_papers` view and the OpenAPI contract still read it.
