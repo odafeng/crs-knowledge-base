@@ -6,6 +6,8 @@
 | --- | --- |
 | `supabase/migrations/20261216010000_news_event_niche2_colon_rev2.sql` | Newsroom 事件 `2026-12-14-09f12943a3`（NICHE-2） |
 
+狀態：已於 2026-12-16 部署到 prod，部署紀錄見第 8 節。
+
 ADAGE 的 `paper_domain` 已由 12/15 的 taxonomy backfill 寫對（`colorectal-oncology`，primary），所以 ADAGE 的 migration 不在這個 PR；前台 `topic_key` 與 tags 的問題留到 #549。
 
 在沒有這筆資料的資料庫（本機、CI）上，這個 migration 不寫入任何列，也不會 RAISE。測試在 `apps/api/tests/test_migration_547_pr2_db.py`。
@@ -27,6 +29,8 @@ ADAGE 的 `paper_domain` 已由 12/15 的 taxonomy backfill 寫對（`colorectal
 rev2 的 `correction_note`：「內容依 CancerNetwork 報導與 Lancet 摘要，未核對全文」。
 
 ## 2. 部署前快照（唯讀，staging 與正式各跑一次並留存結果）
+
+**硬性規則：今後所有 data-only migration，部署前必須先跑 S1–S5 快照並把結果留存（快照可以留數字、布林值和列舉值（例如 `review_status`）；文字欄位（標題、claims 這類自由文字）只留 `is_null` 和 `md5`，不留原文。不是 null 的 `display_title` 原文只能寫進 [待部署] issue，不能貼在群組。留在部署紀錄，例如 PR 或 [待部署] issue 的留言）；沒有快照，不准部署。**
 
 ### S0. go/no-go 閘門（唯讀，staging 與正式各跑一次，只回數字與布林值）
 
@@ -91,7 +95,7 @@ select (
 
 ### S1–S5. 快照
 
-migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。
+migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。#555 部署前在 prod 沒有跑這一段，這兩個原值沒有快照；事後補上的值見第 8 節（display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值，`review_status` 部署前 = auto，見第 8 節）。
 
 ```sql
 -- S1. NICHE-2 事件本身
@@ -164,7 +168,7 @@ select
 
 ### S1–S5 比對
 
-再跑一次 S1–S5，和部署前比：
+再跑一次 S1–S5，和部署前比（#555 在 prod 部署前沒有跑 S1–S5，這次只能看部署後的數字，見第 8 節）：
 
 | 檢查 | 預期 |
 | --- | --- |
@@ -198,7 +202,7 @@ from app.news_revisions where event_id = '2026-12-14-09f12943a3' order by revisi
 
 正式庫的退回只有一種做法：新增 rev3，內容抄 rev1，不刪 rev2（ADR-0031 只增不改）。以下 SQL 是「屆時新增 data migration 的內容」，不是現在要在任何資料庫直接執行的東西（ADR-0049）。
 
-把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值（`display_title` 原本是 null 就寫 `null`，不加引號）。
+把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值。`review_status` 填部署前 S1 快照留下的列舉值。`display_title` 依快照留下的 `display_title is null` 處理：原本是 null 就寫 `null`（不加引號）。原本不是 null 時，快照只留下 `is_null` 和 `md5`，沒有原文；原文只能從 [待部署] issue 取得（如果當時有寫進去）。如果那裡也沒有，這份 runbook 不另外定義做法，不能猜。#555 在 prod 沒有部署前的 S1 快照：display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值；`review_status` 部署前 = auto（見第 8 節），所以 #555 的 rev3 回滾 SQL 已填 `review_status = 'auto'`、`display_title = null`。Lancet 那列：prod 的 S0 `lancet_rows_before` 是 0，所以要寫刪除那段。
 
 ```sql
 with cur as (
@@ -237,8 +241,8 @@ moved as (
   update app.news_events e
   set current_revision_id = rev3.id,
       evidence_status = 'press_release',
-      review_status = '<S1 的 review_status>',
-      display_title = '<S1 的 display_title>',
+      review_status = 'auto',
+      display_title = null,
       updated_at = now()
   from cur, rev3
   where e.id = cur.event_id
@@ -285,7 +289,7 @@ rev3 migration 部署後要確認：
 
 #### 例外：直接刪 rev2（只限 staging，或正式庫還沒 revalidate 時）
 
-只有這種情況可以刪 rev2：staging，或正式庫已套用 migration、但還沒 revalidate `guthub-content`（沒有任何讀者看過 rev2）。正式庫即使符合這個例外，仍然要寫成新的 data migration 走 PR（ADR-0049）；staging 可以直接執行。已經 revalidate 之後，一律走 rev3。
+只有這種情況可以刪 rev2：staging，或正式庫已套用 migration、但還沒 revalidate `guthub-content`（沒有任何讀者看過 rev2）。正式庫即使符合這個例外，仍然要寫成新的 data migration 走 PR（ADR-0049）；staging 可以直接執行。已經 revalidate 之後，一律走 rev3。#555 的正式庫已在 2026-12-16 02:17（台北）revalidate，所以這個例外對正式庫已不適用，只剩 staging 可用。
 
 ```sql
 update app.news_events e
@@ -315,13 +319,15 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 刪 `news_event_sources` 那段只在 S3 快照裡沒有那個 URL 時才寫。rev2 的 claims 會隨 on delete cascade 一起刪掉；rev1 不動。
 
-## 5. 部署後步驟（Paul 安排，不在這個 PR 裡做）
+## 5. 部署步驟（Paul 安排，不在這個 PR 裡做）
 
-1. 合併後依 ADR-0024 先自動部署到 staging；在 staging 跑 S0（第 2 節）與 S1–S5、第 3 節查詢。staging 沒有這筆資料時這個 migration 是 no-op，列數應完全不變。
-2. 正式部署前，在 prod 跑 S0（含 S0 補充）與 S1–S5 並留存結果。prod 的 `rev1_rows` 必須剛好是 1，`migration_precondition_match` 也必須 = 1，不是 1 就不部署 NICHE-2，條件不放寬；`rev1_claims_with_term` 大於 0 就另開 issue。
-3. 用 `Deploy production` 部署（ADR-0024、ADR-0049）跑 migration，再 revalidate `guthub-content` tag（`apps/web/src/lib/content.ts` 的 `CONTENT_TAG`）。
-4. 跑部署後硬檢查（第 3 節，五個欄位）：rev2 剛好 1 列、`current_revision_id` 換成 rev2、revisions 剛好比 S0 多 1 列、證據狀態是 `peer_reviewed`、rev2 的 `created_by` 是 `migration:#547`；任一項不是 true 就算部署失敗，要回報，退回走第 4a。再跑 S1–S5 比對。
-5. staging 與正式各看一次：
+1. staging 先自動部署（ADR-0024），在 staging 跑 S0（含 S0 補充）、S1–S5、第 3 節查詢；staging 沒有這筆資料時是 no-op、列數完全不變。
+2. prod 跑 S0（含 S0 補充）：`rev1_rows` 與 `migration_precondition_match` 都必須 = 1，不是 1 就不部署 NICHE-2、條件不放寬；`rev1_claims_with_term` 大於 0 就另開 issue（見 #556）。
+3. **S0 之後、觸發部署之前的閘門：prod 跑 S1–S5 快照並留存；沒有快照不准觸發部署**（#555 就是漏了這一步）。
+4. 用 `Deploy production` 部署（ADR-0024、ADR-0049）。
+5. revalidate：部署流程最後的「Revalidate the site after migrations」步驟（見 `docs/runbook-cutover.md`），沒有自動執行時手動 `POST /api/revalidate/`（`guthub-content` tag，`apps/web/src/lib/content.ts` 的 `CONTENT_TAG`）。
+6. 跑部署後硬檢查（第 3 節，五個欄位）：rev2 剛好 1 列、`current_revision_id` 換成 rev2、revisions 剛好比 S0 多 1 列、證據狀態是 `peer_reviewed`、rev2 的 `created_by` 是 `migration:#547`；再跑 S1–S5 比對與驗證查詢。任一項不是 true 就算部署失敗，要回報，退回走第 4a。
+7. staging 與正式各看一次頁面：
    - `/news/events/2026-12-14-09f12943a3/`：修訂版本 v2、證據狀態「同儕審查文獻」、更正說明、兩個來源。
 
 ## 6. 不會觸發的東西，以及會跟著變的東西
@@ -344,4 +350,70 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 - rev1 的 uuid 不公開，也不能查正式資料庫。比對條件因此用事件 id、`revision_number = 1`、五個欄位的完整現值逐字相等，再加上 `evidence_status = 'press_release'`。rev1 文字是 operator 從公開頁面取得的。
 - Lancet 來源的 `source_kind` 用 `related`，比照 `newsroom/story.py` 為同一則事件補外部網址時的寫法；`publisher` 寫 `The Lancet`，不是 pipeline 慣用的主機名稱（會是 `doi.org`）。
 - 有寫一列 `news_review_actions`（`revise`，`migration:#547`），比照 publisher.py；沒有寫 `publish_events`。
-- `news_claims` 照 rev1 原樣複製。claim 內容不公開，這次沒有核對；如果 claim 文字裡也寫「大腸癌」，rev2 的 claims 會保留原字。
+- `news_claims` 照 rev1 原樣複製。claim 內容不公開，這次沒有核對內容；prod 的 S0 `rev1_claims_with_term` 是 2，所以 rev2 複製過去的 claims 也會保留原字（部署後沒有另外查 rev2，見 #556）。
+
+## 8. 實際部署紀錄（#555，2026-12-16，台北時間）
+
+只記數字、布林值、列舉值和 `is_null` 這類值，不記內容文字。
+
+### 部署
+
+| 項目 | 結果 |
+| --- | --- |
+| merge commit | `b4f22db` |
+| Deploy production run | `49612025109` |
+| API revision | `guthub-api-00078-mng` |
+| 套用 migration | 02:13 |
+| revalidate | 02:17，HTTP 200 |
+| staging | no-op（沒有任何 #547 寫入的列、近 2 小時也沒有變動） |
+
+### S0（prod，部署前）
+
+| 欄位 | 值 |
+| --- | --- |
+| `migration_precondition_match` | 1 |
+| `rev1_rows` | 1 |
+| `revisions_total` | 1 |
+| `current_is_rev1` | true |
+| `rev1_claims_with_term` | 2（見 #556） |
+| `lancet_rows_before` | 0 |
+| `cancernetwork_published_at_null` | false（CancerNetwork 那列有日期，所以每日精選的期刊欄排序不受 Lancet 那列影響，照第 6 節） |
+
+### 部署後硬檢查（Archer 在 prod 跑）
+
+五項全部 true：`exactly_one_rev2`、`current_is_rev2`、`revisions_plus_one`、`evidence_peer_reviewed`、`rev2_by_migration`。
+
+### S1（prod，部署前的原值與部署後的值）
+
+部署前的原值（#555 沒有留存部署前的 S1 快照，以下是事後補上的）：
+
+- display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值
+- review_status 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）
+
+部署後的值：
+
+| 欄位 | 值 |
+| --- | --- |
+| `review_status = 'revised'` | true（沒有部署前的原值） |
+| `display_title is null` | true（沒有部署前的原值） |
+
+這次沒有留到 S1 的值，但不影響回滾：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。
+
+### 驗證與 S2–S3（prod，部署後）
+
+| 檢查 | 結果 |
+| --- | --- |
+| V1 | `paper_domains` 229 列，部署後沒有變動，`migration:#547` 寫入 0 列 |
+| V2 | 沒有 domain 列的論文 0 篇 |
+| V3 | 共 2 個 revision，`migration:#547` 寫入 1 列 |
+| claims | rev2 claims 筆數與 rev1 相符（21／21），符合原樣複製的預期 |
+| sources | 2（其中 Lancet 1 列，`published_at` 為 null） |
+| review_actions | 2 |
+
+### 偏差
+
+部署前沒有跑 S1–S5 快照（漏了），所以「列數不變」是用「部署後沒有變動列」來佐證，不是和部署前快照逐項比對。後果與處置：已加上第 2 節與第 5 節的硬性規則（沒有快照不准部署）。
+
+### 退回狀態
+
+不需要退回。因為 prod 已在 02:17 revalidate，之後如果真的要退回，只能走 4a 的 rev3，不能用「直接刪 rev2」的例外。部署前沒有 S1 快照，但這不影響回滾的內容：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值（見上面 S1）；`review_status` 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）。
