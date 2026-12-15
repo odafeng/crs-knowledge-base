@@ -158,6 +158,7 @@ gcloud iam workload-identity-pools providers update-oidc github-oidc --project=g
      URL=$(gcloud run services describe guthub-api --project=$P --region=asia-northeast1 --format='value(status.url)')
      curl -sf "$URL/api/v1/health"
      ```
+   - **data-only migration 的部署前快照閘門（硬性規則）**：所有 data-only migration（隱藏新聞、改 revision、補資料等），prod 的部署順序是「唯讀前置查詢（S0，確認 migration 的條件會成立）→ 跑 S1–S5 這類部署前快照並留存 → 才觸發 Deploy production」；沒有快照不准部署。快照與驗證只能是 select，只留數字與布林值。範例見 `docs/runbook-547-pr2-data-fixes.md`。
    - **隱藏新聞與 revalidate（ADR-0049）**：依 ADR-0049，隱藏新聞用 migration 做（設定 `hidden_at`）。從 #431 起，production 部署只要 migrations 和 API 兩個步驟都成功，最後的「Revalidate the site after migrations」步驟就會自動清掉網站快取，所以用 migration 隱藏新聞不需要另外呼叫 revalidate。自動 revalidate 要**同時**符合兩個設定才會執行：`DEPLOY_REVALIDATE_ENABLED=true`，而且 `DEPLOY_REVALIDATE_ORIGIN` 已設成 `https://guthub.tw`（兩者缺一，不會自動清快取：沒開 `DEPLOY_REVALIDATE_ENABLED` 時整個步驟被跳過，開了卻沒設 origin 時這一步失敗）；另外要是 production、migrations 和 API 兩步都成功。production 資料庫一律不允許直接下 SQL，包括維護者自己的 SQL：資料變更（含隱藏新聞）只能寫成 PR 裡的 migration，經 CI 與審查後由部署套用，所以不存在「直接 SQL 沒觸發 revalidate」的正常情境；真的發生過這種情況（例如緊急處置後補記錄），要手動 `POST /api/revalidate/`。
 
 9. **恢復寫入**，重新啟用 `paper-accept.yml` 與 `unpublish.yml`。它們讀到 `data/WRITER=postgres` 後只會啟動 `content-requests` job。
