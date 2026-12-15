@@ -1,13 +1,14 @@
-# #547 PR2 資料修正：NICHE-2 revision 2 與 ADAGE 專科分類
+# #547 PR2 資料修正：NICHE-2 revision 2
 
-兩個 data-only migration，彼此獨立，退回也各自獨立：
+一個 data-only migration：
 
 | 檔案 | 動到的東西 |
 | --- | --- |
 | `supabase/migrations/20261216010000_news_event_niche2_colon_rev2.sql` | Newsroom 事件 `2026-12-14-09f12943a3`（NICHE-2） |
-| `supabase/migrations/20261216010100_paper_domain_adage_adjuvant.sql` | 新聞 `aparicio-digliverdis-2026-adagetolerance` 背後那篇論文的 `app.paper_domains`（ADAGE，分類依 #548） |
 
-在沒有這兩筆資料的資料庫（本機、CI）上，兩個檔都不寫入任何列，也不會 RAISE。測試在 `apps/api/tests/test_migration_547_pr2_db.py`。
+ADAGE 的 `paper_domain` 已由 12/15 的 taxonomy backfill 寫對（`colorectal-oncology`，primary），所以 ADAGE 的 migration 不在這個 PR；前台 `topic_key` 與 tags 的問題留到 #549。
+
+在沒有這筆資料的資料庫（本機、CI）上，這個 migration 不寫入任何列，也不會 RAISE。測試在 `apps/api/tests/test_migration_547_pr2_db.py`。
 
 依 ADR-0049，正式資料庫不直接下寫入 SQL，維護者本人也一樣。下面的「退回」要寫成新的 data migration，走 PR 部署；「快照」與「驗證」只有 `select`。`$DB` 的組法見 `docs/runbook-cutover.md` 開頭。
 
@@ -21,7 +22,7 @@
 | `what_happened` 第 1 句 | …局部晚期錯配修復缺陷（dMMR）**大腸癌**病人中，術後追蹤中位數 58.7 個月時無人復發或死亡。 | …局部晚期錯配修復缺陷（dMMR）**結腸癌**病人中，術後追蹤中位數 58.7 個月時無人復發或死亡。 |
 | `clinical_relevance` 第 1 句 | …經免疫組織化學染色確認為 dMMR 的臨床第 2 或第 3 期**大腸腺癌**。 | …經免疫組織化學染色確認為 dMMR 的臨床第 2 或第 3 期**結腸腺癌**。 |
 
-`clinical_relevance` 這句講的是 NICHE-2 的收案條件，「結腸腺癌」還要 Paul 確認用詞。
+`clinical_relevance` 第 1 句，Paul 已拍板用「結腸腺癌」（這句講的是 NICHE-2 的收案條件）。
 
 rev2 的 `correction_note`：「內容依 CancerNetwork 報導與 Lancet 摘要，未核對全文」。
 
@@ -54,12 +55,39 @@ select
 
 | 欄位 | 怎麼判斷 |
 | --- | --- |
-| `rev1_rows` | prod 必須剛好是 1。不是 1 就不部署 NICHE-2，比對條件（五欄全文 compare-and-set）不放寬，先查原因。staging 如果沒有這個事件，0 是預期，兩個 migration 都是 no-op。 |
+| `rev1_rows` | prod 必須剛好是 1。不是 1 就不部署 NICHE-2，比對條件（五欄全文 compare-and-set）不放寬，先查原因。staging 如果沒有這個事件，0 是預期，這個 migration 是 no-op。 |
+| `migration_precondition_match`（S0 補充） | prod 必須 = 1，否則不部署 NICHE-2，條件不放寬，否則 migration 會靜默 no-op 並被記為已套用。`rev1_rows = 1` 不證明五欄全文逐字相等，這一欄才是。 |
 | `revisions_total` | 記下來，是第 3 節部署後硬檢查的基準。 |
 | `current_is_rev1` | 應為 true。false（或事件不存在時是 NULL）代表 migration 的條件不成立、不會動任何列，先查原因。 |
-| `rev1_claims_with_term` | 大於 0 就另開 issue，不改這個 PR 的 migration（claims 原樣複製）。 |
+| `rev1_claims_with_term` | 大於 0 就另開 issue，不改這個 PR 的 migration（claims 原樣複製）。（問題見 #556） |
 | `lancet_rows_before` | 記下來；退回時用來判斷要不要刪 Lancet 那列（見 4a）。它和 S3 快照裡有沒有這個 URL 是同一件事。 |
 | `cancernetwork_published_at_null` | 回答第 6 節的每日精選期刊欄排序問題；true 表示 daily 的期刊欄可能從 CancerNetwork 變成 The Lancet。 |
+
+### S0 補充：migration 條件逐字比對
+
+```sql
+-- S0 補充欄位：與 migration 20261216010000（head a30d5cb）rev1 CTE 完全相同的條件，只把 select 換成 count、拿掉 for update
+select (
+  select count(*)
+  from app.news_events e
+  join app.news_revisions r on r.id = e.current_revision_id
+  where e.id = '2026-12-14-09f12943a3'
+    and e.evidence_status = 'press_release'
+    and r.event_id = '2026-12-14-09f12943a3'
+    and r.revision_number = 1
+    and r.headline = 'NICHE-2 長期追蹤：術前 ipilimumab 加 nivolumab 用於局部晚期 dMMR 大腸癌，3 年無病存活率與 5 年整體存活率均為 100%'
+    and r.what_happened = '發表於 The Lancet 的第 2 期 NICHE-2 試驗長期結果顯示，在 111 位符合計畫書（per-protocol）族群的局部晚期錯配修復缺陷（dMMR）大腸癌病人中，術後追蹤中位數 58.7 個月時無人復發或死亡。3 年無病存活率（DFS）為 100%，超過預設的 93% 成功門檻；5 年整體存活率（OS）為探索性事後分析終點，亦為 100%。納入 4 位被排除病人的事後意向治療分析，3 年 DFS 為 99%。病理反應率 98%（109/111），其中主要病理反應 95%、病理完全反應 68%，所有病人皆達 R0 切除。治療方式為第 1 天給予一劑 ipilimumab 1 mg/kg，第 1 與第 15 天各給予一劑 nivolumab 3 mg/kg，並於 6 週內手術。第 3 或 4 級治療相關不良事件發生率為 4%。'
+    and r.why_it_matters = '此試驗收錄的病人中 64% 為臨床 T4 腫瘤，屬於局部晚期族群；短療程術前免疫治療後，在約 5 年的追蹤期間內符合計畫書族群無復發或死亡。作者群認為結果支持將術前免疫檢查點阻斷納入標準治療的一部分，並指出 NICHE-2 做法已被納入荷蘭的治療指引，且已取得數個國家級的法規核准。報導亦引述其他試驗作為對照背景：FOxTROT 試驗中 dMMR 大腸癌病人對術前化療的病理反應率為 7%、3 年復發率為 21%，但作者提醒跨試驗比較受分期與設計差異所限。'
+    and r.clinical_relevance = '對大腸直腸外科團隊而言，本研究的適用對象為未曾治療、無轉移、可切除、經免疫組織化學染色確認為 dMMR 的臨床第 2 或第 3 期大腸腺癌。術前療程短，手術於 6 週內進行，且所有病人均達 R0 切除。ctDNA 方面，以 tumor-informed 的 Signatera 檢測，基線可偵測到 ctDNA 的病人中有 82% 於術前清除，術後 3 週所有病人皆為 ctDNA 陰性；但術前 ctDNA 對殘存病理病灶的特異度為 93%、敏感度僅 35%，作者指出可能漏掉相當比例仍有殘存病灶的病人，因此依本報導資料，術前 ctDNA 陰性不宜單獨作為判定無殘存腫瘤的依據。'
+    and r.evidence_limitations = 'NICHE-2 為單臂、第 2 期試驗，於荷蘭 6 家醫院進行，作者自承缺乏對照組為其限制。主要存活數據來自 111 位符合計畫書族群；5 年 OS 為探索性事後分析終點，意向治療分析亦為事後分析。與 FOxTROT、ATOMIC 的比較屬跨試驗比較，受分期與設計差異所限。此外，本短訊依據的是 CancerNetwork 的新聞報導，而非 The Lancet 原始論文全文；報導未列出核准國家或各國核准的具體範圍，也未提供詳細的不良事件分項。'
+    and not exists (
+      select 1 from app.news_revisions later
+      where later.event_id = '2026-12-14-09f12943a3' and later.revision_number > 1
+    )
+) as migration_precondition_match;  -- prod 必須 = 1
+```
+
+這個查詢和 migration 的 rev1 CTE 條件完全相同（只把 select 換成 count、拿掉 for update）。`rev1_rows = 1` 只證明有一列 revision 1，不證明五欄全文逐字相等；`migration_precondition_match` 才是。prod 必須 = 1，否則不部署 NICHE-2，條件不放寬，否則 migration 會靜默 no-op 並被記為已套用。
 
 ### S1–S5. 快照
 
@@ -100,7 +128,7 @@ select
   (select md5(string_agg(to_jsonb(d)::text, '|' order by d.paper_id, d.domain_slug)) from app.paper_domains d)
     as paper_domains_md5;
 
--- S5. 沒有任何 domain 列的論文（預期只有 ADAGE 那一篇）
+-- S5. 沒有任何 domain 列的論文（預期 0 篇）
 select p.id, p.slug, p.topic_key, n.id as news_id
 from app.papers p left join app.news n on n.paper_id = p.id
 where not exists (select 1 from app.paper_domains d where d.paper_id = p.id)
@@ -111,7 +139,7 @@ S1 的 `evidence_status` 不是 `press_release`、S2 的 `revisions` 不是 1，
 
 ## 3. 部署後驗證（唯讀）
 
-再跑一次 S1–S5，和部署前比：
+部署後先跑硬檢查，再跑 S1–S5 與驗證查詢。
 
 ### 部署後硬檢查（任一項是 false 就算部署失敗）
 
@@ -127,35 +155,35 @@ select
   (select count(*) from app.news_revisions
      where event_id = '2026-12-14-09f12943a3') = <S0 的 revisions_total> + 1      as revisions_plus_one,
   (select evidence_status from app.news_events
-     where id = '2026-12-14-09f12943a3') = 'peer_reviewed'                        as evidence_peer_reviewed;
+     where id = '2026-12-14-09f12943a3') = 'peer_reviewed'                        as evidence_peer_reviewed,
+  (select created_by from app.news_revisions
+     where event_id = '2026-12-14-09f12943a3' and revision_number = 2) = 'migration:#547' as rev2_by_migration;
 ```
 
-四個欄位必須全部是 true：rev2 剛好 1 列、`current_revision_id` 等於 rev2、revisions 剛好比 S0 的 `revisions_total` 多 1 列、證據狀態是 `peer_reviewed`。任一項不符（或查不到列）就算部署失敗，要回報，不繼續後面的步驟，退回走第 4a。
+五個欄位必須全部是 true：rev2 剛好 1 列、`current_revision_id` 等於 rev2、revisions 剛好比 S0 的 `revisions_total` 多 1 列、證據狀態是 `peer_reviewed`、rev2 的 `created_by` 是 `migration:#547`。任一項是 false、NULL 或查不到列就算部署失敗，要回報，不繼續後面的步驟，退回走第 4a。
 
 ### S1–S5 比對
+
+再跑一次 S1–S5，和部署前比：
 
 | 檢查 | 預期 |
 | --- | --- |
 | S1 | `evidence_status = 'peer_reviewed'`、`review_status = 'revised'`、`display_title` 為 null、`current_revision_id` 換成新 id、`updated_at` 變新；其他欄位不變 |
 | S2 | `revisions` +1、`claims` 增加的數量等於 rev1 的 claim 數、`sources` +1、`review_actions` +1 |
 | S3 | 多一列 `https://doi.org/10.1016/S0140-6736(26)01602-8`（`The Lancet`、`related`、`published_at` null），CancerNetwork 那列不變 |
-| S4 | `events` 不變；`revisions`、`claims`、`sources`、`review_actions` 的增量和 S2 一樣；`paper_domains` 恰好 +1；`papers_without_domain` 恰好 −1；`other_events_md5`、`other_revisions_md5` 與部署前相同 |
-| S5 | ADAGE 那篇消失（部署前只有它時就是 1 → 0），其他列不變 |
+| S4 | `events` 不變；`revisions`、`claims`、`sources`、`review_actions` 的增量和 S2 一樣；`paper_domains` 列數不變；`papers_without_domain` 維持 0；`other_events_md5`、`other_revisions_md5` 與部署前相同 |
+| S5 | 沒有 domain 列的論文維持 0 篇，其他列不變 |
 
-確認 `paper_domains` 只多了那一列、其他論文沒變：
+確認 `paper_domains` 列數不變、沒有 domain 列的論文維持 0 篇：
 
 ```sql
--- V1. 新增的那一列
-select pd.* from app.paper_domains pd
-join app.news n on n.paper_id = pd.paper_id
-where n.id = 'aparicio-digliverdis-2026-adagetolerance';
--- 預期 1 列：colorectal-oncology、is_primary true、colorectal-ctdna-adjuvant、{adjuvant-therapy}、1.0、migration:#547
+-- V1. paper_domains 列數：必須等於部署前 S4 的 paper_domains
+select count(*) as paper_domains from app.paper_domains;
 
--- V2. 除了這一列以外的 paper_domains，指紋要等於部署前的 S4.paper_domains_md5
-select md5(string_agg(to_jsonb(d)::text, '|' order by d.paper_id, d.domain_slug))
-from app.paper_domains d
-where not (d.assigned_by = 'migration:#547'
-           and d.paper_id = (select paper_id from app.news where id = 'aparicio-digliverdis-2026-adagetolerance'));
+-- V2. 沒有任何 domain 列的論文：必須維持 0 篇
+select count(*) as papers_without_domain
+from app.papers p
+where not exists (select 1 from app.paper_domains d where d.paper_id = p.id);
 
 -- V3. NICHE-2 新 revision
 select revision_number, headline, correction_note, model_name, created_by
@@ -164,7 +192,7 @@ from app.news_revisions where event_id = '2026-12-14-09f12943a3' order by revisi
 
 ## 4. 退回
 
-兩段彼此獨立，要退哪個就只寫哪個。每段都寫成一個新的 migration 檔，`supabase db push` 會把一個檔放在一個交易裡執行。條件都綁在 migration 寫入的標記上，沒套用過或已經退過時什麼都不改。
+只有一段退回（NICHE-2），寫成一個新的 migration 檔，`supabase db push` 會把一個檔放在一個交易裡執行。條件都綁在 migration 寫入的標記上，沒套用過或已經退過時什麼都不改。
 
 ### 4a. 退回 NICHE-2（`20261216010000`）
 
@@ -287,42 +315,29 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 刪 `news_event_sources` 那段只在 S3 快照裡沒有那個 URL 時才寫。rev2 的 claims 會隨 on delete cascade 一起刪掉；rev1 不動。
 
-### 4b. 退回 ADAGE（`20261216010100`）
-
-```sql
-delete from app.paper_domains pd
-using app.news n
-where n.id = 'aparicio-digliverdis-2026-adagetolerance'
-  and pd.paper_id = n.paper_id
-  and pd.domain_slug = 'colorectal-oncology'
-  and pd.assigned_by = 'migration:#547';
-```
-
 ## 5. 部署後步驟（Paul 安排，不在這個 PR 裡做）
 
-1. 合併後依 ADR-0024 先自動部署到 staging；在 staging 跑 S0（第 2 節）與 S1–S5、第 3 節查詢。staging 沒有這兩筆資料時兩個檔都是 no-op，列數應完全不變。
-2. 正式部署前，在 prod 跑 S0 與 S1–S5 並留存結果。prod 的 `rev1_rows` 必須剛好是 1，不是 1 就不部署 NICHE-2，條件不放寬；`rev1_claims_with_term` 大於 0 就另開 issue。
+1. 合併後依 ADR-0024 先自動部署到 staging；在 staging 跑 S0（第 2 節）與 S1–S5、第 3 節查詢。staging 沒有這筆資料時這個 migration 是 no-op，列數應完全不變。
+2. 正式部署前，在 prod 跑 S0（含 S0 補充）與 S1–S5 並留存結果。prod 的 `rev1_rows` 必須剛好是 1，`migration_precondition_match` 也必須 = 1，不是 1 就不部署 NICHE-2，條件不放寬；`rev1_claims_with_term` 大於 0 就另開 issue。
 3. 用 `Deploy production` 部署（ADR-0024、ADR-0049）跑 migration，再 revalidate `guthub-content` tag（`apps/web/src/lib/content.ts` 的 `CONTENT_TAG`）。
-4. 跑部署後硬檢查（第 3 節）：`current_revision_id` 換成 rev2，而且 revisions 剛好比 S0 多 1 列；任一項不符就算部署失敗，要回報，退回走第 4a。再跑 S1–S5 比對。
+4. 跑部署後硬檢查（第 3 節，五個欄位）：rev2 剛好 1 列、`current_revision_id` 換成 rev2、revisions 剛好比 S0 多 1 列、證據狀態是 `peer_reviewed`、rev2 的 `created_by` 是 `migration:#547`；任一項不是 true 就算部署失敗，要回報，退回走第 4a。再跑 S1–S5 比對。
 5. staging 與正式各看一次：
    - `/news/events/2026-12-14-09f12943a3/`：修訂版本 v2、證據狀態「同儕審查文獻」、更正說明、兩個來源。
-   - `/news/aparicio-digliverdis-2026-adagetolerance/`、那篇論文的 `/papers/<slug>/`、`/specialties/colorectal-oncology/`：論文出現在大腸直腸腫瘤專科底下，網址不變。
 
 ## 6. 不會觸發的東西，以及會跟著變的東西
 
 不會發出通知：
 
-- 推播（`apps/api/src/guthub_api/announce.py:139-146`）只挑 `published_at >= current_date - 2` 且還沒寫進 `app.news_event_push_announcements` 的事件，而且要 `NEWSROOM_NOTIFY_ENABLED` 打開。這兩個 migration 都不動 `published_at`，也不動 `news_event_push_announcements`。
+- 推播（`apps/api/src/guthub_api/announce.py:139-146`）只挑 `published_at >= current_date - 2` 且還沒寫進 `app.news_event_push_announcements` 的事件，而且要 `NEWSROOM_NOTIFY_ENABLED` 打開。這個 migration 不動 `published_at`，也不動 `news_event_push_announcements`。
 - 每日精選、LINE 早報（`daily.py:127`、`daily.py:146`，`line.py:107`、`line.py:161`）依 `first_published_at`（沒有時用 `published_at`）挑當天或過去 24 小時的事件，這兩欄都不動。LINE 每週統計（`line.py:458-511`）只讀 `app.line_broadcasts`。
 - 不寫 `app.publish_events`，也不呼叫 revalidate。`publisher.py:207-208` 的 revalidate 只在 publisher 自己的流程裡。
-- `supabase/migrations/` 裡沒有任何 trigger 掛在 `news_events`、`news_revisions`、`news_claims`、`news_event_sources`、`news_review_actions` 或 `paper_domains` 上。repo 裡也沒有 `pg_notify`。
+- `supabase/migrations/` 裡沒有任何 trigger 掛在 `news_events`、`news_revisions`、`news_claims`、`news_event_sources` 或 `news_review_actions` 上。repo 裡也沒有 `pg_notify`。
 - `scripts/display_title.py` 會補 `display_title` 為 null 的已發布事件（`:621-623`），但只在有人手動執行時跑，不會自動觸發。
 
 會跟著變的東西：
 
 - 事件頁、RSS/Atom 的 `<updated>`、sitemap 的 `lastmod` 會反映新的 `updated_at`（`apps/web/src/lib/seo.ts:378-386`、`:538-541`）。guid 不變（`seo.ts:279`、`:349`）。
 - 每日精選的期刊欄取 `sources` 排序後第一筆的 publisher（`daily.py:165`），排序是 `published_at desc nulls last, url`。Lancet 列的 `published_at` 是 null，所以只要 CancerNetwork 那列有日期就還是排第一。如果 S3 顯示 CancerNetwork 也是 null，排序改看 URL，`https://doi.org/...` 會排到前面。
-- ADAGE 論文會出現在 `/specialties/colorectal-oncology/`，該頁的 sitemap `lastmod` 可能跟著變（`seo.ts:518-524`）。論文網址（`apps/web/src/lib/site.ts:95-96`，用 slug）、sitemap 的論文列（`seo.ts:536`）、feed guid（`site.ts:457`，`paper/<slug>`）都不看 `paper_domains`。
 
 ## 7. 給 Quincy 判斷的點
 

@@ -1,7 +1,7 @@
-"""The two #547 data migrations against the real database: the NICHE-2 revision 2 and the ADAGE specialty row.
+"""The #547 NICHE-2 revision 2 data migration against the real database (the ADAGE migration is no longer in this PR).
 
-Each test opens one transaction on the test database, seeds what it needs, runs the migration files exactly as they
-are on disk and rolls everything back at the end, so nothing is left behind. A migration counts as having changed
+Each test opens one transaction on the test database, seeds what it needs, runs the migration file exactly as it
+is on disk and rolls everything back at the end, so nothing is left behind. The migration counts as having changed
 nothing when every row of every table it could touch is identical afterwards, ctid included, so even an update that
 writes the same values back is caught. The rev1/rev2 texts come from a frozen fixture, not from the migration, so a
 typo in the migration fails here.
@@ -28,7 +28,6 @@ if not DB_URL:
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "supabase/migrations"
 NICHE2 = MIGRATIONS / "20261216010000_news_event_niche2_colon_rev2.sql"
-ADAGE = MIGRATIONS / "20261216010100_paper_domain_adage_adjuvant.sql"
 
 FROZEN = json.loads((Path(__file__).parent / "fixtures/niche2_547_revisions.json").read_text(encoding="utf-8"))
 EVENT: str = FROZEN["event_id"]
@@ -41,10 +40,8 @@ LANCET = "https://doi.org/10.1016/S0140-6736(26)01602-8"
 CONTROL_EVENT = "2026-12-14-test547ctrl"
 LABEL = "migration:#547"
 
-ADAGE_NEWS = "aparicio-digliverdis-2026-adagetolerance"
-ADAGE_PAPER = "test-547-adage"
-
-# Every table either migration writes, every table publisher.py revise writes, and what announce/daily/LINE record.
+# Every table the NICHE-2 migration writes, every table publisher.py revise writes, what announce/daily/LINE record,
+# and paper_domains, which the migration must leave alone.
 TABLES = (
     "news_events",
     "news_revisions",
@@ -61,14 +58,13 @@ TABLES = (
     "line_broadcasts",
     "line_broadcast_items",
 )
-# The tables the two migrations insert into or update.
+# The tables the NICHE-2 migration inserts into or updates.
 WRITTEN = (
     "news_events",
     "news_revisions",
     "news_claims",
     "news_event_sources",
     "news_review_actions",
-    "paper_domains",
 )
 
 type Conn = psycopg.Connection[Any]
@@ -338,122 +334,4 @@ def test_niche2_migration_skips_when_the_event_is_missing(db: Conn) -> None:
     seed_event(db, CONTROL_EVENT)  # the same text under another id is not this event
     before = snapshot(db)
     apply(db, NICHE2)
-    assert changes(before, snapshot(db)) == {}
-
-
-# --- ADAGE -----------------------------------------------------------------------------------------------------------
-
-
-def seed_paper(conn: Conn, paper_id: str, topic: str = "generic-CRS") -> None:
-    conn.execute(
-        "insert into app.papers (id, slug, topic_key, year, journal, study_type, regimen, endpoint, result,"
-        " bottom_line, source, reviewed_at, detail_html) values (%s, %s, %s, 2026, 'JCO', 'Phase 3 RCT',"
-        " 'Adjuvant chemotherapy', 'DFS', 'HR 0.9', '結論', 'abstract', '2026-12-01', '<p>x</p>')",
-        (paper_id, paper_id, topic),
-    )
-
-
-def seed_news(conn: Conn, news_id: str, paper_id: str) -> None:
-    conn.execute(
-        "insert into app.news (id, paper_id, published_at, headline, dek, key, body, review_status)"
-        " values (%s, %s, '2026-12-01', '[\"ADAGE\"]', 'dek', '{}', '[]', 'auto')",
-        (news_id, paper_id),
-    )
-
-
-def seed_domain(conn: Conn, paper_id: str, domain: str = "endoscopy", *, primary: bool = True) -> None:
-    conn.execute(
-        "insert into app.paper_domains (paper_id, domain_slug, is_primary, taxonomy_version, assigned_by)"
-        " values (%s, %s, %s, '1.0', 'test')",
-        (paper_id, domain, primary),
-    )
-
-
-NO_DOMAIN: LiteralString = (
-    "select count(*) from app.papers p where not exists (select 1 from app.paper_domains d where d.paper_id = p.id)"
-)
-
-
-def test_adage_migration_is_a_no_op_on_an_empty_database(db: Conn) -> None:
-    assert_empty_and_unchanged(db, ADAGE)
-
-
-def test_both_migrations_together_are_a_no_op_on_an_empty_database(db: Conn) -> None:
-    assert_empty_and_unchanged(db, NICHE2, ADAGE)
-
-
-def test_adage_migration_is_a_no_op_on_the_ci_database(db: Conn) -> None:
-    assert count(db, "select count(*) from app.news where id = %s", (ADAGE_NEWS,)) == 0
-    before = snapshot(db)
-    apply(db, ADAGE)
-    apply(db, ADAGE)
-    assert changes(before, snapshot(db)) == {}
-
-
-def test_both_migrations_together_are_a_no_op_on_the_ci_database(db: Conn) -> None:
-    before = snapshot(db)
-    apply(db, NICHE2, ADAGE)
-    apply(db, NICHE2, ADAGE)
-    assert changes(before, snapshot(db)) == {}
-
-
-def test_adage_migration_adds_exactly_one_primary_row(db: Conn) -> None:
-    seed_paper(db, ADAGE_PAPER)
-    seed_news(db, ADAGE_NEWS, ADAGE_PAPER)
-    seed_paper(db, "test-547-bare")  # generic-CRS, no domain row, no ADAGE story: stays bare
-    seed_paper(db, "test-547-tagged")
-    seed_domain(db, "test-547-tagged")
-    seed_news(db, "test-547-other-story", "test-547-bare")
-    total = count(db, "select count(*) from app.paper_domains")
-    bare = count(db, NO_DOMAIN)
-    before = snapshot(db)
-
-    apply(db, ADAGE)
-
-    diff = changes(before, snapshot(db))
-    assert list(diff) == ["paper_domains"]
-    removed, added = diff["paper_domains"]
-    assert removed == []
-    assert len(added) == 1
-    row = {k: v for k, v in added[0].items() if k != "assigned_at"}
-    assert row == {
-        "paper_id": ADAGE_PAPER,
-        "domain_slug": "colorectal-oncology",
-        "is_primary": True,
-        "subtopic_id": "colorectal-ctdna-adjuvant",
-        "tags": ["adjuvant-therapy"],
-        "taxonomy_version": "1.0",
-        "assigned_by": LABEL,
-    }
-    assert count(db, "select count(*) from app.paper_domains") == total + 1
-    assert count(db, NO_DOMAIN) == bare - 1
-    assert count(db, "select count(*) from app.papers where id = %s and topic_key = 'generic-CRS'", (ADAGE_PAPER,)) == 1
-
-    again = snapshot(db)
-    apply(db, ADAGE)
-    assert changes(again, snapshot(db)) == {}
-
-
-@pytest.mark.parametrize("domain", ["colorectal-oncology", "endoscopy"])
-def test_adage_migration_skips_a_paper_that_already_has_a_domain_row(db: Conn, domain: str) -> None:
-    seed_paper(db, ADAGE_PAPER)
-    seed_news(db, ADAGE_NEWS, ADAGE_PAPER)
-    seed_domain(db, ADAGE_PAPER, domain, primary=False)
-    before = snapshot(db)
-    apply(db, ADAGE)
-    assert changes(before, snapshot(db)) == {}
-
-
-def test_adage_migration_skips_a_paper_whose_topic_is_not_generic(db: Conn) -> None:
-    seed_paper(db, ADAGE_PAPER, "mCRC-MSI-H")
-    seed_news(db, ADAGE_NEWS, ADAGE_PAPER)
-    before = snapshot(db)
-    apply(db, ADAGE)
-    assert changes(before, snapshot(db)) == {}
-
-
-def test_adage_migration_skips_when_the_news_story_is_missing(db: Conn) -> None:
-    seed_paper(db, ADAGE_PAPER)
-    before = snapshot(db)
-    apply(db, ADAGE)
     assert changes(before, snapshot(db)) == {}
