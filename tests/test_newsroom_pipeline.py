@@ -1090,3 +1090,132 @@ def test_held_and_gate_stopped_candidates_are_marked_for_the_admin_list() -> Non
         assert routes == {TRIAL_URL: "gate_hold", OTHER_URL: None}
         listed = conn.execute("select canonical_url, gate_route from app.admin_news_gate_queue").fetchall()
         assert listed == [(TRIAL_URL, "gate_hold")]
+
+
+# --- the gate time (#552) ---------------------------------------------------------------------------------------------
+
+LONG_AGO = datetime(2001, 1, 1, tzinfo=UTC)
+MARK_ROUTES = [
+    ("rejected", "editorial_reject"),
+    ("held", "classification_hold"),
+    ("held", "gate_hold"),
+    ("rejected", "gate_reject"),
+]
+
+
+def _new_candidate(conn: Any, key: str) -> None:
+    conn.execute(
+        "insert into app.news_candidates (dedup_key, canonical_url, title, event_type) values (%s, %s, %s, 'trial')",
+        (key, f"https://journals.example.org/{key}", key),
+    )
+
+
+def _gate_state(conn: Any, key: str) -> tuple[Any, ...]:
+    row = conn.execute(
+        "select status, gate_route, gated_at from app.news_candidates where dedup_key = %s", (key,)
+    ).fetchone()
+    assert row is not None
+    return tuple(row)
+
+
+def _set_gated_at(conn: Any, key: str, at: datetime) -> None:
+    """Move gated_at into the past, so a value the next mark keeps is told apart from one it sets to now()."""
+    conn.execute("update app.news_candidates set gated_at = %s where dedup_key = %s", (at, key))
+
+
+def _db_now(conn: Any) -> datetime:
+    row = conn.execute("select now()").fetchone()
+    assert row is not None
+    return row[0]
+
+
+@needs_db
+@pytest.mark.parametrize(("status", "route"), MARK_ROUTES, ids=[route for _, route in MARK_ROUTES])
+def test_mark_candidate_sets_gated_at_only_when_turned_held_or_rejected(status: str, route: str) -> None:
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        now = _db_now(conn)
+        _new_candidate(conn, "gated-552")
+        assert _gate_state(conn, "gated-552") == ("new", None, None)
+        pipeline.mark_candidate(conn, "gated-552", status, "first reason", route)
+        assert _gate_state(conn, "gated-552") == (status, route, now)
+
+        # Marked again with the same status and route: the time it was first stopped is kept.
+        _set_gated_at(conn, "gated-552", LONG_AGO)
+        pipeline.mark_candidate(conn, "gated-552", status, "another reason", route)
+        assert _gate_state(conn, "gated-552") == (status, route, LONG_AGO)
+
+
+@needs_db
+def test_mark_candidate_keeps_gated_at_when_the_new_status_is_neither_held_nor_rejected() -> None:
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        _new_candidate(conn, "gated-552")
+        pipeline.mark_candidate(conn, "gated-552", "held", "first reason", "gate_hold")
+        _set_gated_at(conn, "gated-552", LONG_AGO)
+        pipeline.mark_candidate(conn, "gated-552", "new", None)
+        assert _gate_state(conn, "gated-552") == ("new", None, LONG_AGO)
+
+
+@needs_db
+def test_a_held_candidate_rejected_by_another_route_gets_a_new_gated_at() -> None:
+    """Condition A of #552: held by classification_hold, then rejected by the gate in a later round."""
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        now = _db_now(conn)
+        _new_candidate(conn, "gated-552")
+        pipeline.mark_candidate(conn, "gated-552", "held", "needs a person", "classification_hold")
+        _set_gated_at(conn, "gated-552", LONG_AGO)
+        pipeline.mark_candidate(conn, "gated-552", "rejected", "an invented number", "gate_reject")
+        assert _gate_state(conn, "gated-552") == ("rejected", "gate_reject", now)
+
+
+@needs_db
+def test_a_route_change_with_the_same_status_gets_a_new_gated_at() -> None:
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        now = _db_now(conn)
+        _new_candidate(conn, "gated-552")
+        pipeline.mark_candidate(conn, "gated-552", "rejected", "off topic", "editorial_reject")
+        _set_gated_at(conn, "gated-552", LONG_AGO)
+        pipeline.mark_candidate(conn, "gated-552", "rejected", "an invented number", "gate_reject")
+        assert _gate_state(conn, "gated-552") == ("rejected", "gate_reject", now)
+
+
+@needs_db
+def test_a_baseline_candidate_is_inserted_without_a_gated_at() -> None:
+    from newsroom.pipeline import collect_direct
+    from newsroom.sources import CandidateEvent, SourceHealth, make_dedup_key
+
+    url = "https://www.onclive.com/view/gated-at-552-baseline"
+    event = CandidateEvent(
+        source_id="onclive",
+        title="An old FDA item seen on the first poll",
+        canonical_url=url,
+        event_type="regulatory",
+        milestone_stage="announcement",
+        dedup_key=make_dedup_key(canonical_url=url, event_type="regulatory"),
+        published_at="2026-11-25",
+        raw_metadata={"evidence_status": "press_release"},
+    )
+    health = [
+        SourceHealth(source_id="onclive", ok=True, items_collected=1, last_success_at="2026-12-04T00:00:00+00:00")
+    ]
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("update app.news_source_registry set last_success_at = null where id = 'onclive'")
+        out = collect_direct(
+            conn, lambda: ([event], health), date(2026, 12, 4), datetime(2026, 12, 4, 1, 0, tzinfo=UTC)
+        )
+        assert out["sources"]["onclive"]["baseline"] == 1
+        row = conn.execute(
+            "select status, gate_route, gated_at from app.news_candidates where canonical_url = %s", (url,)
+        ).fetchone()
+        assert row == ("rejected", None, None)
+
+
+def test_adr_0048_records_the_gate_time() -> None:
+    from pathlib import Path
+
+    adr = Path(__file__).resolve().parent.parent / "docs/adr/0048-newsroom-run-counts-and-staleness-alerts.md"
+    text = " ".join(adr.read_text(encoding="utf-8").split())
+    assert "### Gate time (#552)" in text
+    assert "in the same UPDATE that sets the status" in text
+    assert "A change of route alone counts as a new stop" in text
+    assert "A NULL row is never counted." in text
+    assert "Nothing is backfilled" in text

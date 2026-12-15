@@ -263,6 +263,9 @@ def send_newsroom_alerts(
                 return {"status": "disabled"}
             # The gate window ends at a cutoff taken before the query. Its mail stores the cutoff, and once that mail
             # is sent the next window starts there, so a candidate stopped while this job runs is counted next time.
+            # The window reads gated_at, the time the candidate was stopped (#552), not updated_at: a held candidate
+            # that only gets another outlet URL moves updated_at but was not stopped again. A NULL gated_at (a row
+            # from before #552) is never counted.
             cutoff = cur.execute("select now() as at").fetchone()
             assert cutoff is not None
             last_gate = cur.execute(
@@ -277,7 +280,7 @@ def send_newsroom_alerts(
                 " count(*) filter (where gate_route = 'classification_hold') as classification_hold,"
                 " count(*) filter (where gate_route = 'gate_hold') as gate_hold,"
                 " count(*) filter (where gate_route = 'gate_reject') as gate_reject"
-                " from app.admin_news_gate_queue where updated_at > %s and updated_at <= %s",
+                " from app.admin_news_gate_queue where gated_at > %s and gated_at <= %s",
                 (list(HELD_ROUTES), list(HELD_ROUTES), gate_since, cutoff["at"]),
             ).fetchone()
             alerts = evaluate(
