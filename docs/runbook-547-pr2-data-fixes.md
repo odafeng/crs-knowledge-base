@@ -417,3 +417,33 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 ### 退回狀態
 
 不需要退回。因為 prod 已在 02:17 revalidate，之後如果真的要退回，只能走 4a 的 rev3，不能用「直接刪 rev2」的例外。部署前沒有 S1 快照，但這不影響回滾的內容：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值（見上面 S1）；`review_status` 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）。
+
+## 9. #556：NICHE-2 rev3，只改一則 claim
+
+檔案：`supabase/migrations/20261216040000_news_event_niche2_claims_rev3.sql`，data-only，一個 `do $$ … $$` block。測試在 `apps/api/tests/test_migration_556_claims_rev3_db.py`。
+
+rev2 有兩則 claim 的 `claim_text` 還寫「大腸癌」。範圍已縮到一則：講 NICHE-2 試驗族群的那則改成「結腸癌」。另一則是和 FOxTROT／ATOMIC 的比較，原字照抄到 rev3，留給 #563 由 Fredric 做臨床判斷。`evidence_quote` 一律不動。
+
+做法和 publisher.py 的 revise 相同：新增 rev3（五欄、`correction_note`、`model_name` 照抄 rev2，`created_by = 'migration:#556'`），rev2 的 claims 依 `created_at, id` 全部複製，只有目標那則的 `claim_text` 做 `replace(claim_text,'大腸癌','結腸癌')`；`current_revision_id` 用 compare-and-set 從 rev2 移到 rev3，`review_status = 'revised'`、`display_title = null`、`updated_at = now()`，`evidence_status` 不變；寫一列 `revise` 稽核（`actor_label = 'migration:#556'`）。不寫 `publish_events`，不動來源。rev1、rev2 和它們的 claims 都不改（ADR-0031）。
+
+目標 claim 的條件（rev2 claims 中必須剛好 1 則符合）：
+
+```sql
+claim_text like '%大腸癌%'
+and (length(claim_text) - length(replace(claim_text,'大腸癌',''))) / 3 = 1
+and claim_text ~* 'niche[- ]?2([^0-9]|$)'
+and not (claim_text ~* '(foxtrot|atomic)')
+and claim_text ~* 'dmmr'
+```
+
+### no-op 與 RAISE
+
+只有兩種情況是 no-op（只發 notice，不改任何列、不報錯）：事件不存在（本機、CI），或目前的 revision 已經是 `migration:#556` 寫的 rev3（第二次執行）。
+
+其他不符預期的狀態一律 RAISE，整個交易回滾：目前的 revision 不是 `migration:#547` 寫的 rev2；已有 `revision_number > 2`；`evidence_status` 不是 `peer_reviewed`；rev2 五欄和 #547 的文字不完全相同；rev2 的 `claim_text` 含「大腸癌」的不是剛好 2 則；有 `evidence_quote` 含「大腸癌」；含這個詞的 claim 裡有出現不只一次的，或同時含「大腸腺癌」；符合上面條件的不是剛好 1 則；另一則含這個詞的 claim 沒有提到 FOxTROT 或 ATOMIC。寫入後 block 內還會再檢查一次（claim 數相同、只差目標那則的 `claim_text`、`evidence_quote` 全部相同），不符也 RAISE。
+
+prod 若因這個 migration RAISE 而部署失敗，必須立刻開修正 PR；禁止手動 insert 到 schema_migrations。
+
+### 退回
+
+和 4a 一樣只能往前加：另寫一個新的 data migration 新增 rev4，內容抄 rev2（五欄、`correction_note`，rev2 的 claims 全部原樣複製），`current_revision_id` 用 compare-and-set 從 rev3 移到 rev4，`display_title = null`，寫一列 `revise` 稽核。rev3 不刪。
