@@ -95,7 +95,7 @@ select (
 
 ### S1–S5. 快照
 
-migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。#555 部署前在 prod 沒有跑這一段，這兩個原值沒有快照；事後補上的值見第 8 節（`display_title` 部署前是 null，`review_status` 部署前 = auto，見第 8 節）。
+migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。#555 部署前在 prod 沒有跑這一段，這兩個原值沒有快照；事後補上的值見第 8 節（display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值，`review_status` 部署前 = auto，見第 8 節）。
 
 ```sql
 -- S1. NICHE-2 事件本身
@@ -202,7 +202,7 @@ from app.news_revisions where event_id = '2026-12-14-09f12943a3' order by revisi
 
 正式庫的退回只有一種做法：新增 rev3，內容抄 rev1，不刪 rev2（ADR-0031 只增不改）。以下 SQL 是「屆時新增 data migration 的內容」，不是現在要在任何資料庫直接執行的東西（ADR-0049）。
 
-把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值。`review_status` 填部署前 S1 快照留下的列舉值。`display_title` 依快照留下的 `display_title is null` 處理：原本是 null 就寫 `null`（不加引號）。原本不是 null 時，快照只留下 `is_null` 和 `md5`，沒有原文；原文只能從 [待部署] issue 取得（如果當時有寫進去）。如果那裡也沒有，這份 runbook 不另外定義做法，不能猜。#555 在 prod 沒有部署前的 S1 快照：部署前的 `display_title` 是 null，`review_status` 部署前 = auto（見第 8 節），所以 #555 的 rev3 回滾 SQL 已填 `review_status = 'auto'`、`display_title = null`。Lancet 那列：prod 的 S0 `lancet_rows_before` 是 0，所以要寫刪除那段。
+把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值。`review_status` 填部署前 S1 快照留下的列舉值。`display_title` 依快照留下的 `display_title is null` 處理：原本是 null 就寫 `null`（不加引號）。原本不是 null 時，快照只留下 `is_null` 和 `md5`，沒有原文；原文只能從 [待部署] issue 取得（如果當時有寫進去）。如果那裡也沒有，這份 runbook 不另外定義做法，不能猜。#555 在 prod 沒有部署前的 S1 快照：display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值；`review_status` 部署前 = auto（見第 8 節），所以 #555 的 rev3 回滾 SQL 已填 `review_status = 'auto'`、`display_title = null`。Lancet 那列：prod 的 S0 `lancet_rows_before` 是 0，所以要寫刪除那段。
 
 ```sql
 with cur as (
@@ -387,7 +387,7 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 部署前的原值（#555 沒有留存部署前的 S1 快照，以下是事後補上的）：
 
-- `display_title`：部署前是 null。依 ADR-0051，`display_title` 是 null 時會回落成 headline（原文標題），算安全的降級。
+- display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值
 - review_status 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）
 
 部署後的值：
@@ -399,7 +399,7 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 這次沒有留到 S1 的值，但不影響回滾：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。
 
-### 驗證與 S1–S3（prod，部署後）
+### 驗證與 S2–S3（prod，部署後）
 
 | 檢查 | 結果 |
 | --- | --- |
@@ -416,4 +416,4 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 ### 退回狀態
 
-不需要退回。因為 prod 已在 02:17 revalidate，之後如果真的要退回，只能走 4a 的 rev3，不能用「直接刪 rev2」的例外。部署前沒有 S1 快照，但這不影響回滾的內容：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。部署前的 `display_title` 是 null（見上面 S1）；`review_status` 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）。
+不需要退回。因為 prod 已在 02:17 revalidate，之後如果真的要退回，只能走 4a 的 rev3，不能用「直接刪 rev2」的例外。部署前沒有 S1 快照，但這不影響回滾的內容：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。display_title 部署前原值未留存，很可能不是 null（pipeline 發佈時會由 write_display_title() 產生）；回滾決定用 null，依 ADR-0051 會回落成 headline，這是安全的降級，不是還原原值（見上面 S1）；`review_status` 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）。
