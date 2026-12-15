@@ -404,3 +404,42 @@ def test_a_feed_whose_items_were_all_invalid_still_alerts(admin: uuid.UUID, rese
     assert request["body"]["text"].splitlines()[6:] == [
         f"【新】{ONCLIVE}: 仍無新資料，自 2026-11-17 起（22 天，預期 21 天內）"
     ]
+
+
+def test_an_all_filtered_source_outside_the_allowlist_is_still_mailed(admin: uuid.UUID, resend: Any) -> None:
+    """Quincy on #559: only onclive, targetedonc and prnewswire-health turn into info. journals-online-first (Crossref)
+    dropping every item for three listings is mailed as stale, so a broken query is never silent. It has no registry
+    row here, so it gets the 14-day default."""
+    base, requests, _ = resend
+    crossref = "journals-online-first"
+    with owner() as conn:
+        add_run(conn, at("2026-11-17"), {crossref: entry(new=1), NEWS: entry(new=1)})
+        add_run(conn, at("2026-12-08", "07:00"), {crossref: filtered_entry(), NEWS: entry(new=1)})
+        for hm in ("07:30", "12:30", "18:30"):
+            add_run(conn, at("2026-12-08", hm), {crossref: filtered_entry(), NEWS: entry()})
+    assert send_source_health_alerts(API_DB_URL, "key", base, now=NOW) == {"status": "sent", "flagged": 1, "info": []}
+    (request,) = requests
+    assert request["body"]["text"].splitlines()[6:] == [
+        f"【續】{crossref}: 仍無新資料，自 2026-11-17 起（22 天，預期 14 天內）"
+    ]
+
+
+def test_a_stale_alert_that_was_only_info_yesterday_is_mailed_as_new(admin: uuid.UUID, resend: Any) -> None:
+    """At 07:30 yesterday onclive was 22 days quiet and its last three listings were all filtered: info, not mailed.
+    Two listings since then were not filtered, so today's stale alert is mailed and marked 【新】."""
+    base, requests, _ = resend
+    with owner() as conn:
+        add_run(conn, at("2026-11-16"), {ONCLIVE: entry(new=1), NEWS: entry(new=1)})
+        add_run(conn, at("2026-12-07", "12:30"), {ONCLIVE: filtered_entry(), NEWS: entry(new=1)})
+        add_run(conn, at("2026-12-07", "18:30"), {ONCLIVE: filtered_entry(), NEWS: entry()})
+        add_run(conn, at("2026-12-08", "07:30"), {ONCLIVE: filtered_entry(), NEWS: entry()})
+        for hm in ("12:30", "18:30"):
+            add_run(conn, at("2026-12-08", hm), {ONCLIVE: entry(), NEWS: entry()})
+    # Yesterday's evaluation saw it as info only.
+    yesterday = send_source_health_alerts(API_DB_URL, None, base, now=NOW - timedelta(days=1))
+    assert yesterday == {"status": "nothing", "flagged": 0, "info": [ONCLIVE]}
+    assert send_source_health_alerts(API_DB_URL, "key", base, now=NOW) == {"status": "sent", "flagged": 1, "info": []}
+    (request,) = requests
+    assert request["body"]["text"].splitlines()[6:] == [
+        f"【新】{ONCLIVE}: 仍無新資料，自 2026-11-16 起（23 天，預期 21 天內）"
+    ]

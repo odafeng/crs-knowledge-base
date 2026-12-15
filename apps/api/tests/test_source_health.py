@@ -316,20 +316,46 @@ def test_the_21_days_hold_for_the_three_feeds_and_no_other_source() -> None:
         assert evaluate([day_21], runs, NOW) == [], sid
         day_22 = replace(day_21, last_new_before=at("2026-11-17"))
         assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_22], runs, NOW)] == [("stale", 22, 21)]
-    # cancernetwork is the same kind of feed but keeps its type's 3 days, filtered or not: it is flagged on day 4.
+    # cancernetwork is the same kind of feed but keeps its type's 3 days, filtered or not: it is flagged on day 4, and
+    # as it is not in FILTERED_INFO_SOURCES, an all-filtered streak keeps it a stale alert.
     runs = [listing(when, "cancernetwork") for when in DAY_8]
     day_4 = source("cancernetwork", last_new_before=at("2026-12-05"))
-    assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_4], runs, NOW)] == [("filtered", 4, 3)]
+    assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_4], runs, NOW)] == [("stale", 4, 3)]
     unfiltered = [listing(when, "cancernetwork", raw=None, dropped=None) for when in DAY_8]
     assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_4], unfiltered, NOW)] == [("stale", 4, 3)]
 
 
 def test_a_stale_alert_that_was_only_info_a_day_earlier_is_new() -> None:
-    yesterday = [listing(at("2026-12-07", hm)) for hm in ("07:30", "12:30", "18:30")]
-    today = [listing(when, raw=None, dropped=None) for when in DAY_8]
-    (finding,) = evaluate([quiet_onclive()], [*yesterday, *today], NOW)
-    assert (finding.kind, finding.new) == ("stale", True)
-    assert line(finding).startswith("【新】onclive: 仍無新資料")
+    # At 07:30 on 12-08 (a day before NOW) onclive was 22 days quiet and its last three listings, the one at 07:30
+    # included, were all filtered: info. Since then two listings were not: a stale alert, never mailed before.
+    yesterday = [listing(when) for when in (at("2026-12-07", "12:30"), at("2026-12-07", "18:30"), DAY_8[0])]
+    today = [listing(when, raw=None, dropped=None) for when in DAY_8[1:]]
+    quiet = quiet_onclive("2026-11-16")
+    assert [f.kind for f in evaluate([quiet], yesterday, DAY_8[0])] == ["filtered"]
+    (finding,) = evaluate([quiet], [*yesterday, *today], NOW)
+    assert (finding.kind, finding.days, finding.new) == ("stale", 23, True)
+    assert line(finding) == "【新】onclive: 仍無新資料，自 2026-11-16 起（23 天，預期 21 天內）"
+    assert render([finding], 1, NOW, [])["text"].splitlines()[6:] == [line(finding)]
+
+
+def test_journals_online_first_stays_stale_after_three_all_filtered_listings() -> None:
+    """Quincy on #559: only FILTERED_INFO_SOURCES turn into info. A broken Crossref query that drops every item must
+    keep alerting."""
+    runs = [listing(when, "journals-online-first") for when in DAY_8]
+    assert all(all_filtered(r) for r in runs)
+    week = source("journals-online-first", "journal", last_new_before=at("2026-12-01"))
+    (finding,) = evaluate([week], runs, NOW)
+    assert finding == Finding("journals-online-first", "stale", at("2026-12-01"), days=8, expected_days=7, new=True)
+    assert line(finding) == "【新】journals-online-first: 仍無新資料，自 2026-12-01 起（8 天，預期 7 天內）"
+
+
+def test_cancernetwork_stays_stale_after_three_all_filtered_listings() -> None:
+    """Quincy on #559: cancernetwork is not in FILTERED_INFO_SOURCES, so an all-filtered streak stays a stale alert."""
+    runs = [listing(when, "cancernetwork") for when in DAY_8]
+    assert all(all_filtered(r) for r in runs)
+    (finding,) = evaluate([source("cancernetwork", last_new_before=at("2026-12-05"))], runs, NOW)
+    assert finding == Finding("cancernetwork", "stale", at("2026-12-05"), days=4, expected_days=3, new=True)
+    assert line(finding) == "【新】cancernetwork: 仍無新資料，自 2026-12-05 起（4 天，預期 3 天內）"
 
 
 # --- the mail ---------------------------------------------------------------------------------------------------------

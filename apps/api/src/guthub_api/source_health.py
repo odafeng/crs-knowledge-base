@@ -13,12 +13,15 @@ reads those rows through app.admin_news_source_runs and flags a source for one o
   that failed before collecting) and a run that never happened neither extend nor break a streak: they say nothing
   about this source, and no_source_items (ADR-0048) already mails a pipeline that fetched nothing for a day.
 
-A freshness finding becomes the info kind `filtered` (#551) when the source's last FAILURE_STREAK listings up to the
-evaluation time were all filtered (all_filtered): fetched, raw > 0, parsed 0, and every raw item dropped by a content
-rule (CONTENT_RULES), the dropped counts adding up to raw exactly. That is a general-oncology feed that merely had no
-colorectal item, not a broken one. An info finding is logged (source id and numbers only), never mailed, never stored
-and never counted as flagged; send_source_health_alerts returns its source ids under "info". Anything short of that
-(fewer listings, raw 0, no or old counts, counts that do not add up, an invalid item) keeps the freshness rule as is.
+A freshness finding becomes the info kind `filtered` (#551) when the source is one of FILTERED_INFO_SOURCES (onclive,
+targetedonc, prnewswire-health) and its last FAILURE_STREAK listings up to the evaluation time were all filtered
+(all_filtered): fetched, raw > 0, parsed 0, and every raw item dropped by a content rule (CONTENT_RULES), the dropped
+counts adding up to raw exactly. That is a general-oncology feed that merely had no colorectal item, not a broken one.
+Only those sources: for any other (cancernetwork, journals-online-first, ...) an all-filtered streak stays a stale
+alert, so a broken query there is never silenced. An info finding is logged (source id and numbers only), never
+mailed, never stored and never counted as flagged; send_source_health_alerts returns its source ids under "info".
+Anything short of that (fewer listings, raw 0, no or old counts, counts that do not add up, an invalid item) keeps the
+freshness rule as is.
 
 The sources evaluated are the ones the latest run that listed any source polled. That is the collector's own list
 (newsroom.sources.INITIAL_SOURCES with enabled=True); the registry's enabled flag is not used, because the sync never
@@ -79,6 +82,8 @@ EXPECTED_DAYS = {
     "targetedonc": 21,
     "prnewswire-health": 21,
 }
+# The only sources whose all-filtered streak is logged as info instead of mailed as stale (#551); others keep alerting.
+FILTERED_INFO_SOURCES = frozenset({"onclive", "targetedonc", "prnewswire-health"})
 # The drop reasons (newsroom.sources.DROP_REASONS) that are the parser's content filters. `invalid` (no title, no https
 # link, no body) is not one: items arriving broken is a fault, so it never turns a finding into info.
 CONTENT_RULES = frozenset({"not_crc", "not_research", "no_abstract"})
@@ -157,11 +162,16 @@ def all_filtered(run: SourceRun) -> bool:
 
 
 def _freshness(source: Source, own: list[SourceRun], at: datetime) -> Finding | None:
-    """The stale finding, as info (`filtered`) when the source's last FAILURE_STREAK listings up to `at` were all
-    filtered."""
+    """The stale finding, as info (`filtered`) when the source is in FILTERED_INFO_SOURCES and its last FAILURE_STREAK
+    listings up to `at` were all filtered."""
     finding = _stale(source, own, at)
     last = [r for r in own if r.started_at <= at][-FAILURE_STREAK:]
-    if finding is not None and len(last) == FAILURE_STREAK and all(all_filtered(r) for r in last):
+    if (
+        finding is not None
+        and source.id in FILTERED_INFO_SOURCES
+        and len(last) == FAILURE_STREAK
+        and all(all_filtered(r) for r in last)
+    ):
         return replace(finding, kind="filtered")
     return finding
 
