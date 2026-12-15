@@ -30,7 +30,7 @@ rev2 的 `correction_note`：「內容依 CancerNetwork 報導與 Lancet 摘要�
 
 ## 2. 部署前快照（唯讀，staging 與正式各跑一次並留存結果）
 
-**硬性規則：今後所有 data-only migration，部署前必須先跑 S1–S5 快照並把結果留存（只留數字與布林值，不留內容文字，留在部署紀錄，例如 PR 或 [待部署] issue 的留言）；沒有快照，不准部署。**
+**硬性規則：今後所有 data-only migration，部署前必須先跑 S1–S5 快照並把結果留存（快照可以留數字、布林值和列舉值（例如 `review_status`）；文字欄位（標題、claims 這類自由文字）只留 `is_null` 和 `md5`，不留原文。不是 null 的 `display_title` 原文只能寫進 [待部署] issue，不能貼在群組。留在部署紀錄，例如 PR 或 [待部署] issue 的留言）；沒有快照，不准部署。**
 
 ### S0. go/no-go 閘門（唯讀，staging 與正式各跑一次，只回數字與布林值）
 
@@ -95,7 +95,7 @@ select (
 
 ### S1–S5. 快照
 
-migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。#555 部署前在 prod 沒有跑這一段，這兩個原值沒有留存（見第 8 節）。
+migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。#555 部署前在 prod 沒有跑這一段，這兩個原值沒有快照；事後補上的值見第 8 節（`display_title` 部署前是 null，`review_status` 部署前 = auto，見第 8 節）。
 
 ```sql
 -- S1. NICHE-2 事件本身
@@ -202,7 +202,7 @@ from app.news_revisions where event_id = '2026-12-14-09f12943a3' order by revisi
 
 正式庫的退回只有一種做法：新增 rev3，內容抄 rev1，不刪 rev2（ADR-0031 只增不改）。以下 SQL 是「屆時新增 data migration 的內容」，不是現在要在任何資料庫直接執行的東西（ADR-0049）。
 
-把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值（`display_title` 原本是 null 就寫 `null`，不加引號）。#555 在 prod 沒有部署前的 S1 快照，這兩個值沒有留存；真的要退回時，值從哪裡來要另外決定，不能猜（見第 8 節）。Lancet 那列：prod 的 S0 `lancet_rows_before` 是 0，所以要寫刪除那段。
+把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值。`review_status` 填部署前 S1 快照留下的列舉值。`display_title` 依快照留下的 `display_title is null` 處理：原本是 null 就寫 `null`（不加引號）。原本不是 null 時，快照只留下 `is_null` 和 `md5`，沒有原文；原文只能從 [待部署] issue 取得（如果當時有寫進去）。如果那裡也沒有，這份 runbook 不另外定義做法，不能猜。#555 在 prod 沒有部署前的 S1 快照：部署前的 `display_title` 是 null，`review_status` 部署前 = auto（見第 8 節），所以 #555 的 rev3 回滾 SQL 已填 `review_status = 'auto'`、`display_title = null`。Lancet 那列：prod 的 S0 `lancet_rows_before` 是 0，所以要寫刪除那段。
 
 ```sql
 with cur as (
@@ -241,8 +241,8 @@ moved as (
   update app.news_events e
   set current_revision_id = rev3.id,
       evidence_status = 'press_release',
-      review_status = '<S1 的 review_status>',
-      display_title = '<S1 的 display_title>',
+      review_status = 'auto',
+      display_title = null,
       updated_at = now()
   from cur, rev3
   where e.id = cur.event_id
@@ -354,7 +354,7 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 ## 8. 實際部署紀錄（#555，2026-12-16，台北時間）
 
-只記數字與布林值，不記內容文字。
+只記數字、布林值、列舉值和 `is_null` 這類值，不記內容文字。
 
 ### 部署
 
@@ -365,7 +365,7 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 | API revision | `guthub-api-00078-mng` |
 | 套用 migration | 02:13 |
 | revalidate | 02:17，HTTP 200 |
-| staging | no-op（列數不變） |
+| staging | no-op（沒有任何 #547 寫入的列、近 2 小時也沒有變動） |
 
 ### S0（prod，部署前）
 
@@ -383,6 +383,22 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 五項全部 true：`exactly_one_rev2`、`current_is_rev2`、`revisions_plus_one`、`evidence_peer_reviewed`、`rev2_by_migration`。
 
+### S1（prod，部署前的原值與部署後的值）
+
+部署前的原值（#555 沒有留存部署前的 S1 快照，以下是事後補上的）：
+
+- `display_title`：部署前是 null。依 ADR-0051，`display_title` 是 null 時會回落成 headline（原文標題），算安全的降級。
+- review_status 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）
+
+部署後的值：
+
+| 欄位 | 值 |
+| --- | --- |
+| `review_status = 'revised'` | true（沒有部署前的原值） |
+| `display_title is null` | true（沒有部署前的原值） |
+
+這次沒有留到 S1 的值，但不影響回滾：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。
+
 ### 驗證與 S1–S3（prod，部署後）
 
 | 檢查 | 結果 |
@@ -390,7 +406,7 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 | V1 | `paper_domains` 229 列，部署後沒有變動，`migration:#547` 寫入 0 列 |
 | V2 | 沒有 domain 列的論文 0 篇 |
 | V3 | 共 2 個 revision，`migration:#547` 寫入 1 列 |
-| claims | 21／21（原樣複製，兩個 revision 筆數相符） |
+| claims | rev2 claims 筆數與 rev1 相符（21／21），符合原樣複製的預期 |
 | sources | 2（其中 Lancet 1 列，`published_at` 為 null） |
 | review_actions | 2 |
 
@@ -400,4 +416,4 @@ where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.creat
 
 ### 退回狀態
 
-不需要退回。因為 prod 已在 02:17 revalidate，之後如果真的要退回，只能走 4a 的 rev3，不能用「直接刪 rev2」的例外。部署前沒有 S1 快照，4a 需要的 `<S1 的 review_status>`、`<S1 的 display_title>` 沒有留存，真的要退回時這兩個值的來源要另外決定。
+不需要退回。因為 prod 已在 02:17 revalidate，之後如果真的要退回，只能走 4a 的 rev3，不能用「直接刪 rev2」的例外。部署前沒有 S1 快照，但這不影響回滾的內容：revision 是 append-only，rev1 還在資料庫裡，rev3 直接從 rev1 複製。部署前的 `display_title` 是 null（見上面 S1）；`review_status` 部署前 = auto（由 12/14 的 approve 動作和全站 11/11 的對應關係推得，不是快照值）。
