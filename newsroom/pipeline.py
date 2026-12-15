@@ -61,6 +61,7 @@ from newsroom.freshness import (  # noqa: E402, F401  (the constants and candida
 from newsroom.intake import IntakeValidationError, ingest_batch, parse_intake_body, poll_inbox_issues  # noqa: E402
 from newsroom.publisher import NewsroomFlags, apply_review_action  # noqa: E402
 from newsroom.sources import (  # noqa: E402
+    DROP_REASONS,
     EVIDENCE_BY_TYPE,
     FRESH_DAYS,
     FRESH_ON_FIRST_POLL,
@@ -196,13 +197,19 @@ def drop_old_candidates(
     return kept, skipped
 
 
-def _source_stats(ok: bool = True, items: int = 0, raw: int = 0) -> dict[str, Any]:
+def _source_stats(
+    ok: bool = True, items: int = 0, raw: int = 0, dropped: dict[str, int] | None = None
+) -> dict[str, Any]:
     """`items` is what the source's parser kept after its filters; `raw` what the response held before them (#452),
-    never below `items`, so a collector that does not count raw items reports its kept ones."""
-    return {
+    never below `items`, so a collector that does not count raw items reports its kept ones. `dropped` is the raw
+    items each filter dropped, by reason (#551), only for a parser that counts them."""
+    stats: dict[str, Any] = {
         "ok": ok, "items": items, "raw": max(raw, items),
         "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "future": 0,
     }  # fmt: skip
+    if dropped is not None:
+        stats["dropped"] = dict(dropped)
+    return stats
 
 
 def collect_direct(
@@ -238,7 +245,7 @@ def collect_direct(
     existing = load_existing_stories(conn, today)
     events = merge_story_events(events)
     per_source: dict[str, dict[str, Any]] = {
-        h.source_id: _source_stats(h.ok, h.items_collected, h.items_raw) for h in health
+        h.source_id: _source_stats(h.ok, h.items_collected, h.items_raw, h.items_dropped) for h in health
     }
     for sid, counts in skipped.items():
         per_source.setdefault(sid, _source_stats()).update(counts)
@@ -754,6 +761,19 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _dropped(value: Any) -> dict[str, dict[str, int]]:
+    """A source's `dropped` summary key (#551): the whitelisted reasons with a count, or no key at all for a source
+    whose parser keeps no dropped counts. Anything else in the stats (a reason not listed, a value that is not a
+    non-negative int) is left out, so no text can reach the row."""
+    if not isinstance(value, dict):
+        return {}
+    return {"dropped": {r: value[r] for r in DROP_REASONS if r in value and _is_count(value[r])}}
+
+
 def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
     """The run's one log line and its app.news_runs 'summary' row (ADR-0048).
 
@@ -761,7 +781,8 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
     go to the log and the row can be read by the API for the staleness alerts.
 
     Per source, `raw` is the items the fetched response held before any keyword, stage or host filter and `parsed` the
-    ones the parser kept (#452): raw > 0 with parsed 0 means everything was filtered out, raw 0 an empty response."""
+    ones the parser kept (#452): raw > 0 with parsed 0 means everything was filtered out, raw 0 an empty response.
+    `dropped` (#551) is present only for a source whose parser counts its drops: {reason: count} over DROP_REASONS."""
     intake_out = _dict(out.get("intake"))
     direct = _dict(out.get("direct"))
     draft = _dict(out.get("draft"))
@@ -776,6 +797,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "stale": _count(s.get("stale")),
             "undated": _count(s.get("undated")),
             "future": _count(s.get("future")),
+            **_dropped(s.get("dropped")),
         }
         for sid, s in sorted(_dict(direct.get("sources")).items())
     }

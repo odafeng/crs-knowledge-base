@@ -13,6 +13,16 @@ reads those rows through app.admin_news_source_runs and flags a source for one o
   that failed before collecting) and a run that never happened neither extend nor break a streak: they say nothing
   about this source, and no_source_items (ADR-0048) already mails a pipeline that fetched nothing for a day.
 
+A freshness finding becomes the info kind `filtered` (#551) when the source is one of FILTERED_INFO_SOURCES (onclive,
+targetedonc, prnewswire-health) and its last FAILURE_STREAK listings up to the evaluation time were all filtered
+(all_filtered): fetched, raw > 0, parsed 0, and every raw item dropped by a content rule (CONTENT_RULES), the dropped
+counts adding up to raw exactly. That is a general-oncology feed that merely had no colorectal item, not a broken one.
+Only those sources: for any other (cancernetwork, journals-online-first, ...) an all-filtered streak stays a stale
+alert, so a broken query there is never silenced. An info finding is logged (source id and numbers only), never
+mailed, never stored and never counted as flagged; send_source_health_alerts returns its source ids under "info".
+Anything short of that (fewer listings, raw 0, no or old counts, counts that do not add up, an invalid item) keeps the
+freshness rule as is.
+
 The sources evaluated are the ones the latest run that listed any source polled. That is the collector's own list
 (newsroom.sources.INITIAL_SOURCES with enabled=True); the registry's enabled flag is not used, because the sync never
 updates it. A source switched off in code (tw-nhi-tfda) stops being listed and is named nowhere. The inbox (ChatGPT
@@ -66,18 +76,32 @@ EXPECTED_DAYS = {
     "fda-oncology": 30,
     # The ERAS Society guideline page gains a guideline a few times a year.
     "eras-esge": 60,
+    # General-oncology news and press releases, kept only when an item is about colorectal cancer: most days have
+    # none, and three quiet weeks are still normal (#551).
+    "onclive": 21,
+    "targetedonc": 21,
+    "prnewswire-health": 21,
 }
+# The only sources whose all-filtered streak is logged as info instead of mailed as stale (#551); others keep alerting.
+FILTERED_INFO_SOURCES = frozenset({"onclive", "targetedonc", "prnewswire-health"})
+# The drop reasons (newsroom.sources.DROP_REASONS) that are the parser's content filters. `invalid` (no title, no https
+# link, no body) is not one: items arriving broken is a fault, so it never turns a finding into info.
+CONTENT_RULES = frozenset({"not_crc", "not_research", "no_abstract"})
 
 
 @dataclass(frozen=True)
 class SourceRun:
-    """One source's entry in one run's summary row."""
+    """One source's entry in one run's summary row. raw and dropped are None where the row has no such count (rows from
+    before #452 and #551, and sources whose parser does not count drops)."""
 
     run_id: str
     source_id: str
     started_at: datetime
     fetched: bool
     new_items: int = 0
+    parsed: int = 0
+    raw: int | None = None
+    dropped: dict[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -93,7 +117,7 @@ class Source:
 @dataclass(frozen=True)
 class Finding:
     source_id: str
-    kind: str  # "stale" | "failing"
+    kind: str  # "stale" | "failing" | "filtered" (info: a stale finding whose last listings were all filtered)
     since: datetime  # stale: the latest run with new data, or first_seen_at; failing: the streak's first failed run
     days: int = 0  # stale: Taipei days since `since`
     expected_days: int = 0
@@ -121,6 +145,35 @@ def _stale(source: Source, own: list[SourceRun], at: datetime) -> Finding | None
     if days <= expected:
         return None
     return Finding(source.id, "stale", since, days=days, expected_days=expected, never_new=last is None)
+
+
+def all_filtered(run: SourceRun) -> bool:
+    """The run fetched the source, its response held items, and the parser's content rules dropped every one of them:
+    the dropped counts add up to raw and none of them is a fault (#551)."""
+    return (
+        run.fetched
+        and run.raw is not None
+        and run.raw > 0
+        and run.parsed == 0
+        and run.dropped is not None
+        and sum(run.dropped.values()) == run.raw
+        and all(reason in CONTENT_RULES for reason, count in run.dropped.items() if count > 0)
+    )
+
+
+def _freshness(source: Source, own: list[SourceRun], at: datetime) -> Finding | None:
+    """The stale finding, as info (`filtered`) when the source is in FILTERED_INFO_SOURCES and its last FAILURE_STREAK
+    listings up to `at` were all filtered."""
+    finding = _stale(source, own, at)
+    last = [r for r in own if r.started_at <= at][-FAILURE_STREAK:]
+    if (
+        finding is not None
+        and source.id in FILTERED_INFO_SOURCES
+        and len(last) == FAILURE_STREAK
+        and all(all_filtered(r) for r in last)
+    ):
+        return replace(finding, kind="filtered")
+    return finding
 
 
 def _failing(source_id: str, own: list[SourceRun], at: datetime) -> Finding | None:
@@ -155,12 +208,13 @@ def evaluate(sources: list[Source], runs: list[SourceRun], now: datetime) -> lis
             continue
         own = [r for r in runs if r.source_id == source.id]
         checks = (
-            (_stale(source, own, now), _stale(source, own, day_before)),
+            (_freshness(source, own, now), _freshness(source, own, day_before)),
             (_failing(source.id, own, now), _failing(source.id, own, day_before)),
         )
         for finding, before in checks:
             if finding is not None:
-                findings.append(replace(finding, new=before is None))
+                # A stale alert that was only info a day earlier was not mailed then, so it is new.
+                findings.append(replace(finding, new=before is None or before.kind != finding.kind))
     return findings
 
 
@@ -214,10 +268,19 @@ def _load(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> tuple[list[Sour
         ).fetchall()
     ]
     runs = [
-        SourceRun(str(r["run_id"]), r["source_id"], r["started_at"], r["fetched"], r["new_items"])
+        SourceRun(
+            str(r["run_id"]),
+            r["source_id"],
+            r["started_at"],
+            r["fetched"],
+            r["new_items"],
+            r["parsed_items"],
+            r["raw_items"],
+            r["dropped"],
+        )
         for r in cur.execute(
-            "select run_id, source_id, started_at, fetched, new_items from app.admin_news_source_runs"
-            " where started_at > %s and started_at <= %s",
+            "select run_id, source_id, started_at, fetched, new_items, parsed_items, raw_items, dropped"
+            " from app.admin_news_source_runs where started_at > %s and started_at <= %s",
             (start, now),
         ).fetchall()
     ]
@@ -243,23 +306,35 @@ def send_source_health_alerts(
             if latest["status"] == "disabled":
                 return {"status": "disabled"}
             sources, runs = _load(cur, now)
-            findings = evaluate(sources, runs, now)
+            evaluated = evaluate(sources, runs, now)
+            # Info findings are only logged: never mailed, stored or counted as flagged (#551).
+            for f in evaluated:
+                if f.kind == "filtered":
+                    logger.info(
+                        "source health filtered source=%s days=%d expected_days=%d runs=%d",
+                        f.source_id,
+                        f.days,
+                        f.expected_days,
+                        FAILURE_STREAK,
+                    )
+            info = sorted({f.source_id for f in evaluated if f.kind == "filtered"})
+            findings = [f for f in evaluated if f.kind != "filtered"]
             flagged = len({f.source_id for f in findings})
             stored = cur.execute(
                 "select sent_at from app.newsroom_alert_mail where alert_id = %s and day = %s", (ALERT_ID, day)
             ).fetchone()
             if stored is not None and stored["sent_at"] is not None:
-                return {"status": "nothing", "flagged": flagged}
+                return {"status": "nothing", "flagged": flagged, "info": info}
             # A mail stored today but not yet accepted is retried as stored, even if nothing is flagged any more:
             # Resend may already have sent it.
             if stored is None and not findings:
-                return {"status": "nothing", "flagged": 0}
+                return {"status": "nothing", "flagged": 0, "info": info}
             if api_key is None:
-                return {"status": "dry-run", "flagged": flagged, "retry": stored is not None}
+                return {"status": "dry-run", "flagged": flagged, "retry": stored is not None, "info": info}
             if stored is None:
                 recipients = [r["email"] for r in cur.execute("select email from app.feedback_recipients()").fetchall()]
                 if not recipients:
-                    return {"status": "no-recipients", "flagged": flagged}
+                    return {"status": "no-recipients", "flagged": flagged, "info": info}
                 cur.execute(
                     "insert into app.newsroom_alert_mail (alert_id, day, payload) values (%s, %s, %s)"
                     " on conflict do nothing",
@@ -271,20 +346,20 @@ def send_source_health_alerts(
                 (ALERT_ID, day),
             ).fetchone()
             if row is None or row["sent_at"] is not None:
-                return {"status": "nothing", "flagged": flagged}
+                return {"status": "nothing", "flagged": flagged, "info": info}
             try:
                 status = _send(base, api_key, f"source-health/{day}", row["payload"])
             except Exception as error:
                 logger.warning("source health mail failed error=%s", type(error).__name__)
-                return {"status": "failed", "flagged": flagged, "error": type(error).__name__}
+                return {"status": "failed", "flagged": flagged, "error": type(error).__name__, "info": info}
             if status != 200:
                 logger.warning("source health mail not sent status=%d", status)
-                return {"status": "failed", "flagged": flagged, "http_status": status}
+                return {"status": "failed", "flagged": flagged, "http_status": status, "info": info}
             cur.execute(
                 "update app.newsroom_alert_mail set sent_at = now() where alert_id = %s and day = %s",
                 (ALERT_ID, day),
             )
-            return {"status": "sent", "flagged": flagged}
+            return {"status": "sent", "flagged": flagged, "info": info}
     except Exception as error:
         logger.warning("source health not evaluated error=%s", type(error).__name__)
         return {"status": "failed", "error": type(error).__name__}

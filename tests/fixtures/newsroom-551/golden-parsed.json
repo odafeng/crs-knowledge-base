@@ -1,0 +1,267 @@
+{
+ "onclive": {
+  "fixture": [],
+  "injected": [
+   [
+    [
+     "source_id",
+     "onclive"
+    ],
+    [
+     "title",
+     "FDA Grants Fast Track Designation to ARR-551 in Metastatic Colorectal Cancer"
+    ],
+    [
+     "canonical_url",
+     "https://www.onclive.com/view/injected-colorectal-551"
+    ],
+    [
+     "event_type",
+     "regulatory"
+    ],
+    [
+     "milestone_stage",
+     "announcement"
+    ],
+    [
+     "dedup_key",
+     "evt:8db9e8573795a0310eea0363d24dac49"
+    ],
+    [
+     "published_at",
+     "2026-12-15"
+    ],
+    [
+     "event_date",
+     "2026-12-15"
+    ],
+    [
+     "effective_date",
+     null
+    ],
+    [
+     "external_id",
+     null
+    ],
+    [
+     "primary_domain_hint",
+     "colorectal-oncology"
+    ],
+    [
+     "secondary_domain_hints",
+     []
+    ],
+    [
+     "geography",
+     "us"
+    ],
+    [
+     "raw_metadata",
+     {
+      "summary": "An item the #551 tests add to a real feed.",
+      "evidence_status": "press_release"
+     }
+    ]
+   ]
+  ]
+ },
+ "targetedonc": {
+  "fixture": [],
+  "injected": [
+   [
+    [
+     "source_id",
+     "targetedonc"
+    ],
+    [
+     "title",
+     "FDA Grants Fast Track Designation to ARR-551 in Metastatic Colorectal Cancer"
+    ],
+    [
+     "canonical_url",
+     "https://www.targetedonc.com/view/injected-colorectal-551"
+    ],
+    [
+     "event_type",
+     "regulatory"
+    ],
+    [
+     "milestone_stage",
+     "announcement"
+    ],
+    [
+     "dedup_key",
+     "evt:17da8ca90149bbb7b277291753dd75d4"
+    ],
+    [
+     "published_at",
+     "2026-12-15"
+    ],
+    [
+     "event_date",
+     "2026-12-15"
+    ],
+    [
+     "effective_date",
+     null
+    ],
+    [
+     "external_id",
+     null
+    ],
+    [
+     "primary_domain_hint",
+     "colorectal-oncology"
+    ],
+    [
+     "secondary_domain_hints",
+     []
+    ],
+    [
+     "geography",
+     "us"
+    ],
+    [
+     "raw_metadata",
+     {
+      "summary": "An item the #551 tests add to a real feed.",
+      "evidence_status": "press_release"
+     }
+    ]
+   ]
+  ]
+ },
+ "prnewswire-health": {
+  "fixture": [],
+  "injected": [
+   [
+    [
+     "source_id",
+     "prnewswire-health"
+    ],
+    [
+     "title",
+     "FDA Grants Fast Track Designation to ARR-551 in Metastatic Colorectal Cancer"
+    ],
+    [
+     "canonical_url",
+     "https://www.prnewswire.com/view/injected-colorectal-551"
+    ],
+    [
+     "event_type",
+     "regulatory"
+    ],
+    [
+     "milestone_stage",
+     "announcement"
+    ],
+    [
+     "dedup_key",
+     "evt:701d3c7d047662aa3d07085e2e32923f"
+    ],
+    [
+     "published_at",
+     "2026-12-15"
+    ],
+    [
+     "event_date",
+     "2026-12-15"
+    ],
+    [
+     "effective_date",
+     null
+    ],
+    [
+     "external_id",
+     null
+    ],
+    [
+     "primary_domain_hint",
+     "colorectal-oncology"
+    ],
+    [
+     "secondary_domain_hints",
+     []
+    ],
+    [
+     "geography",
+     "us"
+    ],
+    [
+     "raw_metadata",
+     {
+      "summary": "An item the #551 tests add to a real feed.",
+      "evidence_status": "press_release"
+     }
+    ]
+   ]
+  ]
+ },
+ "journals-online-first": {
+  "fixture": [],
+  "injected": [
+   [
+    [
+     "source_id",
+     "journals-online-first"
+    ],
+    [
+     "title",
+     "Randomized phase 3 trial of adjuvant chemotherapy duration in stage III colon cancer（Journal of Clinical Oncology）"
+    ],
+    [
+     "canonical_url",
+     "https://doi.org/10.1000/injected-colorectal-551"
+    ],
+    [
+     "event_type",
+     "trial"
+    ],
+    [
+     "milestone_stage",
+     "publication"
+    ],
+    [
+     "dedup_key",
+     "evt:f4a2bdf62329d45fbddf51e6be71b679"
+    ],
+    [
+     "published_at",
+     "2026-12-15"
+    ],
+    [
+     "event_date",
+     "2026-12-15"
+    ],
+    [
+     "effective_date",
+     null
+    ],
+    [
+     "external_id",
+     "doi:10.1000/injected-colorectal-551"
+    ],
+    [
+     "primary_domain_hint",
+     "colorectal-oncology"
+    ],
+    [
+     "secondary_domain_hints",
+     []
+    ],
+    [
+     "geography",
+     "global"
+    ],
+    [
+     "raw_metadata",
+     {
+      "doi": "10.1000/injected-colorectal-551",
+      "journal": "Journal of Clinical Oncology",
+      "evidence_status": "peer_reviewed"
+     }
+    ]
+   ]
+  ]
+ }
+}

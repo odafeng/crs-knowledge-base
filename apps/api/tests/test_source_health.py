@@ -6,7 +6,9 @@ The database-backed side (the view, the once-a-day mail and its retry) is in tes
 
 import logging
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -16,6 +18,7 @@ from guthub_api.source_health import (
     Finding,
     Source,
     SourceRun,
+    all_filtered,
     evaluate,
     expected_days,
     line,
@@ -52,13 +55,13 @@ def quiet_runs(sid: str, *days: str) -> list[SourceRun]:
 
 
 def test_exactly_the_expected_interval_is_fine_and_one_day_more_is_stale() -> None:
-    quiet = quiet_runs("onclive", "2026-12-07", "2026-12-08")
-    on_time = [*run(at("2026-12-06", "18:30"), {"onclive": (True, 2)}), *quiet]
-    assert evaluate([source("onclive")], on_time, NOW) == []  # 12-06 to 12-09: 3 days, news expects 3
+    quiet = quiet_runs("cancernetwork", "2026-12-07", "2026-12-08")
+    on_time = [*run(at("2026-12-06", "18:30"), {"cancernetwork": (True, 2)}), *quiet]
+    assert evaluate([source("cancernetwork")], on_time, NOW) == []  # 12-06 to 12-09: 3 days, news expects 3
 
-    late = [*run(at("2026-12-05", "18:30"), {"onclive": (True, 1)}), *quiet]
-    (finding,) = evaluate([source("onclive")], late, NOW)
-    assert finding == Finding("onclive", "stale", at("2026-12-05", "18:30"), days=4, expected_days=3, new=True)
+    late = [*run(at("2026-12-05", "18:30"), {"cancernetwork": (True, 1)}), *quiet]
+    (finding,) = evaluate([source("cancernetwork")], late, NOW)
+    assert finding == Finding("cancernetwork", "stale", at("2026-12-05", "18:30"), days=4, expected_days=3, new=True)
 
 
 def test_a_source_that_never_had_new_data_is_measured_from_its_first_listing() -> None:
@@ -85,19 +88,19 @@ def test_new_data_older_than_the_loaded_runs_still_counts() -> None:
 
 def test_baseline_or_known_items_are_not_new_data() -> None:
     # The view's new_items excludes baseline and known items; a run that only fetched counts nothing.
-    runs = [*run(at("2026-12-04"), {"onclive": (True, 0)}), *quiet_runs("onclive", "2026-12-08")]
-    (finding,) = evaluate([source("onclive", first_seen_at=at("2026-12-04"))], runs, NOW)
+    runs = [*run(at("2026-12-04"), {"cancernetwork": (True, 0)}), *quiet_runs("cancernetwork", "2026-12-08")]
+    (finding,) = evaluate([source("cancernetwork", first_seen_at=at("2026-12-04"))], runs, NOW)
     assert finding.kind == "stale" and finding.never_new
 
 
 def test_the_day_count_uses_taipei_dates_not_utc_dates() -> None:
-    quiet = quiet_runs("onclive", "2026-12-08")
+    quiet = quiet_runs("cancernetwork", "2026-12-08")
     # 15:30 UTC on 12-05 is 23:30 on 12-05 in Taipei: four Taipei days before 12-09, though only three UTC days.
-    before_midnight = [*run(datetime(2026, 12, 5, 15, 30, tzinfo=UTC), {"onclive": (True, 1)}), *quiet]
-    assert [f.days for f in evaluate([source("onclive")], before_midnight, NOW)] == [4]
+    before_midnight = [*run(datetime(2026, 12, 5, 15, 30, tzinfo=UTC), {"cancernetwork": (True, 1)}), *quiet]
+    assert [f.days for f in evaluate([source("cancernetwork")], before_midnight, NOW)] == [4]
     # 16:30 UTC on 12-05 is already 12-06 in Taipei: three days, not stale.
-    after_midnight = [*run(datetime(2026, 12, 5, 16, 30, tzinfo=UTC), {"onclive": (True, 1)}), *quiet]
-    assert evaluate([source("onclive")], after_midnight, NOW) == []
+    after_midnight = [*run(datetime(2026, 12, 5, 16, 30, tzinfo=UTC), {"cancernetwork": (True, 1)}), *quiet]
+    assert evaluate([source("cancernetwork")], after_midnight, NOW) == []
 
 
 def test_intervals_come_from_the_source_then_its_type_then_a_default() -> None:
@@ -105,8 +108,13 @@ def test_intervals_come_from_the_source_then_its_type_then_a_default() -> None:
     assert expected_days("eras-esge", "guideline") == 60
     assert expected_days("clinicaltrials-gov", "trial_registry") == 7
     assert expected_days("tw-crs-society", "society") == 14
-    assert expected_days("prnewswire-health", "press_release") == 3
     assert expected_days("someday", None) == 14
+    # #551: the three general-oncology feeds kept only for colorectal items; the rest of their type keeps its interval.
+    assert expected_days("onclive", "news") == 21
+    assert expected_days("targetedonc", "news") == 21
+    assert expected_days("prnewswire-health", "press_release") == 21
+    assert expected_days("cancernetwork", "news") == 3
+    assert expected_days("journals-online-first", "journal") == 7
 
 
 # --- liveness ---------------------------------------------------------------------------------------------------------
@@ -206,6 +214,148 @@ def test_a_source_first_listed_since_yesterday_is_new() -> None:
     runs = failures(sid, at("2026-12-08", "07:30"), at("2026-12-08", "12:30"), at("2026-12-08", "18:30"))
     (finding,) = evaluate([source(sid, "press_release", first_seen_at=at("2026-12-08"))], runs, NOW)
     assert finding.kind == "failing" and finding.new
+
+
+# --- filtered, not stale (#551) ---------------------------------------------------------------------------------------
+
+DAY_8 = (at("2026-12-08", "07:30"), at("2026-12-08", "12:30"), at("2026-12-08", "18:30"))
+NOT_CRC_30 = {"invalid": 0, "not_crc": 30, "not_research": 0, "no_abstract": 0}
+
+
+def listing(
+    when: datetime,
+    sid: str = "onclive",
+    *,
+    raw: int | None = 30,
+    parsed: int = 0,
+    dropped: dict[str, int] | None = NOT_CRC_30,
+    fetched: bool = True,
+) -> SourceRun:
+    return SourceRun(when.isoformat(), sid, when, fetched, 0, parsed, raw, dropped)
+
+
+def quiet_onclive(last_new: str = "2026-11-17") -> Source:
+    """onclive's last new data: 2026-11-17 is 22 Taipei days before the evaluation, one more than its 21."""
+    return source("onclive", last_new_before=at(last_new))
+
+
+def test_three_all_filtered_listings_turn_a_stale_finding_into_info() -> None:
+    runs = [listing(when) for when in DAY_8]
+    assert all_filtered(runs[0])
+    (finding,) = evaluate([quiet_onclive()], runs, NOW)
+    assert finding == Finding(
+        "onclive", "filtered", at("2026-11-17"), days=22, expected_days=21, never_new=False, new=True
+    )
+
+
+@pytest.mark.parametrize("broken", [0, 1, 2], ids=["oldest", "middle", "latest"])
+def test_each_of_the_last_three_listings_must_be_all_filtered(broken: int) -> None:
+    runs = [listing(when) for when in DAY_8]
+    runs[broken] = listing(DAY_8[broken], dropped={**NOT_CRC_30, "not_crc": 29, "invalid": 1})
+    (finding,) = evaluate([quiet_onclive()], runs, NOW)
+    assert (finding.kind, finding.days) == ("stale", 22)
+
+
+def test_fewer_than_three_listings_keep_the_old_rule_and_older_ones_do_not_count() -> None:
+    two = [listing(when) for when in DAY_8[1:]]
+    assert [f.kind for f in evaluate([quiet_onclive()], two, NOW)] == ["stale"]
+    # Three filtered listings followed by one that is not: only the last three count.
+    four = [*(listing(when) for when in DAY_8), listing(at("2026-12-09", "07:00"), raw=None, dropped=None)]
+    assert [f.kind for f in evaluate([quiet_onclive()], four, NOW)] == ["stale"]
+
+
+@pytest.mark.parametrize(
+    "run_kwargs",
+    [
+        {"raw": 0, "dropped": {"invalid": 0, "not_crc": 0, "not_research": 0, "no_abstract": 0}},
+        {"raw": None},
+        {"dropped": None},
+        {"raw": None, "dropped": None},
+        {"dropped": {**NOT_CRC_30, "not_crc": 29}},
+        {"dropped": {**NOT_CRC_30, "not_crc": 31}},
+        {"dropped": {**NOT_CRC_30, "not_crc": 29, "invalid": 1}},
+        {"dropped": {"invalid": 30, "not_crc": 0, "not_research": 0, "no_abstract": 0}},
+        {"parsed": 2},
+        {"dropped": {}},
+    ],
+    ids=[
+        "raw-0",
+        "raw-null",
+        "dropped-null",
+        "old-row",
+        "sum-below-raw",
+        "sum-above-raw",
+        "one-invalid",
+        "only-invalid",
+        "parsed-not-0",
+        "no-reasons",
+    ],
+)
+def test_a_listing_that_is_not_all_filtered_keeps_the_stale_alert(run_kwargs: dict[str, Any]) -> None:
+    """raw 0, missing (NULL) or old counts, counts that do not add up to raw, and any invalid item are faults or
+    unknowns: the freshness rule applies as before. An item without a title or a body counts as invalid (Quincy's
+    condition 1), so a feed of such items keeps alerting."""
+    runs = [listing(when, **run_kwargs) for when in DAY_8]
+    assert not all_filtered(runs[-1])
+    (finding,) = evaluate([quiet_onclive()], runs, NOW)
+    assert (finding.kind, finding.days, finding.expected_days) == ("stale", 22, 21)
+
+
+def test_a_fetch_failure_streak_still_alerts_after_filtered_listings() -> None:
+    runs = [
+        *(listing(when) for when in DAY_8),
+        *(listing(at("2026-12-09", hm), fetched=False, raw=0, dropped=None) for hm in ("01:00", "02:00", "03:00")),
+    ]
+    assert [(f.kind, f.failures) for f in evaluate([quiet_onclive()], runs, NOW)] == [("stale", 0), ("failing", 3)]
+
+
+def test_the_21_days_hold_for_the_three_feeds_and_no_other_source() -> None:
+    for sid in ("onclive", "targetedonc", "prnewswire-health"):
+        runs = [listing(when, sid, raw=None, dropped=None) for when in DAY_8]
+        day_21 = source(sid, "press_release" if sid.startswith("pr") else "news", last_new_before=at("2026-11-18"))
+        assert evaluate([day_21], runs, NOW) == [], sid
+        day_22 = replace(day_21, last_new_before=at("2026-11-17"))
+        assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_22], runs, NOW)] == [("stale", 22, 21)]
+    # cancernetwork is the same kind of feed but keeps its type's 3 days, filtered or not: it is flagged on day 4, and
+    # as it is not in FILTERED_INFO_SOURCES, an all-filtered streak keeps it a stale alert.
+    runs = [listing(when, "cancernetwork") for when in DAY_8]
+    day_4 = source("cancernetwork", last_new_before=at("2026-12-05"))
+    assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_4], runs, NOW)] == [("stale", 4, 3)]
+    unfiltered = [listing(when, "cancernetwork", raw=None, dropped=None) for when in DAY_8]
+    assert [(f.kind, f.days, f.expected_days) for f in evaluate([day_4], unfiltered, NOW)] == [("stale", 4, 3)]
+
+
+def test_a_stale_alert_that_was_only_info_a_day_earlier_is_new() -> None:
+    # At 07:30 on 12-08 (a day before NOW) onclive was 22 days quiet and its last three listings, the one at 07:30
+    # included, were all filtered: info. Since then two listings were not: a stale alert, never mailed before.
+    yesterday = [listing(when) for when in (at("2026-12-07", "12:30"), at("2026-12-07", "18:30"), DAY_8[0])]
+    today = [listing(when, raw=None, dropped=None) for when in DAY_8[1:]]
+    quiet = quiet_onclive("2026-11-16")
+    assert [f.kind for f in evaluate([quiet], yesterday, DAY_8[0])] == ["filtered"]
+    (finding,) = evaluate([quiet], [*yesterday, *today], NOW)
+    assert (finding.kind, finding.days, finding.new) == ("stale", 23, True)
+    assert line(finding) == "【新】onclive: 仍無新資料，自 2026-11-16 起（23 天，預期 21 天內）"
+    assert render([finding], 1, NOW, [])["text"].splitlines()[6:] == [line(finding)]
+
+
+def test_journals_online_first_stays_stale_after_three_all_filtered_listings() -> None:
+    """Quincy on #559: only FILTERED_INFO_SOURCES turn into info. A broken Crossref query that drops every item must
+    keep alerting."""
+    runs = [listing(when, "journals-online-first") for when in DAY_8]
+    assert all(all_filtered(r) for r in runs)
+    week = source("journals-online-first", "journal", last_new_before=at("2026-12-01"))
+    (finding,) = evaluate([week], runs, NOW)
+    assert finding == Finding("journals-online-first", "stale", at("2026-12-01"), days=8, expected_days=7, new=True)
+    assert line(finding) == "【新】journals-online-first: 仍無新資料，自 2026-12-01 起（8 天，預期 7 天內）"
+
+
+def test_cancernetwork_stays_stale_after_three_all_filtered_listings() -> None:
+    """Quincy on #559: cancernetwork is not in FILTERED_INFO_SOURCES, so an all-filtered streak stays a stale alert."""
+    runs = [listing(when, "cancernetwork") for when in DAY_8]
+    assert all(all_filtered(r) for r in runs)
+    (finding,) = evaluate([source("cancernetwork", last_new_before=at("2026-12-05"))], runs, NOW)
+    assert finding == Finding("cancernetwork", "stale", at("2026-12-05"), days=4, expected_days=3, new=True)
+    assert line(finding) == "【新】cancernetwork: 仍無新資料，自 2026-12-05 起（4 天，預期 3 天內）"
 
 
 # --- the mail ---------------------------------------------------------------------------------------------------------
