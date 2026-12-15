@@ -478,9 +478,12 @@ def store_event(
                 (event_id, url, candidate["title"], related_host, ctx.published_at),
             )
         if hold is not None:
-            # Same row the old held-only path wrote, in the same transaction as the event it belongs to.
+            # Same row the old held-only path wrote, in the same transaction as the event it belongs to. gated_at as in
+            # mark_candidate (#552): gate_route is not set here, so only a status that was not held yet moves it.
             cur.execute(
-                "update app.news_candidates set status = 'held', rejection_reason = %s, updated_at = now()"
+                "update app.news_candidates set status = 'held', rejection_reason = %s, updated_at = now(),"
+                " gated_at = case when (status, gate_route) is distinct from ('held', gate_route) then now()"
+                " else gated_at end"
                 " where dedup_key = %s",
                 (hold.reason_text(), candidate["dedup_key"]),
             )
@@ -529,11 +532,16 @@ def write_display_title(
 
 def mark_candidate(conn: Any, dedup_key: str, status: str, reason: str | None, route: str | None = None) -> None:
     """Close a candidate. `route` says which check stopped it; only those rows are listed on /admin/newsroom/
-    (ADR-0048). A candidate closed for being baseline or not selected has none."""
+    (ADR-0048). A candidate closed for being baseline or not selected has none.
+
+    gated_at (#552) is when it was stopped: set when the new status is held or rejected and (status, gate_route) changes,
+    kept otherwise. It is decided in the same UPDATE, where the CASE reads the row's old values."""
     conn.execute(
-        "update app.news_candidates set status = %s, rejection_reason = %s, gate_route = %s, updated_at = now()"
+        "update app.news_candidates set status = %s, rejection_reason = %s, gate_route = %s, updated_at = now(),"
+        " gated_at = case when (status, gate_route) is distinct from (%s::text, %s::text)"
+        " and %s::text in ('held', 'rejected') then now() else gated_at end"
         " where dedup_key = %s",
-        (status, reason, route, dedup_key),
+        (status, reason, route, status, route, status, dedup_key),
     )
 
 

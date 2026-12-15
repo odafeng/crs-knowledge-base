@@ -3,8 +3,10 @@
 Needs GUTHUB_TEST_DATABASE_URL; skips without it unless GUTHUB_REQUIRE_DB=1. Mail goes to a local stand-in for Resend.
 """
 
+import importlib
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -12,7 +14,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Self
 from urllib.parse import quote
 
 import jwt
@@ -23,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 from psycopg import errors
+from psycopg.abc import Params
 from psycopg.types.json import Jsonb
 
 from guthub_api.auth import TokenVerifier
@@ -145,12 +148,49 @@ def add_run(conn: psycopg.Connection[Any], started: datetime, status: str = "ok"
     )
 
 
-def add_candidate(conn: psycopg.Connection[Any], key: str, route: str | None, status: str = "rejected") -> None:
+def add_candidate(
+    conn: psycopg.Connection[Any],
+    key: str,
+    route: str | None,
+    status: str = "rejected",
+    gated_at: datetime | None | Literal["now"] = "now",
+) -> None:
+    """A candidate stopped now unless `gated_at` says when (None: a row from before #552)."""
     conn.execute(
         "insert into app.news_candidates (dedup_key, canonical_url, title, event_type, status, rejection_reason,"
-        " gate_route) values (%s, %s, %s, 'trial', %s, %s, %s)",
-        (f"alert-test:{key}", f"https://example.test/{key}", f"<b>{key}</b>", status, f"reason {key}", route),
+        " gate_route, gated_at) values (%s, %s, %s, 'trial', %s, %s, %s,"
+        " case when %s then now() else %s::timestamptz end)",
+        (
+            f"alert-test:{key}",
+            f"https://example.test/{key}",
+            f"<b>{key}</b>",
+            status,
+            f"reason {key}",
+            route,
+            gated_at == "now",
+            None if gated_at == "now" else gated_at,
+        ),
     )
+
+
+def gate_times(key: str) -> tuple[Any, ...]:
+    with owner() as conn:
+        row = conn.execute(
+            "select updated_at, gated_at from app.news_candidates where dedup_key = %s", (f"alert-test:{key}",)
+        ).fetchone()
+    assert row is not None
+    return row
+
+
+def newsroom(module: str) -> Any:
+    """A module of the pipeline package at the repository root (newsroom/), so a test drives the pipeline's own SQL
+    against the rows this API job counts. sys.path is restored after the import."""
+    saved = list(sys.path)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    try:
+        return importlib.import_module(f"newsroom.{module}")
+    finally:
+        sys.path[:] = saved
 
 
 def publish_event(conn: psycopg.Connection[Any], first_published: datetime) -> None:
@@ -349,7 +389,7 @@ def test_a_candidate_stopped_after_the_cutoff_is_counted_in_the_next_mail(
     with owner() as conn:
         add_candidate(conn, "late", "classification_hold", status="held")
         conn.execute(
-            "update app.news_candidates set updated_at = %s where dedup_key = 'alert-test:late'",
+            "update app.news_candidates set gated_at = %s where dedup_key = 'alert-test:late'",
             (cutoff + (sent_at - cutoff) / 2,),
         )
     tomorrow = now + timedelta(days=1)
@@ -465,3 +505,182 @@ def test_a_dry_run_sends_and_records_nothing(accounts: tuple[uuid.UUID, uuid.UUI
     assert requests == []
     with owner() as conn:
         assert conn.execute("select count(*) from app.newsroom_alert_mail").fetchone() == (0,)
+
+
+# --- the gate time (#552) ---------------------------------------------------------------------------------------------
+
+
+def gate_lines(text: str) -> list[str]:
+    return text.splitlines()[1:7]
+
+
+def quiet_day(conn: psycopg.Connection[Any], now: datetime) -> None:
+    """A run and a published event, so gate_failures is the only alert that can hold."""
+    add_run(conn, now - timedelta(hours=2))
+    publish_event(conn, now - timedelta(hours=3))
+
+
+def test_rows_stopped_before_the_window_or_without_a_gate_time_mail_nothing_and_a_stop_today_still_does(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        quiet_day(conn, now)
+        # Each row's updated_at is now, inside the window; only gated_at says they were stopped long ago or never.
+        add_candidate(conn, "old-held", "classification_hold", status="held", gated_at=None)
+        add_candidate(conn, "old-rejected", "gate_reject", gated_at=None)
+        add_candidate(conn, "days-ago", "gate_hold", status="held", gated_at=now - timedelta(days=3))
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now) == {"status": "nothing", "alerts": []}
+    assert requests == []
+
+    with owner() as conn:
+        add_candidate(conn, "today-editorial", "editorial_reject")
+        add_candidate(conn, "today-gate", "gate_reject")
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
+    (request,) = requests
+    assert gate_lines(request["body"]["text"]) == [
+        "held: 0",
+        "rejected: 2",
+        "editorial_reject: 1",
+        "classification_hold: 0",
+        "gate_hold: 0",
+        "gate_reject: 1",
+    ]
+
+
+def test_a_held_candidate_that_only_gets_another_outlet_url_is_not_counted_again(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    """Decision 1 of #552: _attach_urls moves updated_at of a still-held candidate, never its gated_at."""
+    story, sources = newsroom("story"), newsroom("sources")
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    with owner() as conn:
+        quiet_day(conn, now)
+        add_candidate(conn, "old-held", "classification_hold", status="held", gated_at=None)
+        conn.execute(
+            "update app.news_candidates set updated_at = %s where dedup_key = 'alert-test:old-held'",
+            (now - timedelta(days=5),),
+        )
+    before, gated_before = gate_times("old-held")
+    elsewhere = "https://example.test/old-held-elsewhere"
+    with owner() as conn:
+        (existing,) = [
+            s for s in story.load_existing_stories(conn, now.date()) if s.candidate_dedup_key == "alert-test:old-held"
+        ]
+        assert existing.status == "held"
+        event = sources.CandidateEvent(
+            source_id="onclive",
+            title="<b>old-held</b> elsewhere",
+            canonical_url=elsewhere,
+            event_type="trial",
+            milestone_stage="announcement",
+            dedup_key="alert-test:old-held-elsewhere",
+        )
+        story._attach_urls(conn, existing, event)
+        meta = conn.execute(
+            "select raw_metadata from app.news_candidates where dedup_key = 'alert-test:old-held'"
+        ).fetchone()
+    assert meta is not None and elsewhere in meta[0]["related_urls"]
+    after, gated_after = gate_times("old-held")
+    assert after > before and gated_before is None and gated_after is None
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now) == {"status": "nothing", "alerts": []}
+    assert requests == []
+
+
+def test_a_held_candidate_rejected_later_by_another_route_is_counted_again_under_that_route(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any
+) -> None:
+    """Condition A of #552: held by classification_hold, then rejected by gate_reject in a later round."""
+    pipeline = newsroom("pipeline")
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    key = "alert-test:flip"
+    with owner() as conn:
+        quiet_day(conn, now)
+        add_candidate(conn, "flip", None, status="new", gated_at=None)
+        pipeline.mark_candidate(conn, key, "held", "needs a person", "classification_hold")
+    _, held_at = gate_times("flip")
+    assert held_at is not None
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
+    assert gate_lines(requests[0]["body"]["text"]) == [
+        "held: 1",
+        "rejected: 0",
+        "editorial_reject: 0",
+        "classification_hold: 1",
+        "gate_hold: 0",
+        "gate_reject: 0",
+    ]
+    _, cutoff, _ = stored("gate_failures")
+
+    with owner() as conn:
+        pipeline.mark_candidate(conn, key, "rejected", "an invented number", "gate_reject")
+    _, rejected_at = gate_times("flip")
+    assert rejected_at > held_at and rejected_at > cutoff
+
+    tomorrow = now + timedelta(days=1)
+    with owner() as conn:
+        add_run(conn, tomorrow - timedelta(hours=2))
+        conn.execute("update app.news_events set first_published_at = %s where id = %s", (tomorrow, EVENT_ID))
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=tomorrow)["sent"] == ["gate_failures"]
+    assert gate_lines(requests[-1]["body"]["text"]) == [
+        "held: 0",
+        "rejected: 1",
+        "editorial_reject: 0",
+        "classification_hold: 0",
+        "gate_hold: 0",
+        "gate_reject: 1",
+    ]
+
+
+def fixed_cutoff(monkeypatch: pytest.MonkeyPatch, at: datetime) -> None:
+    """Make the job's `select now()` cutoff return `at`, so a row can sit exactly on it."""
+
+    class Cursor(psycopg.Cursor[Any]):
+        def execute(
+            self, query: Any, params: Params | None = None, *, prepare: bool | None = None, binary: bool | None = None
+        ) -> Self:
+            if query == "select now() as at":
+                query, params = "select %s::timestamptz as at", (at,)
+            return super().execute(query, params, prepare=prepare, binary=binary)
+
+    real = psycopg.connect
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: real(*args, cursor_factory=Cursor, **kwargs))
+
+
+def test_the_gate_window_leaves_out_the_previous_cutoff_and_takes_in_its_own(
+    accounts: tuple[uuid.UUID, uuid.UUID], resend: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+    previous, cutoff = now - timedelta(hours=10), now - timedelta(hours=1)
+    tick = timedelta(microseconds=1)
+    with owner() as conn:
+        quiet_day(conn, now)
+        conn.execute(
+            "insert into app.newsroom_alert_mail (alert_id, day, payload, cutoff, sent_at)"
+            " values ('gate_failures', %s, '{}', %s, %s)",
+            (now.astimezone(TAIPEI).date() - timedelta(days=1), previous, previous),
+        )
+        add_candidate(conn, "on-previous", "gate_hold", status="held", gated_at=previous)
+        add_candidate(conn, "after-previous", "editorial_reject", gated_at=previous + tick)
+        add_candidate(conn, "on-cutoff", "gate_reject", gated_at=cutoff)
+        add_candidate(conn, "after-cutoff", "classification_hold", status="held", gated_at=cutoff + tick)
+    fixed_cutoff(monkeypatch, cutoff)
+    assert send_newsroom_alerts(API_DB_URL, ORIGIN, "key", base, now=now)["sent"] == ["gate_failures"]
+    (request,) = requests
+    assert gate_lines(request["body"]["text"]) == [
+        "held: 0",
+        "rejected: 2",
+        "editorial_reject: 1",
+        "classification_hold: 0",
+        "gate_hold: 0",
+        "gate_reject: 1",
+    ]
+    with owner() as conn:
+        row = conn.execute(
+            "select cutoff from app.newsroom_alert_mail where alert_id = 'gate_failures' and day = %s",
+            (now.astimezone(TAIPEI).date(),),
+        ).fetchone()
+    assert row == (cutoff,)

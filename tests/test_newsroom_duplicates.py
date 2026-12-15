@@ -281,6 +281,29 @@ def test_a_second_candidate_of_the_same_story_in_one_run_is_held_not_published()
 
 
 @needs_db
+def test_the_duplicate_hold_records_when_the_candidate_was_stopped() -> None:
+    """#552: store_event's hold writes gated_at in the same UPDATE; the candidate drafted beside it gets none."""
+    key = "nct:NCT05123456|trial"
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        now = conn.execute("select now()").fetchone()
+        _candidate(conn, "dup-gated-a", "PERIQxA (NCT05123456) results", key)
+        _candidate(conn, "dup-gated-b", "NCT05123456 PERIQxA trial write-up", key)
+        out = _run(conn)
+        assert out["draft"]["counts"] == {"published": 1, "held_duplicate": 1}
+        (stopped,) = out["draft"]["rejections"]
+        published = ({"dup-gated-a", "dup-gated-b"} - {stopped["candidate"]}).pop()
+        rows = {
+            dedup_key: (status, gated_at)
+            for dedup_key, status, gated_at in conn.execute(
+                "select dedup_key, status, gated_at from app.news_candidates where dedup_key in (%s, %s)",
+                ("dup-gated-a", "dup-gated-b"),
+            ).fetchall()
+        }
+        assert now is not None
+        assert rows == {stopped["candidate"]: ("held", now[0]), published: ("drafted", None)}
+
+
+@needs_db
 def test_a_hidden_event_still_blocks_its_duplicate() -> None:
     key = "nct:NCT05123456|trial"
     with _connect() as conn, conn.transaction(force_rollback=True):
