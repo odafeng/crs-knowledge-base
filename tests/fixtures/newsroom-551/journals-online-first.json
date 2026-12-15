@@ -1,0 +1,439 @@
+{
+ "status": "ok",
+ "message-type": "work-list",
+ "message-version": "1.0.0",
+ "message": {
+  "facets": {},
+  "total-results": 20,
+  "items": [
+   {
+    "DOI": "10.1016/s0140-6736(26)02400-1",
+    "title": [
+     "Targeting Bruton tyrosine kinase in B-cell lymphoma: time to degrade"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       15
+      ]
+     ],
+     "date-time": "2026-12-15T00:36:52Z",
+     "timestamp": 1797295012000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02400-1"
+   },
+   {
+    "DOI": "10.1016/s0140-6736(26)02292-0",
+    "title": [
+     "Tacabrutideg, a novel Bruton tyrosine kinase degrader, in B-cell malignancies (CaDAnCe-101): phase 1 results from an ongoing, international, multicentre, open-label, phase 1/2 trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       15
+      ]
+     ],
+     "date-time": "2026-12-15T00:36:52Z",
+     "timestamp": 1797295012000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02292-0"
+   },
+   {
+    "DOI": "10.1016/s0140-6736(26)02412-8",
+    "title": [
+     "Reduced-dose intravenous thrombolysis for acute intermediate-risk pulmonary embolism (PEITHO-3): an international, randomised, double-blind, placebo-controlled trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       15
+      ]
+     ],
+     "date-time": "2026-12-15T00:03:36Z",
+     "timestamp": 1797293016000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02412-8"
+   },
+   {
+    "DOI": "10.1016/s0140-6736(26)02536-5",
+    "title": [
+     "Protecting children with sickle cell anaemia from malaria"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       15
+      ]
+     ],
+     "date-time": "2026-12-15T00:03:34Z",
+     "timestamp": 1797293014000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02536-5"
+   },
+   {
+    "DOI": "10.1038/s41591-026-04801-z",
+    "title": [
+     "Exagamglogene autotemcel CRISPR gene editing in transfusion-dependent β-thalassemia: final results of the phase 3 CLIMB THAL-111 trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       14
+      ]
+     ],
+     "date-time": "2026-12-14T23:03:13Z",
+     "timestamp": 1797289393000
+    },
+    "container-title": [
+     "Nature Medicine"
+    ],
+    "URL": "https://doi.org/10.1038/s41591-026-04801-z"
+   },
+   {
+    "DOI": "10.1038/s41591-026-04802-y",
+    "title": [
+     "Exagamglogene autotemcel CRISPR gene editing in severe sickle cell disease: final results of the phase 3 CLIMB SCD-121 trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       14
+      ]
+     ],
+     "date-time": "2026-12-14T23:03:06Z",
+     "timestamp": 1797289386000
+    },
+    "container-title": [
+     "Nature Medicine"
+    ],
+    "URL": "https://doi.org/10.1038/s41591-026-04802-y"
+   },
+   {
+    "DOI": "10.1056/nejmc2612743",
+    "title": [
+     "Leukemia-Restricted FOLR1 CAR T Cells for Acute Myeloid Leukemia"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       14
+      ]
+     ],
+     "date-time": "2026-12-14T22:30:06Z",
+     "timestamp": 1797287406000
+    },
+    "container-title": [
+     "New England Journal of Medicine"
+    ],
+    "URL": "https://doi.org/10.1056/nejmc2612743"
+   },
+   {
+    "DOI": "10.1200/jco-26-02592",
+    "title": [
+     "Daratumumab Plus Lenalidomide Maintenance After Transplant in Newly Diagnosed Multiple Myeloma: Final Analysis of AURIGA"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       14
+      ]
+     ],
+     "date-time": "2026-12-14T00:10:16Z",
+     "timestamp": 1797207016000
+    },
+    "container-title": [
+     "Journal of Clinical Oncology"
+    ],
+    "abstract": "<jats:p>In the phase 3 AURIGA study, daratumumab/lenalidomide (D-R) maintenance significantly improved measurable residual disease (MRD)-negative conversion rate by 12 months from start of post-transplant maintenance versus lenalidomide (R) in patients with newly diagnosed multiple myeloma (NDMM) who were…</jats:p>",
+    "URL": "https://doi.org/10.1200/jco-26-02592"
+   },
+   {
+    "DOI": "10.1016/s0140-6736(26)02410-4",
+    "title": [
+     "Weekly dihydroartemisinin–piperaquine versus sulphonamide-based drugs for malaria chemoprevention in children with sickle cell anaemia in eastern Uganda (H-PRIME): a multicentre, open-label, factorial, randomised, phase 3 trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       13
+      ]
+     ],
+     "date-time": "2026-12-13T15:04:34Z",
+     "timestamp": 1797174274000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02410-4"
+   },
+   {
+    "DOI": "10.1056/nejmoa2612594",
+    "title": [
+     "Ivosidenib and Intensive Chemotherapy in\n                    <i>IDH1</i>\n                    -Mutant Acute Myeloid Leukemia"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       13
+      ]
+     ],
+     "date-time": "2026-12-13T13:00:16Z",
+     "timestamp": 1797166816000
+    },
+    "container-title": [
+     "New England Journal of Medicine"
+    ],
+    "URL": "https://doi.org/10.1056/nejmoa2612594"
+   },
+   {
+    "DOI": "10.1001/jamaoncol.2026.5351",
+    "title": [
+     "Daratumumab Plus KRd in Newly Diagnosed Myeloma"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       13
+      ]
+     ],
+     "date-time": "2026-12-13T00:30:16Z",
+     "timestamp": 1797121816000
+    },
+    "container-title": [
+     "JAMA Oncology"
+    ],
+    "abstract": "<jats:p>Importance Randomized evidence for daratumumab plus a combination of carfilzomib, lenalidomide, and dexamethasone (KRd) in patients with newly diagnosed multiple myeloma (NDMM), irrespective of transplant eligibility, is needed. Objective To compare minimal residual disease (MRD) negativity with…</jats:p>",
+    "URL": "https://doi.org/10.1001/jamaoncol.2026.5351"
+   },
+   {
+    "DOI": "10.1001/jamaoncol.2026.5810",
+    "title": [
+     "Daratumumab Plus KRd in Newly Diagnosed Myeloma"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       13
+      ]
+     ],
+     "date-time": "2026-12-13T00:30:15Z",
+     "timestamp": 1797121815000
+    },
+    "container-title": [
+     "JAMA Oncology"
+    ],
+    "URL": "https://doi.org/10.1001/jamaoncol.2026.5810"
+   },
+   {
+    "DOI": "10.1200/jco-26-02942",
+    "title": [
+     "Personalized Genome-Informed Prediction of Acute Myeloid Leukemia Relapse"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T23:25:08Z",
+     "timestamp": 1797117908000
+    },
+    "container-title": [
+     "Journal of Clinical Oncology"
+    ],
+    "abstract": "<jats:p>PURPOSE Patients in morphological remission after treatment of acute myeloid leukemia (AML) may remain at risk of relapse but, unlike for other hematological malignancies, universally applicable highly-sensitive measurable residual disease (MRD) testing is not yet available. MEASURE ( NCT05224661 )…</jats:p>",
+    "URL": "https://doi.org/10.1200/jco-26-02942"
+   },
+   {
+    "DOI": "10.1056/nejmoa2610130",
+    "title": [
+     "Anitocabtagene Autoleucel in Patients with Relapsed or Refractory Multiple Myeloma"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T20:00:26Z",
+     "timestamp": 1797105626000
+    },
+    "container-title": [
+     "New England Journal of Medicine"
+    ],
+    "URL": "https://doi.org/10.1056/nejmoa2610130"
+   },
+   {
+    "DOI": "10.1056/nejmoa2606549",
+    "title": [
+     "Long-Term Red-Cell Exchange in High-Risk Adults with Sickle Cell Disease"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T15:00:38Z",
+     "timestamp": 1797087638000
+    },
+    "container-title": [
+     "New England Journal of Medicine"
+    ],
+    "URL": "https://doi.org/10.1056/nejmoa2606549"
+   },
+   {
+    "DOI": "10.1016/s0140-6736(26)02535-3",
+    "title": [
+     "Iberdomide charts a novel path to approval in multiple myeloma"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T13:44:58Z",
+     "timestamp": 1797083098000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02535-3"
+   },
+   {
+    "DOI": "10.1016/s0140-6736(26)02411-6",
+    "title": [
+     "Iberdomide, daratumumab, and dexamethasone versus daratumumab, bortezomib, and dexamethasone in relapsed or refractory multiple myeloma (EXCALIBER-RRMM): progression-free survival and updated minimal residual disease outcomes from an open-label, randomised, controlled, phase 3 trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T13:44:57Z",
+     "timestamp": 1797083097000
+    },
+    "container-title": [
+     "The Lancet"
+    ],
+    "URL": "https://doi.org/10.1016/s0140-6736(26)02411-6"
+   },
+   {
+    "DOI": "10.1056/nejmoa2610754",
+    "title": [
+     "Zanubrutinib and Rituximab for Previously Untreated Mantle-Cell Lymphoma"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T13:16:17Z",
+     "timestamp": 1797081377000
+    },
+    "container-title": [
+     "New England Journal of Medicine"
+    ],
+    "URL": "https://doi.org/10.1056/nejmoa2610754"
+   },
+   {
+    "DOI": "10.1038/s41591-026-04847-z",
+    "title": [
+     "Author Correction: Liver metastasis restrains immunotherapy efficacy via macrophage-mediated T cell elimination"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T13:10:03Z",
+     "timestamp": 1797081003000
+    },
+    "container-title": [
+     "Nature Medicine"
+    ],
+    "URL": "https://doi.org/10.1038/s41591-026-04847-z"
+   },
+   {
+    "DOI": "10.1038/s41591-026-04848-y",
+    "title": [
+     "Author Correction: GPT-4 assistance for improvement of physician performance on patient care tasks: a randomized controlled trial"
+    ],
+    "created": {
+     "date-parts": [
+      [
+       2026,
+       12,
+       12
+      ]
+     ],
+     "date-time": "2026-12-12T13:10:03Z",
+     "timestamp": 1797081003000
+    },
+    "container-title": [
+     "Nature Medicine"
+    ],
+    "URL": "https://doi.org/10.1038/s41591-026-04848-y"
+   }
+  ],
+  "items-per-page": 200,
+  "query": {
+   "start-index": 0,
+   "search-terms": null
+  }
+ }
+}

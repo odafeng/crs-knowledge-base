@@ -67,6 +67,11 @@ def _answer(body: bytes) -> Any:
     return lambda url: FetchResult(url=url, status=200, body=body)
 
 
+def _no_drops() -> dict[str, int]:
+    """The dropped counts a #551 parser's tally starts with."""
+    return {"dropped_invalid": 0, "dropped_not_crc": 0, "dropped_not_research": 0, "dropped_no_abstract": 0}
+
+
 # --- per source: raw vs parsed ----------------------------------------------------------------------------------------
 
 
@@ -77,7 +82,8 @@ def test_a_news_or_press_release_feed_of_twenty_with_one_colorectal_item_is_raw_
     body = _news_feed(host)
     tally: Tally = {}
     assert len(parse_oncology_news_feed(body, source_id=sid, evidence_status="press_release", tally=tally)) == 1
-    assert tally == {"raw": 20}
+    # #551: the parser also counts the items each filter dropped.
+    assert tally == {"raw": 20, **_no_drops(), "dropped_not_crc": 19}
 
     h = _only(sid, _answer(body))
     assert (h.ok, h.items_raw, h.items_collected) == (True, 20, 1)
@@ -93,6 +99,8 @@ def test_items_without_a_title_or_an_https_link_count_as_raw_but_are_not_parsed(
     )
     h = _only("onclive", _answer(body))
     assert (h.items_raw, h.items_collected) == (3, 1)
+    # #551: both count as invalid, not as off topic, although both name colorectal cancer.
+    assert h.items_dropped == {"invalid": 2, "not_crc": 0, "not_research": 0, "no_abstract": 0}
 
 
 def test_a_parser_called_without_a_tally_returns_the_same_events() -> None:
@@ -197,7 +205,9 @@ CROSSREF = {
 def test_crossref_raw_is_every_work_and_parsed_the_colorectal_research() -> None:
     body = json.dumps(CROSSREF).encode()
     tally: Tally = {}
-    assert len(parse_crossref_works(body, tally=tally)) == 1 and tally == {"raw": 4}
+    assert len(parse_crossref_works(body, tally=tally)) == 1
+    # #551: the correction, the lung trial and the work without a DOI, one reason each.
+    assert tally == {"raw": 4, **_no_drops(), "dropped_invalid": 1, "dropped_not_crc": 1, "dropped_not_research": 1}
     h = _only("journals-online-first", _answer(body))
     assert (h.ok, h.items_raw, h.items_collected) == (True, 4, 1)
 
@@ -352,15 +362,16 @@ def test_raw_travels_from_the_collector_through_collect_direct_into_the_run_summ
     summary = pipeline.run_summary({"direct": direct}, "partial")
     assert summary["sources"]["onclive"] == {
         "fetched": 1, "raw": 20, "parsed": 1, "new": 1, "baseline": 0, "known": 0, "stale": 0, "undated": 0,
-        "future": 0,
+        "future": 0, "dropped": {"invalid": 0, "not_crc": 19, "not_research": 0, "no_abstract": 0},
     }  # fmt: skip
     assert summary["sources"]["clinicaltrials-gov"]["raw"] == 5
     assert summary["sources"]["clinicaltrials-gov"]["parsed"] == 2
     assert summary["sources"]["fda-oncology"] == dict.fromkeys(
         ["fetched", "raw", *sorted(OLD_SOURCE_KEYS - {"fetched"})], 0
     )
-    for counts in summary["sources"].values():
-        assert set(counts) == OLD_SOURCE_KEYS | {"raw"}
+    for sid, counts in summary["sources"].items():
+        # #551: only onclive's parser counts its drops; the others have no dropped key.
+        assert set(counts) == OLD_SOURCE_KEYS | {"raw"} | ({"dropped"} if sid == "onclive" else set())
         assert counts["raw"] >= counts["parsed"]
     assert summary["sources_fetched"] == 2 and summary["sources_with_items"] == 2
     text = json.dumps(summary, ensure_ascii=False)

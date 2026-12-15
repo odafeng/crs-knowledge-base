@@ -258,12 +258,18 @@ class SourceHealth:
     """One source's poll. items_collected is what the parser kept after its keyword, stage and host filters (the
     summary's `parsed`); items_raw is how many items the fetched response held before any of them (#452): RSS items or
     Atom entries, HTML anchors, Crossref works, ClinicalTrials.gov studies, TSCRS list entries, regulatory findings.
-    A failed poll has 0 for both; so does a not-modified answer, which reads the same as an empty feed."""
+    A failed poll has 0 for both; so does a not-modified answer, which reads the same as an empty feed.
+
+    items_dropped is, per reason in DROP_REASONS, how many raw items the parser's filters dropped (#551), so a feed whose
+    items were all filtered out tells content rules (not_crc, not_research, no_abstract) from broken items (invalid).
+    Only the oncology news RSS parser and the Crossref parser count them. It is None for every other parser, for a
+    failed poll and for a parser that raised."""
 
     source_id: str
     ok: bool
     items_collected: int = 0
     items_raw: int = 0
+    items_dropped: dict[str, int] | None = None
     last_success_at: str | None = None
     last_error: str | None = None
     last_error_at: str | None = None
@@ -518,6 +524,21 @@ _CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
 # A parser given a tally writes tally["raw"]: the items its input held before any filter, title and link checks
 # included (#452). The events it returns are unchanged.
 type Tally = dict[str, int]
+# The oncology news RSS parser and the Crossref parser also write tally["dropped_<reason>"] for each reason here, 0
+# included: the raw items each filter dropped (#551). raw = kept + dropped holds before de-duplication; parsed counts
+# the events after it, so raw = parsed + dropped holds exactly when the response held no duplicates.
+DROP_REASONS = ("invalid", "not_crc", "not_research", "no_abstract")
+
+
+def _count_raw(tally: Tally | None, raw: int) -> None:
+    if tally is not None:
+        tally["raw"] = raw
+        tally.update({f"dropped_{reason}": 0 for reason in DROP_REASONS})
+
+
+def _drop(tally: Tally | None, reason: str) -> None:
+    if tally is not None:
+        tally[f"dropped_{reason}"] += 1
 
 
 def _strip_html(raw: str) -> str:
@@ -1043,16 +1064,20 @@ def parse_oncology_news_feed(
     event gate re-checks the draft against the article it re-fetches."""
     root = safe_fromstring(xml_bytes)
     items = root.findall(".//item")
-    if tally is not None:
-        tally["raw"] = len(items)
+    _count_raw(tally, len(items))
     events: list[CandidateEvent] = []
     for item in items:
         title = _strip_html(item.findtext("title") or "")
         link = (item.findtext("link") or "").strip()
         summary = _strip_html(item.findtext("description") or "")[:2000]
         if not title or not link.startswith("https://"):
+            _drop(tally, "invalid")
             continue
         if not _crc_news(title, summary):
+            # An item with no body (an empty description) is broken, not off topic: it counts as invalid, never
+            # not_crc, so a feed of empty items still alerts (#551, Quincy's condition 1). It is dropped either way;
+            # only the reason differs. One with a colorectal title and no description is still kept.
+            _drop(tally, "not_crc" if summary else "invalid")
             continue
         pub = _parse_iso_date(item.findtext("pubDate") or item.findtext("{http://purl.org/dc/elements/1.1/}date"))
         canon = canonicalize_url(link)
@@ -1129,20 +1154,27 @@ def parse_crossref_works(
     """Colorectal research papers among the works Crossref lists; the DOI link is what the draft re-fetches."""
     data = json.loads(json_bytes.decode("utf-8"))
     items = (data.get("message") or {}).get("items") or []
-    if tally is not None:
-        tally["raw"] = len(items)
+    _count_raw(tally, len(items))
     events: list[CandidateEvent] = []
     for work in items:
         doi = str(work.get("DOI") or "").strip().lower()
         title = _strip_html(" ".join(work.get("title") or []))
         abstract = _strip_html(str(work.get("abstract") or ""))
         journal = _strip_html(" ".join(work.get("container-title") or []))
-        if not doi or not title or _NOT_RESEARCH_RE.search(title):
+        # The title is the only text a work needs (#551, Quincy's condition 1): a work without one is invalid. A
+        # missing abstract is not: most works Crossref lists have none, and the no_abstract rule below covers it.
+        if not doi or not title:
+            _drop(tally, "invalid")
+            continue
+        if _NOT_RESEARCH_RE.search(title):
+            _drop(tally, "not_research")
             continue
         if not _CRC_RE.search(f"{title} {abstract}"):
+            _drop(tally, "not_crc")
             continue
         # Without an abstract only a title that reads like research is kept; correspondence carries neither.
         if not abstract and not _RESEARCH_TITLE_RE.search(title):
+            _drop(tally, "no_abstract")
             continue
         created = _parse_iso_date(str((work.get("created") or {}).get("date-time") or ""))
         canon = f"https://doi.org/{doi}"
@@ -1276,12 +1308,14 @@ def collect_sources(
                         tally=tally,
                     )
             all_events.extend(items)
+            dropped = {r: tally[f"dropped_{r}"] for r in DROP_REASONS if f"dropped_{r}" in tally}
             health_reports.append(
                 SourceHealth(
                     source_id=src.id,
                     ok=True,
                     items_collected=len(items),
                     items_raw=tally.get("raw", 0),
+                    items_dropped=dropped or None,
                     last_success_at=now_iso,
                 )
             )
