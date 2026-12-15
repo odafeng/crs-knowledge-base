@@ -491,7 +491,24 @@ def get_domain(domain_slug: DomainSlug, db: Db, response: Response) -> dict[str,
 # --- search --------------------------------------------------------------------------------------------------------
 # Mirrors the site's search index (sitegen/render.py): same fields, same titles, news before papers.
 
-SEARCH_QUERY: LiteralString = """
+
+def plain_headline_sql(headline: LiteralString) -> LiteralString:
+    """SQL for a news headline (a jsonb array of segments) as plain text: guthub_api.headline.plain_headline (#547).
+
+    Null and empty segments are dropped; a kept segment gets one leading space only when the last character of the
+    kept segment before it and its own first character are both an ASCII letter or digit. Each side is one character
+    tested on its own, so "$" never meets a trailing newline. An empty array gives ''.
+    """
+    return (
+        "(select coalesce(string_agg(case when right(kept.prev, 1) ~ '^[A-Za-z0-9]$'"
+        " and left(kept.part, 1) ~ '^[A-Za-z0-9]$' then ' ' || kept.part else kept.part end, '' order by kept.ord), '')"
+        " from (select h.part, h.ord, lag(h.part) over (order by h.ord) as prev"
+        " from jsonb_array_elements_text(" + headline + ") with ordinality h(part, ord)"
+        " where h.part is not null and h.part <> '') kept)"
+    )
+
+
+SEARCH_QUERY: LiteralString = f"""
 select * from (
   select 'news_event' as kind, e.id, '/news/events/' || e.id || '/' as path,
          e.headline as title,
@@ -510,8 +527,7 @@ select * from (
      )
   union all
   select 'news' as kind, n.id, '/news/' || n.id || '/' as path,
-         (select string_agg(part, '' order by ord) from jsonb_array_elements_text(n.headline) with ordinality h(part, ord))
-           as title,
+         {plain_headline_sql("n.headline")} as title,
          '最新消息 · ' || t.label as summary, 0 as rank, n.published_at as sort_date, n.id as sort_id
   from app.public_news n
   join app.papers p on p.id = n.paper_id

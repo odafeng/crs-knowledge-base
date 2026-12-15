@@ -1,7 +1,12 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { JsonLd } from "@/components/reading";
 import {
   feeds,
   FEED_TAG,
+  newsJsonLd,
+  pageMetadata,
   paperJsonLd,
   robots,
   sitemapPages,
@@ -10,7 +15,13 @@ import {
   toJsonFeed,
   toRss,
 } from "./seo";
-import type { News, NewsEvent, Paper, Topic } from "./site";
+import {
+  headline,
+  type News,
+  type NewsEvent,
+  type Paper,
+  type Topic,
+} from "./site";
 
 const paper = (id: string, review?: "auto" | "accepted"): Paper => ({
   id,
@@ -223,5 +234,92 @@ describe("paper pages", () => {
     expect(paperJsonLd(paper("X"), topics[0], [])["@graph"][1]).toMatchObject({
       name: "Pembro & chemo",
     });
+  });
+});
+
+describe("a news headline in plain text (#547)", () => {
+  const withHeadline = (id: string, segments: string[]): News => ({
+    ...story,
+    id,
+    headline: segments,
+  });
+  const adage = withHeadline("adage", [
+    "ADAGE：",
+    "年長者輔助化療加 oxaliplatin",
+    "grade 3-5 毒性 58.4%",
+  ]);
+  const ADAGE = "ADAGE：年長者輔助化療加 oxaliplatin grade 3-5 毒性 58.4%";
+  const chinese = withHeadline("chinese", ["年長者：", "輔助化療", "毒性較高"]);
+  const special = withHeadline("special", [
+    "Dose <5 mg & ",
+    "oxaliplatin",
+    "grade 3-5",
+  ]);
+
+  // Every plain-text place a news headline reaches: page title, Open Graph, JSON-LD (as JsonLd renders it) and
+  // the three feeds.
+  function sites(item: News) {
+    const meta = pageMetadata(headline(item), item.dek, `/news/${item.id}/`, {
+      type: "article",
+    });
+    const graph = newsJsonLd(item, paper("KEYNOTE_177"), topics[0], []);
+    const [all] = feeds([paper("KEYNOTE_177")], [item], topics);
+    const feedTitle = (items: { id: string; title: string }[]) =>
+      items.find((i) => i.id.endsWith(`news/${item.id}`))?.title;
+    return {
+      meta,
+      jsonLd: graph["@graph"][1].headline,
+      jsonLdHtml: renderToStaticMarkup(createElement(JsonLd, { data: graph })),
+      rss: toRss(all, topics),
+      atom: toAtom({ ...all, path: "/atom.xml" }, topics),
+      jsonFeed: feedTitle(
+        JSON.parse(toJsonFeed({ ...all, path: "/feed.json" }, topics)).items,
+      ),
+      stream: feedTitle(stream([paper("KEYNOTE_177")], [item])),
+    };
+  }
+
+  it("keeps Latin segments apart in the title, Open Graph, JSON-LD and every feed", () => {
+    const out = sites(adage);
+    expect(out.meta.title).toBe(`${ADAGE}｜GutHub`);
+    expect(out.meta.openGraph?.title).toBe(`${ADAGE}｜GutHub`);
+    // pageMetadata sets no twitter title; Next.js fills twitter:title from openGraph.title, checked above.
+    expect(out.meta.twitter).toEqual({ card: "summary_large_image" });
+    expect(out.jsonLd).toBe(ADAGE);
+    expect(out.jsonLdHtml).toContain(`"headline":"${ADAGE}"`);
+    expect(out.rss).toContain(`<title>${ADAGE}</title>`);
+    expect(out.atom).toContain(`<title>${ADAGE}</title>`);
+    expect(out.jsonFeed).toBe(ADAGE);
+    expect(out.stream).toBe(ADAGE);
+    expect(out.rss).not.toContain("oxaliplatingrade");
+  });
+
+  it("escapes the joined headline exactly as before in RSS and in JSON-LD", () => {
+    const out = sites(special);
+    // The feed's XML escaper, as the existing feed test pins it ("Pembro &amp; chemo", "&lt;now&gt;").
+    expect(out.rss).toContain(
+      "<title>Dose &lt;5 mg &amp; oxaliplatin grade 3-5</title>",
+    );
+    expect(out.rss).not.toContain("Dose <5");
+    // JsonLd: JSON.stringify, then every "<" becomes <; "&" stays as it is.
+    expect(out.jsonLdHtml).toContain(
+      '"headline":"Dose \\u003c5 mg & oxaliplatin grade 3-5"',
+    );
+    expect(out.jsonLdHtml).not.toContain("Dose <5");
+    expect(out.meta.title).toBe("Dose <5 mg & oxaliplatin grade 3-5｜GutHub");
+  });
+
+  it("leaves a Chinese-only headline byte-identical to the old plain join", () => {
+    const old = chinese.headline.join("");
+    expect(headline(chinese)).toBe(old);
+    const out = sites(chinese);
+    expect(out.meta.title).toBe(`${old}｜GutHub`);
+    expect(out.meta.openGraph?.title).toBe(`${old}｜GutHub`);
+    expect(out.jsonLd).toBe(old);
+    expect(out.jsonLdHtml).toContain(`"headline":"${old}"`);
+    expect(out.rss).toContain(`<title>${old}</title>`);
+    expect(out.atom).toContain(`<title>${old}</title>`);
+    expect(out.jsonFeed).toBe(old);
+    expect(out.stream).toBe(old);
   });
 });

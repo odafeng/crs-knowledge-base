@@ -22,6 +22,7 @@ from psycopg.rows import dict_row
 
 from guthub_api.content import PUBLIC_CACHE, _news, _news_event, _papers, _source_health
 from guthub_api.db import Conn, get_conn
+from guthub_api.headline import plain_headline
 
 router = APIRouter()
 
@@ -215,7 +216,7 @@ def _collect(
             Candidate(
                 "news",
                 r["id"],
-                "".join(r["headline"]),
+                plain_headline(r["headline"]),
                 str(r.get("dek") or "").strip() or r["bottom_line"],
                 f"/news/{r['id']}/",
                 day_of(r),
