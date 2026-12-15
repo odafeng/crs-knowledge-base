@@ -27,6 +27,42 @@ rev2 的 `correction_note`：「內容依 CancerNetwork 報導與 Lancet 摘要�
 
 ## 2. 部署前快照（唯讀，staging 與正式各跑一次並留存結果）
 
+### S0. go/no-go 閘門（唯讀，staging 與正式各跑一次，只回數字與布林值）
+
+S0 只回數字與布林值，不回任何內容。第 5 節的步驟裡，S0 在 S1–S5 之前跑。
+
+```sql
+select
+  (select count(*) from app.news_revisions
+     where event_id = '2026-12-14-09f12943a3' and revision_number = 1)            as rev1_rows,          -- prod 必須 = 1
+  (select count(*) from app.news_revisions
+     where event_id = '2026-12-14-09f12943a3')                                    as revisions_total,    -- 硬檢查的基準
+  (select (e.current_revision_id = r.id)
+     from app.news_events e
+     join app.news_revisions r on r.event_id = e.id and r.revision_number = 1
+     where e.id = '2026-12-14-09f12943a3')                                        as current_is_rev1,
+  (select count(*) from app.news_claims c
+     join app.news_revisions r on r.id = c.revision_id
+     where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 1
+       and (c.claim_text like '%大腸癌%' or coalesce(c.evidence_quote, '') like '%大腸癌%')) as rev1_claims_with_term, -- > 0 就另開 issue
+  (select count(*) from app.news_event_sources
+     where event_id = '2026-12-14-09f12943a3'
+       and url = 'https://doi.org/10.1016/S0140-6736(26)01602-8')                 as lancet_rows_before, -- 退回時判斷要不要刪
+  (select bool_and(published_at is null) from app.news_event_sources
+     where event_id = '2026-12-14-09f12943a3' and url ilike '%cancernetwork%')    as cancernetwork_published_at_null;
+```
+
+| 欄位 | 怎麼判斷 |
+| --- | --- |
+| `rev1_rows` | prod 必須剛好是 1。不是 1 就不部署 NICHE-2，比對條件（五欄全文 compare-and-set）不放寬，先查原因。staging 如果沒有這個事件，0 是預期，兩個 migration 都是 no-op。 |
+| `revisions_total` | 記下來，是第 3 節部署後硬檢查的基準。 |
+| `current_is_rev1` | 應為 true。false（或事件不存在時是 NULL）代表 migration 的條件不成立、不會動任何列，先查原因。 |
+| `rev1_claims_with_term` | 大於 0 就另開 issue，不改這個 PR 的 migration（claims 原樣複製）。 |
+| `lancet_rows_before` | 記下來；退回時用來判斷要不要刪 Lancet 那列（見 4a）。它和 S3 快照裡有沒有這個 URL 是同一件事。 |
+| `cancernetwork_published_at_null` | 回答第 6 節的每日精選期刊欄排序問題；true 表示 daily 的期刊欄可能從 CancerNetwork 變成 The Lancet。 |
+
+### S1–S5. 快照
+
 migration 會清空 `display_title`、把 `review_status` 改成 `revised`，退回時要用這裡記下的原值。
 
 ```sql
@@ -77,6 +113,27 @@ S1 的 `evidence_status` 不是 `press_release`、S2 的 `revisions` 不是 1，
 
 再跑一次 S1–S5，和部署前比：
 
+### 部署後硬檢查（任一項是 false 就算部署失敗）
+
+```sql
+with rev2 as (
+  select id from app.news_revisions
+  where event_id = '2026-12-14-09f12943a3' and revision_number = 2
+)
+select
+  (select count(*) from rev2) = 1                                                 as exactly_one_rev2,
+  (select e.current_revision_id from app.news_events e
+     where e.id = '2026-12-14-09f12943a3') = (select id from rev2)                as current_is_rev2,
+  (select count(*) from app.news_revisions
+     where event_id = '2026-12-14-09f12943a3') = <S0 的 revisions_total> + 1      as revisions_plus_one,
+  (select evidence_status from app.news_events
+     where id = '2026-12-14-09f12943a3') = 'peer_reviewed'                        as evidence_peer_reviewed;
+```
+
+四個欄位必須全部是 true：rev2 剛好 1 列、`current_revision_id` 等於 rev2、revisions 剛好比 S0 的 `revisions_total` 多 1 列、證據狀態是 `peer_reviewed`。任一項不符（或查不到列）就算部署失敗，要回報，不繼續後面的步驟，退回走第 4a。
+
+### S1–S5 比對
+
 | 檢查 | 預期 |
 | --- | --- |
 | S1 | `evidence_status = 'peer_reviewed'`、`review_status = 'revised'`、`display_title` 為 null、`current_revision_id` 換成新 id、`updated_at` 變新；其他欄位不變 |
@@ -111,7 +168,96 @@ from app.news_revisions where event_id = '2026-12-14-09f12943a3' order by revisi
 
 ### 4a. 退回 NICHE-2（`20261216010000`）
 
-把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值（`display_title` 原本是 null 就寫 `null`）。
+正式庫的退回只有一種做法：新增 rev3，內容抄 rev1，不刪 rev2（ADR-0031 只增不改）。以下 SQL 是「屆時新增 data migration 的內容」，不是現在要在任何資料庫直接執行的東西（ADR-0049）。
+
+把 `<S1 的 review_status>`、`<S1 的 display_title>` 換成部署前快照的值（`display_title` 原本是 null 就寫 `null`，不加引號）。
+
+```sql
+with cur as (
+  select e.id as event_id, e.current_revision_id as rev2_id
+  from app.news_events e
+  join app.news_revisions r2 on r2.id = e.current_revision_id
+  where e.id = '2026-12-14-09f12943a3'
+    and e.evidence_status = 'peer_reviewed'
+    and r2.event_id = e.id and r2.revision_number = 2 and r2.created_by = 'migration:#547'
+    and not exists (select 1 from app.news_revisions x where x.event_id = e.id and x.revision_number > 2)
+  for update of e
+),
+rev1 as (
+  select r.* from app.news_revisions r
+  where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 1
+),
+rev3 as (
+  insert into app.news_revisions
+    (event_id, revision_number, headline, what_happened, why_it_matters, clinical_relevance, evidence_limitations,
+     correction_note, model_name, created_by)
+  select rev1.event_id, 3, rev1.headline, rev1.what_happened, rev1.why_it_matters, rev1.clinical_relevance,
+         rev1.evidence_limitations, '#547 rollback：內容還原為 revision 1', rev1.model_name, 'migration:#547-rollback'
+  from cur cross join rev1
+  returning id
+),
+claims as (
+  insert into app.news_claims (revision_id, claim_text, evidence_quote, source_url, verified)
+  select rev3.id, c.claim_text, c.evidence_quote, c.source_url, c.verified
+  from rev3
+  cross join rev1
+  join app.news_claims c on c.revision_id = rev1.id
+  order by c.created_at, c.id
+  returning id
+),
+moved as (
+  update app.news_events e
+  set current_revision_id = rev3.id,
+      evidence_status = 'press_release',
+      review_status = '<S1 的 review_status>',
+      display_title = '<S1 的 display_title>',
+      updated_at = now()
+  from cur, rev3
+  where e.id = cur.event_id
+    and e.current_revision_id = cur.rev2_id
+    and e.evidence_status = 'peer_reviewed'
+  returning e.id
+),
+audit as (
+  insert into app.news_review_actions (event_id, revision_id, actor_label, action, reason)
+  select '2026-12-14-09f12943a3', rev3.id, 'migration:#547-rollback', 'revise',
+         '#547 rollback：NICHE-2 內容與證據狀態還原為 revision 1（press_release）'
+  from rev3
+  returning id
+)
+select
+  (select count(*) from rev3) as revisions,
+  (select count(*) from claims) as claims,
+  (select count(*) from moved) as events,
+  (select count(*) from audit) as audit_rows;
+
+-- 只有在部署前 S3 快照裡沒有這個 URL（S0 的 lancet_rows_before = 0）時，才把下面這段放進同一個 migration。
+-- S3 快照裡本來就有這個 URL 就整段不寫。條件鎖定 event_id 加 url。
+delete from app.news_event_sources
+where event_id = '2026-12-14-09f12943a3'
+  and url = 'https://doi.org/10.1016/S0140-6736(26)01602-8';
+```
+
+- rev3 的 `revision_number` 是 3，內容抄 rev1，claims 也從 rev1 複製。
+- `current_revision_id` 用 compare-and-set 從 rev2 移到 rev3。
+- `evidence_status` 用 compare-and-set 從 `peer_reviewed` 改回 `press_release`。
+- 防重跑：條件要求目前的 revision 是 rev2，而且沒有 `revision_number > 2` 的列，所以跑第二次時是 0 列，不 RAISE。
+- 條件不符（沒套用過、已經退過、別人又改過）時也是 0 列，不 RAISE。
+- rev1、rev2 都不動。
+- 有寫一列 `app.news_review_actions`（`revise`，reason 註明是 #547 rollback，actor_label 是 `migration:#547-rollback`）。
+- Lancet 來源那列只在部署前 S3 快照裡沒有這個 URL（S0 的 `lancet_rows_before = 0`）時才刪，刪除條件鎖定 event_id 加 url。S3 快照裡本來就有，就不刪。
+
+rev3 migration 部署後要確認：
+
+- `current_revision_id` 指向 rev3。
+- revisions 比退回前多 1 列。
+- `evidence_status` 是 `press_release`。
+- rev1 與 rev2 的欄位和退回前逐字相同。
+- claims 只多出 rev3 的那幾筆。
+
+#### 例外：直接刪 rev2（只限 staging，或正式庫還沒 revalidate 時）
+
+只有這種情況可以刪 rev2：staging，或正式庫已套用 migration、但還沒 revalidate `guthub-content`（沒有任何讀者看過 rev2）。正式庫即使符合這個例外，仍然要寫成新的 data migration 走 PR（ADR-0049）；staging 可以直接執行。已經 revalidate 之後，一律走 rev3。
 
 ```sql
 update app.news_events e
@@ -129,18 +275,17 @@ where e.id = '2026-12-14-09f12943a3'
 delete from app.news_review_actions
 where event_id = '2026-12-14-09f12943a3' and actor_label = 'migration:#547' and action = 'revise';
 
+-- 只有 S3 快照裡沒有這個 URL 時才寫這段。
 delete from app.news_event_sources
 where event_id = '2026-12-14-09f12943a3'
-  and url = 'https://doi.org/10.1016/S0140-6736(26)01602-8'
-  and publisher = 'The Lancet';
+  and url = 'https://doi.org/10.1016/S0140-6736(26)01602-8';
 
--- rev2 的 claims 會隨 on delete cascade 一起刪掉；rev1 和它的 claims 不受影響。
 delete from app.news_revisions r
 where r.event_id = '2026-12-14-09f12943a3' and r.revision_number = 2 and r.created_by = 'migration:#547'
   and not exists (select 1 from app.news_events e where e.current_revision_id = r.id);
 ```
 
-ADR-0031 要求 revision 只增不改。如果 rev2 已經公開一段時間，想留下紀錄，可以改成「新增 rev3、內容抄 rev1」，不刪 rev2。要選哪一種由 Paul 決定。
+刪 `news_event_sources` 那段只在 S3 快照裡沒有那個 URL 時才寫。rev2 的 claims 會隨 on delete cascade 一起刪掉；rev1 不動。
 
 ### 4b. 退回 ADAGE（`20261216010100`）
 
@@ -155,10 +300,10 @@ where n.id = 'aparicio-digliverdis-2026-adagetolerance'
 
 ## 5. 部署後步驟（Paul 安排，不在這個 PR 裡做）
 
-1. 合併後，`supabase/migrations/` 有變動，依 ADR-0024 會先自動部署到 staging。在 staging 跑第 2、3 節的查詢。staging 若沒有這兩筆資料，兩個檔都是 no-op，列數應完全不變。
-2. 正式部署前先跑第 2 節快照並留存，再用 `Deploy production` 部署（ADR-0024、ADR-0049）。
-3. 跑第 3 節驗證。
-4. revalidate `guthub-content` tag（`apps/web/src/lib/content.ts` 的 `CONTENT_TAG`）。
+1. 合併後依 ADR-0024 先自動部署到 staging；在 staging 跑 S0（第 2 節）與 S1–S5、第 3 節查詢。staging 沒有這兩筆資料時兩個檔都是 no-op，列數應完全不變。
+2. 正式部署前，在 prod 跑 S0 與 S1–S5 並留存結果。prod 的 `rev1_rows` 必須剛好是 1，不是 1 就不部署 NICHE-2，條件不放寬；`rev1_claims_with_term` 大於 0 就另開 issue。
+3. 用 `Deploy production` 部署（ADR-0024、ADR-0049）跑 migration，再 revalidate `guthub-content` tag（`apps/web/src/lib/content.ts` 的 `CONTENT_TAG`）。
+4. 跑部署後硬檢查（第 3 節）：`current_revision_id` 換成 rev2，而且 revisions 剛好比 S0 多 1 列；任一項不符就算部署失敗，要回報，退回走第 4a。再跑 S1–S5 比對。
 5. staging 與正式各看一次：
    - `/news/events/2026-12-14-09f12943a3/`：修訂版本 v2、證據狀態「同儕審查文獻」、更正說明、兩個來源。
    - `/news/aparicio-digliverdis-2026-adagetolerance/`、那篇論文的 `/papers/<slug>/`、`/specialties/colorectal-oncology/`：論文出現在大腸直腸腫瘤專科底下，網址不變。
