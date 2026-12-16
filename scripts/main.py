@@ -22,7 +22,7 @@ from config import (
     tracking_key,
 )
 from congress_abstracts import CongressAbstractError, load_congress_paper
-from content_store import DATABASE_ENV, content_session
+from content_store import DATABASE_ENV, content_session, paper_watch_key, paper_watch_lock
 from create_issues import create_issues
 from digest import accepted_digests, finish, picked
 from fetch_pubmed import efetch, fetch_backfill, fetch_pubmed, resolve_dois
@@ -32,7 +32,7 @@ from notify_line import notify_papers
 from paper_summary import run as run_summaries
 from paper_summary import summarize_new
 from provenance import abstract_status, evaluate_commentary_gate, evaluate_paper_gate
-from publish import AUTO_PUBLISH_TOPICS, PublishError, publish_commentary, publish_paper
+from publish import AUTO_PUBLISH_TOPICS, KB, PublishError, publish_commentary, publish_paper
 from revalidate_site import revalidate_site
 from usage import USAGE
 
@@ -94,6 +94,20 @@ def triage_all_commentary(commentary: list[dict], dry_run: bool) -> list[tuple[d
     return results
 
 
+class PublishedEarlierError(Exception):
+    """The paper is already in the KB: an earlier run published it, then failed before recording it as tracked."""
+
+
+def _refuse_if_published(paper: dict, kb: KB) -> None:
+    doi = (paper.get("doi") or "").lower()
+    if not doi:
+        return
+    for block in kb.load().values():
+        for p in block.get("papers", []):
+            if (p.get("doi") or "").lower() == doi:
+                raise PublishedEarlierError(f"{p['id']} already has DOI {paper['doi']}")
+
+
 def publish_or_hold(
     classified: list[dict],
     today: str,
@@ -103,24 +117,33 @@ def publish_or_hold(
     backfill: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Publish papers that pass the provenance gate, auto-repairing fixable failures up to max_repairs (ADR-0029).
-    backfill marks them as filling a thin specialty, not new (K19)."""
+    backfill marks them as filling a thin specialty, not new (K19).
+
+    A paper an earlier run already published (#570) is in neither list: it is not published or announced again, and
+    the run still records it as tracked."""
     published, held = [], []
     client: Anthropic | None = None
     for paper in classified:
         reasons: list[str] = []
         ok = False
+        earlier: str | None = None
         for attempt in range(max_repairs + 1):
             reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
             if not reasons and not dry_run:
                 try:
                     target = paper.get("doi") or f"pmid:{paper.get('pmid')}"
-                    with content_session("publish_paper", target) as session:
+                    with content_session("publish_paper", target, key=paper_watch_key(target)) as session:
                         if session.done is None:
+                            _refuse_if_published(paper, session.kb or KB())
                             entry = publish_paper(paper, "auto", today, **session.kb_args, backfill=backfill)
                             session.record(f"publish {entry['id']} ({entry['file']})")
                             paper["kb_id"] = entry["id"]
+                    earlier = session.done
                     print(f"  [Publish] {session.done or session.summary}")
                     ok = True
+                    break
+                except PublishedEarlierError as e:
+                    earlier = str(e)
                     break
                 except PublishError as e:
                     reasons = e.reasons
@@ -142,7 +165,10 @@ def publish_or_hold(
                 reasons = [f"AI 重修後調降評分至 {score}/5（低於門檻 {RELEVANCE_THRESHOLD}）"]
                 break
 
-        if ok:
+        if earlier is not None:
+            print(f"  [Publish] Published by an earlier run, not announced again: {earlier}")
+            paper["publish_status"] = "published_earlier"
+        elif ok:
             paper["publish_status"] = "auto"
             published.append(paper)
         else:
@@ -214,6 +240,7 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     print("\n[Pipeline] Updated tracking files.")
 
 
+@paper_watch_lock()  # one run at a time, through its tracking write (#570)
 def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int:
     """Classify papers the maintainer names and open a review issue for each, whatever the score (#214).
 
@@ -243,6 +270,7 @@ def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int
     return opened
 
 
+@paper_watch_lock()  # one run at a time, through its tracking write (#570)
 def review_dois(dois: list[str], topic: str, dry_run: bool = False) -> int:
     """Classify congress abstracts the maintainer names and open a held review issue for each.
 
@@ -296,6 +324,7 @@ def review_picks(dry_run: bool = False) -> bool:
     return ok
 
 
+@paper_watch_lock()  # one run at a time, from reading the tracked state to writing it (#570)
 def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, reldate=None):
     """Run the full paper-watch pipeline.
 
@@ -404,6 +433,7 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
 BACKFILL_BATCH = 10
 
 
+@paper_watch_lock()  # one run at a time, from reading the tracked state to writing it (#570)
 def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry_run: bool = False) -> int:
     """Fill a thin specialty with up to `add` older papers (K19, ADR-0041). Same classifier, threshold and gate as the
     daily scan, but candidates are guidelines, trials and meta-analyses from since_year on, and what passes is

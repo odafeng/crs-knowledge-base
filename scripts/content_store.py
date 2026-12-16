@@ -47,6 +47,42 @@ def event_key(action: Action, target: str) -> str:
     return f"{action}:{target}:{run}"
 
 
+def paper_watch_key(target: str) -> str:
+    """Names Paper Watch's publish of one paper, the same in every run (#570). A Cloud Run job has no GITHUB_RUN_ID,
+    so event_key differs per execution; this one lets a re-run after a failure find the paper it already published."""
+    return f"publish_paper:{target}:paper-watch"
+
+
+#: Held by a whole Paper Watch run (scan, backfill, review requests), from reading the tracked state to writing it
+#: (#570). A constant, so overlapping executions queue whatever their run or execution id. Not the content-writer key,
+#: which each publish inside the run takes on its own connection, so the two never wait on each other in a cycle.
+PAPER_WATCH_LOCK = "guthub-paper-watch"
+#: How long a run waits for an earlier one before failing; the job's task timeout is an hour.
+LOCK_WAIT = "30min"
+
+
+@contextmanager
+def paper_watch_lock() -> Generator[Any]:
+    """Session-level advisory lock on its own autocommit connection; a no-op without the database (JSON mode)."""
+    url = os.environ.get(DATABASE_ENV)
+    if not url:
+        yield None
+        return
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute("select set_config('lock_timeout', %s, false)", (LOCK_WAIT,))
+        try:
+            conn.execute("select pg_advisory_lock(hashtext(%s))", (PAPER_WATCH_LOCK,))
+        except psycopg.errors.LockNotAvailable as exc:
+            raise RuntimeError(f"另一個 Paper Watch 執行仍在進行，等候 {LOCK_WAIT} 後放棄") from exc
+        try:
+            yield conn
+        finally:
+            if not conn.broken:  # a dropped connection has already released it
+                conn.execute("select pg_advisory_unlock(hashtext(%s))", (PAPER_WATCH_LOCK,))
+
+
 @dataclass
 class Session:
     #: The KB to pass to publish.py, or None in JSON mode (publish.py then uses the repository, its default).
