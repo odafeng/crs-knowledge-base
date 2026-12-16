@@ -391,8 +391,8 @@ def test_offline_the_backfill_summary_counts_retries_and_papers_held_after_outag
     assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 0
     out = capsys.readouterr().out
     assert (
-        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 1 repair retry next run,"
-        " 1 held after 3 repair outages, from 2 classified"
+        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 1 transient API failure, retry next run,"
+        " 1 held after 3 transient API failures, from 2 classified"
     ) in out.splitlines()
     assert "10.9999/a" in store.dois and "10.9999/b" not in tracked_papers(store.dois)
     assert store.retries() == {"10.9999/b": 1}
@@ -573,8 +573,8 @@ def test_t1_a_503_then_a_success_publishes_once(pipeline_db, monkeypatch, capsys
     assert repair_retries(stored()) == {doi: 1}
     fake.notify.assert_not_called()
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 0 published, 0 skipped after auto-review, 0 published earlier, 1 repair retry next run,"
-        " 0 held after 3 repair outages"
+        "[Pipeline] 0 published, 0 skipped after auto-review, 0 published earlier,"
+        " 1 transient API failure, retry next run, 0 held after 3 transient API failures"
     )
 
     main.run_pipeline()
@@ -585,8 +585,8 @@ def test_t1_a_503_then_a_success_publishes_once(pipeline_db, monkeypatch, capsys
     assert [p["doi"] for p in fake.notify.call_args.args[0]] == [doi]
     assert fake.news.call_count == 1
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier, 0 repair retry next run,"
-        " 0 held after 3 repair outages"
+        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier,"
+        " 0 transient API failure, retry next run, 0 held after 3 transient API failures"
     )
 
     main.run_pipeline()  # tracked now: not fetched, classified or repaired again
@@ -632,8 +632,8 @@ def test_t2_three_outages_hold_the_paper_and_the_fourth_run_leaves_it(pipeline_d
     main.run_pipeline()
     assert repair_retries(stored()) == {doi: 1}
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier, 1 repair retry next run,"
-        " 0 held after 3 repair outages"
+        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier,"
+        " 1 transient API failure, retry next run, 0 held after 3 transient API failures"
     )
     main.run_pipeline()
     assert repair_retries(stored()) == {doi: 2}
@@ -647,8 +647,8 @@ def test_t2_three_outages_hold_the_paper_and_the_fourth_run_leaves_it(pipeline_d
     assert stored()[doi]["score"] == 4
     assert REPAIR_RETRIES_KEY not in stored()
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 0 published, 1 skipped after auto-review, 0 published earlier, 0 repair retry next run,"
-        " 1 held after 3 repair outages"
+        "[Pipeline] 0 published, 1 skipped after auto-review, 0 published earlier,"
+        " 0 transient API failure, retry next run, 1 held after 3 transient API failures"
     )
     assert papers_with(doi) == []
 
@@ -726,8 +726,8 @@ def test_t4_the_backfill_summary_counts_both(pipeline_db, monkeypatch, capsys):
     assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 0
     out = capsys.readouterr().out
     assert (
-        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 1 repair retry next run,"
-        " 1 held after 3 repair outages, from 2 classified"
+        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 1 transient API failure, retry next run,"
+        " 1 held after 3 transient API failures, from 2 classified"
     ) in out.splitlines()
     assert one in stored() and two not in tracked_papers(stored())
     assert repair_retries(stored()) == {two: 1}

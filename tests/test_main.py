@@ -271,13 +271,13 @@ class TestReviewPicks:
         ok, rr, finish = self._run({"generic-CRS": ["1", "3"], "mCRC-RAS-wt": ["2"]})
         assert ok
         assert [c.args for c in rr.call_args_list] == [(["1", "3"], "generic-CRS"), (["2"], "mCRC-RAS-wt")]
-        finish.assert_called_once_with(7, 3, 3)
+        finish.assert_called_once_with(7, 3, 3, 0)
 
     def test_nothing_ticked_still_reports_back(self):
         ok, rr, finish = self._run({})
         assert ok
         rr.assert_not_called()
-        finish.assert_called_once_with(7, 0, 0)
+        finish.assert_called_once_with(7, 0, 0, 0)
 
     def test_a_failure_leaves_the_digest_for_the_next_run(self):
         def boom(pmids, topic, dry_run):

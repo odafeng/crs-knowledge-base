@@ -583,8 +583,8 @@ def test_the_run_summary_counts_papers_published_earlier(pipeline_db, monkeypatc
     main.run_pipeline()
     out = capsys.readouterr().out
     assert (
-        "[Pipeline] 1 published, 0 skipped after auto-review, 1 published earlier, 0 repair retry next run,"
-        " 0 held after 3 repair outages"
+        "[Pipeline] 1 published, 0 skipped after auto-review, 1 published earlier,"
+        " 0 transient API failure, retry next run, 0 held after 3 transient API failures"
     ) in out.splitlines()
 
 
@@ -596,6 +596,6 @@ def test_the_backfill_summary_counts_papers_published_earlier(pipeline_db, monke
     assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 1
     out = capsys.readouterr().out
     assert (
-        "[Backfill] mCRC-MSI-H: 1 published, 1 published earlier, 0 repair retry next run,"
-        " 0 held after 3 repair outages, from 2 classified"
+        "[Backfill] mCRC-MSI-H: 1 published, 1 published earlier, 0 transient API failure, retry next run,"
+        " 0 held after 3 transient API failures, from 2 classified"
     ) in out.splitlines()

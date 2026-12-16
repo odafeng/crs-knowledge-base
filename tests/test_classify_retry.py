@@ -305,6 +305,193 @@ def test_a_review_request_still_opens_a_parse_failure_issue(monkeypatch, review)
     assert doi(1) in store.dois and store.retries() == {}
 
 
+def skipped_lines(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith("[Review] skipped (transient API failure)")]
+
+
+@pytest.mark.parametrize(("path", "flag"), [("review_requested", "--review"), ("review_dois", "--review-doi")])
+def test_a_review_request_prints_how_many_it_skipped_for_an_outage(path, flag, monkeypatch, review, capsys):
+    """Two outages and a parse failure: the two are counted (the parse failure gets its issue), with the flag that
+    sends them again."""
+    _, issues = review
+    papers = [paper(1), paper(2), paper(3), paper(4)]
+    monkeypatch.setattr(main, "efetch", lambda pmids: papers)
+    monkeypatch.setattr(main, "load_congress_paper", lambda d: papers[int(d.rsplit("-", 1)[1]) - 1])
+    use(
+        monkeypatch,
+        Api(
+            {
+                doi(1): [status_error(503, anthropic.InternalServerError)],
+                doi(2): rescue_then(status_error(400, anthropic.BadRequestError)),
+                doi(3): rescue_then(timeout_error()),
+            }
+        ),
+    )
+    if path == "review_requested":
+        opened = main.review_requested(["58100001", "58100002", "58100003", "58100004"], "mCRC-MSI-H")
+    else:
+        opened = main.review_dois([doi(1), doi(2), doi(3), doi(4)], "mCRC-MSI-H")
+    assert opened == 2
+    assert [p["doi"] for p in issues.call_args.args[0]] == [doi(2), doi(4)]
+    assert skipped_lines(capsys.readouterr().out) == [
+        f"[Review] skipped (transient API failure), resubmit with {flag}: 2"
+    ]
+
+
+@pytest.mark.parametrize("path", ["review_requested", "review_dois"])
+def test_a_review_request_with_no_outage_prints_no_skipped_count(path, monkeypatch, review, capsys):
+    use(monkeypatch, Api({doi(1): rescue_then(status_error(400, anthropic.BadRequestError))}))
+    if path == "review_requested":
+        main.review_requested(["58100001", "58100002"], "mCRC-MSI-H")
+    else:
+        main.review_dois([doi(1), doi(2)], "mCRC-MSI-H")
+    assert skipped_lines(capsys.readouterr().out) == []
+
+
+def test_a_digest_pick_skipped_for_an_outage_is_counted_under_its_digest(monkeypatch, review, capsys):
+    """review_picks sends each digest's picks through review_requested, so the count is printed under the digest it
+    came from, once per topic; the digest is still closed, so this line is how the maintainer learns to resubmit."""
+    _, issues = review
+    by_pmid = {f"5810000{n}": paper(n) for n in (1, 2, 3)}
+    monkeypatch.setattr(main, "efetch", lambda pmids: [by_pmid[p] for p in pmids])
+    monkeypatch.setattr(main, "accepted_digests", lambda: [{"number": 7, "body": "picks"}])
+    monkeypatch.setattr(
+        main, "picked", lambda body: {"mCRC-MSI-H": ["58100001", "58100002"], "mCRC-RAS-wt": ["58100003"]}
+    )
+    finish = MagicMock()
+    monkeypatch.setattr(main, "finish", finish)
+    use(
+        monkeypatch,
+        Api(
+            {
+                doi(1): [status_error(529)],
+                doi(2): [connection_error()],
+                doi(3): [status_error(429, anthropic.RateLimitError)],
+            }
+        ),
+    )
+    outages: list[dict] = []
+    assert main.review_picks(outages=outages) is True
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "[Digest] #7: 3 paper(s) ticked"
+    assert skipped_lines("\n".join(lines)) == [
+        "[Review] skipped (transient API failure), resubmit with --review: 2",
+        "[Review] skipped (transient API failure), resubmit with --review: 1",
+    ]
+    finish.assert_called_once_with(7, 3, 0, 3)  # both topics' skips reach the closing comment
+    assert [p["doi"] for p in outages] == [doi(1), doi(2), doi(3)]
+    issues.assert_called_with([], dry_run=False)
+
+
+def digests(monkeypatch, picks: dict[int, dict[str, list[str]]]) -> MagicMock:
+    """Accepted digests numbered as `picks` keys, each ticking its value; returns the faked finish."""
+    by_pmid = {f"5810000{n}": paper(n) for n in range(1, 10)}
+    monkeypatch.setattr(main, "efetch", lambda pmids: [by_pmid[p] for p in pmids if p in by_pmid])
+    monkeypatch.setattr(main, "accepted_digests", lambda: [{"number": n, "body": str(n)} for n in picks])
+    monkeypatch.setattr(main, "picked", lambda body: picks[int(body)])
+    finish = MagicMock()
+    monkeypatch.setattr(main, "finish", finish)
+    return finish
+
+
+def test_each_digest_counts_only_its_own_skips_and_the_run_adds_them_up(monkeypatch, review):
+    """Digest #8 comes after #7 in the same run: its comment counts its one skip, not #7's three, and the total for
+    the run summary is all four. #9 has no skip, only a PMID PubMed does not know: that is an issue not opened but
+    not an outage, so it passes 0 and its comment has no resubmit sentence."""
+    finish = digests(
+        monkeypatch,
+        {
+            7: {"mCRC-MSI-H": ["58100001", "58100002"], "mCRC-RAS-wt": ["58100003"]},
+            8: {"mCRC-MSI-H": ["58100004", "58100005"]},
+            9: {"mCRC-MSI-H": ["58100006", "58199999"]},
+        },
+    )
+    use(monkeypatch, Api({doi(n): [status_error(529)] for n in (1, 2, 3, 5)}))
+    outages: list[dict] = []
+    assert main.review_picks(outages=outages) is True
+    assert [c.args for c in finish.call_args_list] == [(7, 3, 0, 3), (8, 2, 1, 1), (9, 2, 1, 0)]
+    assert [p["doi"] for p in outages] == [doi(1), doi(2), doi(3), doi(5)]
+
+
+def test_a_failed_digest_is_not_counted_since_the_next_run_sends_it_again(monkeypatch, review):
+    """#7's first topic hits an outage, then its second topic fails outright: #7 keeps its label and is read again
+    next run, so its skip is neither in a comment nor in the run total. #8 after it is counted as usual."""
+    finish = digests(
+        monkeypatch, {7: {"mCRC-MSI-H": ["58100001"], "mCRC-RAS-wt": ["58100009"]}, 8: {"mCRC-MSI-H": ["58100002"]}}
+    )
+    by_pmid = {"58100001": paper(1), "58100002": paper(2)}
+
+    def efetch(pmids):
+        if "58100009" in pmids:
+            raise RuntimeError("PubMed down")
+        return [by_pmid[p] for p in pmids]
+
+    monkeypatch.setattr(main, "efetch", efetch)
+    use(monkeypatch, Api({doi(1): [status_error(529)], doi(2): [status_error(529)]}))
+    outages: list[dict] = []
+    assert main.review_picks(outages=outages) is False
+    assert [c.args for c in finish.call_args_list] == [(8, 1, 0, 1)]
+    assert [p["doi"] for p in outages] == [doi(2)]
+
+
+# --- the run summary -------------------------------------------------------------------------------------------------
+
+RERUN = "skipped (transient API failure), no issue opened, rerun --review"
+
+
+@pytest.fixture
+def scan(monkeypatch):
+    """run_pipeline with everything outside it faked; tests set the candidates and what classify_all returns."""
+    monkeypatch.setattr(main, "fetch_rss", lambda **_: [])
+    monkeypatch.setattr(main, "update_tracking", MagicMock())
+    monkeypatch.setattr(main, "USAGE", MagicMock())
+    monkeypatch.setattr(main, "notify_papers", MagicMock())
+    monkeypatch.setattr(main, "publish_or_hold", lambda classified, today, dry_run: ([], list(classified)))
+    monkeypatch.setattr(main, "check_run_lock", lambda: None)
+
+
+def pipeline_lines(capsys) -> list[str]:
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("[Pipeline]")]
+
+
+@pytest.mark.parametrize("count", [3, 0])
+def test_the_run_summary_reports_the_digest_skips_right_after_its_counts(count, monkeypatch, scan, capsys):
+    monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [paper(1)])
+    monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False: list(research))
+    main.run_pipeline(dry_run=True, review_outages=count)
+    lines = pipeline_lines(capsys)
+    summary = next(i for i, line in enumerate(lines) if "skipped after auto-review" in line)
+    if count:
+        assert lines[summary + 1] == f"[Pipeline] 3 {RERUN}"
+    assert sum(RERUN in line for line in lines) == (1 if count else 0)
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["no candidates", "no high-relevance paper", "out of conference season"],
+)
+@pytest.mark.parametrize("count", [2, 0])
+def test_a_run_without_the_summary_still_reports_the_digest_skips(ending, count, monkeypatch, scan, capsys):
+    monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [] if ending == "no candidates" else [paper(1)])
+    monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False: [])
+    monkeypatch.setattr(main, "is_conference_season", lambda: (ending != "out of conference season", "ASCO"))
+    main.run_pipeline(dry_run=True, daily_mode=True, review_outages=count)
+    lines = pipeline_lines(capsys)
+    assert not any("skipped after auto-review" in line for line in lines)
+    assert [line for line in lines if RERUN in line] == ([f"[Pipeline] 2 {RERUN}"] if count else [])
+
+
+def test_main_hands_the_digest_skips_to_the_run_summary(monkeypatch, review, scan, capsys):
+    """The scheduled run end to end: review_picks closes the digest with the count, then the scan reports it."""
+    finish = digests(monkeypatch, {7: {"mCRC-MSI-H": ["58100001", "58100002"], "mCRC-RAS-wt": ["58100003"]}})
+    use(monkeypatch, Api({doi(1): [status_error(529)], doi(3): [connection_error()]}))
+    monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [])
+    monkeypatch.setattr("sys.argv", ["main.py"])
+    main.main()
+    finish.assert_called_once_with(7, 3, 1, 2)
+    assert [line for line in pipeline_lines(capsys) if RERUN in line] == [f"[Pipeline] 2 {RERUN}"]
+
+
 # --- the pipeline against the local database -------------------------------------------------------------------------
 
 
@@ -419,8 +606,8 @@ def test_t1_a_503_then_a_success_publishes_once(outcomes, pipeline_db, monkeypat
     assert repair_retries(stored()) == {d: 1}
     fake.notify.assert_not_called()
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 0 published, 0 skipped after auto-review, 0 published earlier, 1 repair retry next run,"
-        " 0 held after 3 repair outages"
+        "[Pipeline] 0 published, 0 skipped after auto-review, 0 published earlier,"
+        " 1 transient API failure, retry next run, 0 held after 3 transient API failures"
     )
 
     main.run_pipeline()
@@ -433,8 +620,8 @@ def test_t1_a_503_then_a_success_publishes_once(outcomes, pipeline_db, monkeypat
     assert fake.api.classify_calls[d] == len(outcomes) + 1  # the failed calls, then one classification
     assert fake.api.repair_calls == 0
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier, 0 repair retry next run,"
-        " 0 held after 3 repair outages"
+        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier,"
+        " 0 transient API failure, retry next run, 0 held after 3 transient API failures"
     )
 
     main.run_pipeline()  # tracked now: not fetched or classified again
@@ -597,8 +784,8 @@ def test_t6_the_run_summary_counts_classification_and_repair_outages(pipeline_db
     fake = FakeRun(monkeypatch, pool, api)
     main.run_pipeline()
     assert summary(capsys.readouterr().out) == (
-        "[Pipeline] 0 published, 2 skipped after auto-review, 0 published earlier, 2 repair retry next run,"
-        " 2 held after 3 repair outages"
+        "[Pipeline] 0 published, 2 skipped after auto-review, 0 published earlier,"
+        " 2 transient API failure, retry next run, 2 held after 3 transient API failures"
     )
     assert repair_retries(stored()) == {doi(1): 1, doi(3): 1}
     assert {doi(2), doi(4)} <= set(stored()) and not {doi(1), doi(3)} & set(tracked_papers(stored()))
@@ -610,8 +797,8 @@ def test_t6_the_backfill_summary_counts_classification_and_repair_outages(pipeli
     FakeRun(monkeypatch, pool, api)
     assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 0
     assert backfill_summary(capsys.readouterr().out) == (
-        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 2 repair retry next run,"
-        " 2 held after 3 repair outages, from 4 classified"
+        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 2 transient API failure, retry next run,"
+        " 2 held after 3 transient API failures, from 4 classified"
     )
     assert repair_retries(stored()) == {doi(1): 1, doi(3): 1}
     assert {doi(2), doi(4)} <= set(stored()) and not {doi(1), doi(3)} & set(tracked_papers(stored()))
@@ -622,8 +809,8 @@ def test_t6_a_backfill_outage_takes_no_room_and_is_still_counted(pipeline_db, mo
     fake = FakeRun(monkeypatch, [paper(1), paper(2)], Api({doi(1): [status_error(503, anthropic.InternalServerError)]}))
     assert main.run_backfill("mCRC-MSI-H", 1, 2020, 10) == 1
     assert backfill_summary(capsys.readouterr().out) == (
-        "[Backfill] mCRC-MSI-H: 1 published, 0 published earlier, 1 repair retry next run,"
-        " 0 held after 3 repair outages, from 2 classified"
+        "[Backfill] mCRC-MSI-H: 1 published, 0 published earlier, 1 transient API failure, retry next run,"
+        " 0 held after 3 transient API failures, from 2 classified"
     )
     assert fake.status(doi(1)) == ["repair_retry"]
     assert repair_retries(stored()) == {doi(1): 1}
