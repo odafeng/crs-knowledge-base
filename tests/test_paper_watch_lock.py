@@ -582,7 +582,10 @@ def test_the_run_summary_counts_papers_published_earlier(pipeline_db, monkeypatc
     FakeRun(monkeypatch, {None: [candidate(1), candidate(2)]})
     main.run_pipeline()
     out = capsys.readouterr().out
-    assert "[Pipeline] 1 published, 0 skipped after auto-review, 1 published earlier" in out.splitlines()
+    assert (
+        "[Pipeline] 1 published, 0 skipped after auto-review, 1 published earlier, 0 repair retry next run,"
+        " 0 held after 3 repair outages"
+    ) in out.splitlines()
 
 
 def test_the_backfill_summary_counts_papers_published_earlier(pipeline_db, monkeypatch, capsys):
@@ -592,4 +595,7 @@ def test_the_backfill_summary_counts_papers_published_earlier(pipeline_db, monke
     monkeypatch.setattr(main, "fill_domains", MagicMock())
     assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 1
     out = capsys.readouterr().out
-    assert "[Backfill] mCRC-MSI-H: 1 published, 1 published earlier, from 2 classified" in out.splitlines()
+    assert (
+        "[Backfill] mCRC-MSI-H: 1 published, 1 published earlier, 0 repair retry next run,"
+        " 0 held after 3 repair outages, from 2 classified"
+    ) in out.splitlines()

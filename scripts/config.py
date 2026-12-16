@@ -138,6 +138,27 @@ def save_tracked_dois(data):
 # A processed paper is keyed by DOI; one PubMed lists without a DOI is keyed "pmid:<PMID>".
 PMID_KEY_PREFIX = "pmid:"
 
+# Reserved key in tracked-dois, not a paper: {tracking_key: runs in a row the repair API was briefly unavailable}.
+# Kept in the same state as the tracked papers so it is saved in the same write (#578).
+REPAIR_RETRIES_KEY = "__repair_retries__"
+
+
+def tracked_papers(tracked: dict) -> dict:
+    """The tracked papers in tracked-dois, without the reserved repair-retry entry."""
+    return {k: v for k, v in tracked.items() if k != REPAIR_RETRIES_KEY}
+
+
+def repair_retries(tracked: dict) -> dict[str, int]:
+    """Per paper, how many runs in a row the repair API was briefly unavailable (#578)."""
+    return dict(tracked.get(REPAIR_RETRIES_KEY) or {})
+
+
+def set_repair_retries(tracked: dict, retries: dict[str, int]) -> None:
+    if retries:
+        tracked[REPAIR_RETRIES_KEY] = retries
+    else:
+        tracked.pop(REPAIR_RETRIES_KEY, None)
+
 
 def tracking_key(paper: dict) -> str | None:
     """Key under which a processed paper is recorded, or None if it has no identifier."""
@@ -154,6 +175,7 @@ def tracked_ids(tracked: dict) -> tuple[set[str], set[str]]:
     Entries carry the PMID when known, so a paper first seen without a DOI is still
     recognised after PubMed adds one.
     """
+    tracked = tracked_papers(tracked)
     dois = {k for k in tracked if not k.startswith(PMID_KEY_PREFIX)}
     pmids = {k[len(PMID_KEY_PREFIX) :] for k in tracked if k.startswith(PMID_KEY_PREFIX)}
     pmids |= {str(v["pmid"]) for v in tracked.values() if isinstance(v, dict) and v.get("pmid")}
