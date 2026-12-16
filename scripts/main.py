@@ -22,7 +22,7 @@ from config import (
     tracking_key,
 )
 from congress_abstracts import CongressAbstractError, load_congress_paper
-from content_store import DATABASE_ENV, content_session, paper_watch_key, paper_watch_lock
+from content_store import DATABASE_ENV, check_run_lock, content_session, paper_watch_key, paper_watch_lock
 from create_issues import create_issues
 from digest import accepted_digests, finish, picked
 from fetch_pubmed import efetch, fetch_backfill, fetch_pubmed, resolve_dois
@@ -235,6 +235,7 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
             continue
         record(c, {"kind": "commentary", "target": proposal.target_id})
 
+    check_run_lock()  # a run that lost its lock must not record papers an overlapping run may be handling (#570)
     save_tracked_dois(tracked_dois)
     save_tracked_abstracts(tracked_abstracts)
     print("\n[Pipeline] Updated tracking files.")
@@ -405,7 +406,11 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
         # Layer 3: papers passing the provenance gate (including up to 2 AI self-repair
         # passes) publish automatically; anything still unpublishable is logged and skipped (ADR-0029).
         published, held = publish_or_hold(classified, today_str, dry_run)
-        print(f"\n[Pipeline] {len(published)} published, {len(held)} skipped after auto-review")
+        earlier = sum(p.get("publish_status") == "published_earlier" for p in classified)
+        print(
+            f"\n[Pipeline] {len(published)} published, {len(held)} skipped after auto-review,"
+            f" {earlier} published earlier"
+        )
         for skipped in held:
             reasons = "; ".join(skipped.get("gate_reasons") or [])
             print(f"  [Skip] {skipped.get('title', '')[:80]} — {reasons}")
@@ -447,6 +452,7 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         c["abstract_status"] = abstract_status(c.get("abstract", ""))
     research, _commentary = split_commentary(candidates)  # commentary needs a KB trial to hang on; not backfill
     published: list[dict] = []
+    earlier = 0
     seen: list[dict] = []
     for start in range(0, len(research), BACKFILL_BATCH):
         if len(published) >= add:
@@ -458,9 +464,10 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         ranked = sorted(classified, key=lambda p: -(p.get("ai_score") or 0))[:room]
         done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True)
         published += done
+        earlier += sum(p.get("publish_status") == "published_earlier" for p in ranked)
         for skipped in held:
             print(f"  [Skip] {skipped.get('title', '')[:80]} — {'; '.join(skipped.get('gate_reasons') or [])}")
-    print(f"[Backfill] {topic}: {len(published)} published from {len(seen)} classified")
+    print(f"[Backfill] {topic}: {len(published)} published, {earlier} published earlier, from {len(seen)} classified")
     if not dry_run:
         if published:
             summarize_new([p["kb_id"] for p in published if p.get("kb_id")])

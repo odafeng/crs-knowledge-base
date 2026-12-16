@@ -316,6 +316,8 @@ def test_the_lock_key_is_a_constant(env, monkeypatch):
     with paper_watch_lock() as lock:
         pid = lock.info.backend_pid
         held = held_advisory(pid)
+        wait = lock.execute("show lock_timeout").fetchone()[0]
+    assert wait == "30min"  # how long a run queues behind an earlier one; the job's task timeout is an hour
     assert held == {tuple(expected)}
     assert held != writer and len(writer) == 1
     assert held_advisory(pid) == set()  # released on the way out
@@ -342,3 +344,252 @@ def test_without_a_database_the_lock_does_nothing(monkeypatch):
     monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [])
     monkeypatch.setattr(main, "fetch_rss", lambda **_: [])
     assert main.run_pipeline() is False
+
+
+# --- port 6543, keepalives, a lock lost mid-run, the run summary (#570 follow-up) ------------------------------------
+
+#: Synthetic connection strings only; none of these hosts or credentials exist.
+FAKE_FRAGMENTS = ("postgresql://", "fakeuser", "fakepass", "fake-host.example", "fakedb")
+POOLER_URLS = [
+    "postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb",
+    "host=fake-host.example port=6543 user=fakeuser password=fakepass dbname=fakedb",
+    "postgresql://fakeuser:fakepass@fake-host.example:5432,fake-host.example:6543/fakedb",
+    "host=fake-host.example,fake-host.example port=5432,6543 user=fakeuser password=fakepass dbname=fakedb",
+]
+SESSION_URLS = [
+    "postgresql://fakeuser:fakepass@fake-host.example:5432/fakedb",
+    "host=fake-host.example port=5432 user=fakeuser password=fakepass dbname=fakedb",
+    "postgresql://fakeuser:fakepass@fake-host.example/fakedb",  # no port: libpq's 5432, as before
+]
+
+
+def assert_no_secrets(text: str) -> None:
+    for fragment in FAKE_FRAGMENTS:
+        assert fragment not in text
+
+
+class Redirect:
+    """The job sees a fake connection string; every connection to it reaches the test database instead."""
+
+    def __init__(self, monkeypatch, fake: str):
+        import psycopg
+
+        self.real = psycopg.connect
+        self.fake = fake
+        self.calls: list[dict] = []
+        self.lock_pids: list[int] = []
+        monkeypatch.setattr(psycopg, "connect", self.connect)
+        monkeypatch.setenv("GUTHUB_CONTENT_DATABASE_URL", fake)
+
+    def connect(self, conninfo: str = "", **kwargs):
+        if conninfo != self.fake:  # the test's own connections
+            return self.real(conninfo, **kwargs)
+        assert DB_URL
+        conn = self.real(DB_URL, **kwargs)
+        self.calls.append(kwargs)
+        if "keepalives" in kwargs:
+            self.lock_pids.append(conn.info.backend_pid)
+        return conn
+
+
+def lock_holders() -> list[int]:
+    with db() as conn:
+        rows = conn.execute(
+            "select pid from pg_locks where locktype = 'advisory' and granted"
+            " and objid = (hashtext(%s)::bigint & 4294967295)::oid",
+            (PAPER_WATCH_LOCK,),
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def holders_at_fetch(monkeypatch, fake: FakeRun) -> list[list[int]]:
+    seen: list[list[int]] = []
+
+    def fetch(**kwargs):
+        seen.append(lock_holders())
+        return fake.fetch(**kwargs)
+
+    monkeypatch.setattr(main, "fetch_pubmed", fetch)
+    return seen
+
+
+@pytest.mark.parametrize("url", POOLER_URLS)
+def test_on_the_transaction_pooler_the_run_goes_on_without_the_lock(url, pipeline_db, monkeypatch, capsys):
+    redirect = Redirect(monkeypatch, url)
+    fake = FakeRun(monkeypatch, {None: [candidate(1)]})
+    holders = holders_at_fetch(monkeypatch, fake)
+
+    main.run_pipeline()
+
+    assert holders == [[]]  # nobody held the run lock while this run read the tracked state
+    assert redirect.lock_pids == [] and redirect.calls  # no lock connection, the other connections as usual
+    assert len(papers_with("10.9999/test-570-1")) == 1
+    # No lock connection, so there is nothing to check before the tracking write: it goes ahead.
+    assert "10.9999/test-570-1" in config.load_tracked_dois()
+    out, err = capsys.readouterr()
+    assert [line for line in out.splitlines() if "WARN" in line or "run lock" in line] == []
+    warnings = [line for line in err.splitlines() if "WARN" in line or "run lock" in line]
+    assert warnings == [
+        "[WARN] paper-watch run lock skipped: transaction-pooler port 6543 is not session mode;"
+        " stable dedup key still prevents duplicate publishes"
+    ]
+    assert "run lock on port" not in out
+    assert_no_secrets(out + err)
+
+
+@pytest.mark.parametrize("url", SESSION_URLS)
+def test_on_any_other_port_the_run_holds_the_lock_on_a_keepalive_connection(url, pipeline_db, monkeypatch, capsys):
+    redirect = Redirect(monkeypatch, url)
+    fake = FakeRun(monkeypatch, {None: [candidate(1)]})
+    holders = holders_at_fetch(monkeypatch, fake)
+
+    main.run_pipeline()
+
+    assert len(redirect.lock_pids) == 1
+    assert holders == [redirect.lock_pids]  # the keepalive connection is the one holding the lock
+    lock_calls = [kw for kw in redirect.calls if "keepalives" in kw]
+    assert lock_calls == [
+        {"autocommit": True, "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
+    ]
+    assert len(redirect.calls) > 1  # the other connections exist and keep libpq's defaults
+    assert "10.9999/test-570-1" in config.load_tracked_dois()
+    out, err = capsys.readouterr()
+    assert "[Paper Watch] run lock on port 5432" in out.splitlines()
+    assert "run lock skipped" not in err
+    assert_no_secrets(out + err)
+
+
+@pytest.mark.parametrize(
+    ("url", "ports"),
+    [
+        ("postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb", ["6543"]),
+        ("postgres://fakeuser:fakepass@fake-host.example/fakedb", ["5432"]),
+        ("host=fake-host.example port=6543 user=fakeuser password=fakepass", ["6543"]),
+        ("host=fake-host.example user=fakeuser", ["5432"]),
+        ("postgresql://fakeuser:fakepass@fake-host.example:5432,fake-host.example:6543/fakedb", ["5432", "6543"]),
+        ("postgresql://fakeuser@fake-host.example,fake-host.example:6543/fakedb", ["5432", "6543"]),
+        ("host=fake-host.example,fake-host.example port=5432,6543", ["5432", "6543"]),
+    ],
+)
+def test_database_ports_reads_both_libpq_forms(url, ports):
+    assert content_store.database_ports(url) == ports
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "password=fakepass fakeuser@fake-host.example/fakedb",  # libpq quotes the stray word
+        "postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb?fakepass=1",  # and the bad parameter
+        "postgresql://fakeuser:fakepass@fake-host.example:65x43/fakedb",
+    ],
+)
+def test_a_connection_string_that_does_not_parse_fails_without_quoting_it(url, monkeypatch, capsys):
+    import traceback
+
+    import psycopg
+
+    monkeypatch.setenv("GUTHUB_CONTENT_DATABASE_URL", url)
+    monkeypatch.setattr(psycopg, "connect", MagicMock(side_effect=AssertionError("must not connect")))
+    with pytest.raises(ValueError) as info, paper_watch_lock():
+        pass
+    out, err = capsys.readouterr()
+    assert_no_secrets("".join(traceback.format_exception(info.value)) + out + err)
+
+
+def test_a_lock_connection_that_cannot_connect_fails_naming_only_the_port(monkeypatch, capsys):
+    import traceback
+
+    import psycopg
+
+    monkeypatch.setenv("GUTHUB_CONTENT_DATABASE_URL", SESSION_URLS[0])
+    refused = psycopg.OperationalError(
+        'connection to server at "fake-host.example", port 5432 failed:'
+        ' FATAL: password authentication failed for user "fakeuser"'
+    )
+    monkeypatch.setattr(psycopg, "connect", MagicMock(side_effect=refused))
+    with pytest.raises(RuntimeError, match="cannot connect on port 5432") as info, paper_watch_lock():
+        pass
+    out, err = capsys.readouterr()
+    assert_no_secrets("".join(traceback.format_exception(info.value)) + out + err)
+
+
+def test_without_a_database_nothing_is_logged_or_checked(monkeypatch, capsys):
+    monkeypatch.delenv("GUTHUB_CONTENT_DATABASE_URL", raising=False)
+    with paper_watch_lock() as lock:
+        assert lock is None
+        content_store.check_run_lock()  # nothing to check: returns
+    assert capsys.readouterr() == ("", "")
+
+
+def exception_messages(exc: BaseException | None) -> str:
+    """The messages along the chain a traceback would print, without its file paths."""
+    import traceback
+
+    parts: list[str] = []
+    while exc is not None:
+        parts += traceback.format_exception_only(exc)
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "".join(parts)
+
+
+def test_a_lock_connection_lost_mid_run_fails_the_job_before_the_tracking_write(pipeline_db, monkeypatch, capsys):
+    from psycopg.conninfo import conninfo_to_dict
+
+    Redirect(monkeypatch, SESSION_URLS[0])
+    fake = FakeRun(monkeypatch, {None: [candidate(1)]})
+    real_classify = fake.classify
+
+    def classify_then_lose_the_lock(research, dry_run=False):
+        [pid] = lock_holders()
+        with db() as conn:
+            conn.execute("select pg_terminate_backend(%s)", (pid,))
+            deadline = time.monotonic() + 10
+            while conn.execute("select 1 from pg_stat_activity where pid = %s", (pid,)).fetchone():
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+        return real_classify(research, dry_run)
+
+    monkeypatch.setattr(main, "classify_all", classify_then_lose_the_lock)
+    with pytest.raises(RuntimeError, match="run lock connection lost") as info:
+        main.run_pipeline()
+    out, err = capsys.readouterr()
+    assert_no_secrets(out + err)
+    assert DB_URL
+    reached = conninfo_to_dict(DB_URL)  # where the lock connection really was: its details stay out of the error too
+    messages = exception_messages(info.value)
+    assert_no_secrets(messages)
+    for part in ("host", "user", "password"):
+        assert not reached.get(part) or str(reached[part]) not in messages
+    assert len(papers_with("10.9999/test-570-1")) == 1  # published under the stable key before the check
+    assert "10.9999/test-570-1" not in config.load_tracked_dois()
+
+    monkeypatch.setattr(main, "classify_all", real_classify)
+    main.run_pipeline()  # the re-run finds it published and records it
+    assert fake.status("10.9999/test-570-1") == ["auto", "published_earlier"]
+    assert "10.9999/test-570-1" in config.load_tracked_dois()
+    assert fake.notify.call_count == 1
+
+
+def publish_under_another_key(n: int) -> None:
+    paper = _paper(id=f"test-570-{n}-old", relations=[]) | {"doi": f"10.9999/test-570-{n}"}
+    paper["ai_suggested_filename"] = f"Test_570_{n}_old.html"
+    with content_session("publish_paper", paper["doi"], key=f"publish_paper:{paper['doi']}:local-x") as session:
+        session.record(f"publish {publish_paper(paper, 'auto', TODAY, **session.kb_args)['id']}")
+
+
+def test_the_run_summary_counts_papers_published_earlier(pipeline_db, monkeypatch, capsys):
+    publish_under_another_key(1)
+    FakeRun(monkeypatch, {None: [candidate(1), candidate(2)]})
+    main.run_pipeline()
+    out = capsys.readouterr().out
+    assert "[Pipeline] 1 published, 0 skipped after auto-review, 1 published earlier" in out.splitlines()
+
+
+def test_the_backfill_summary_counts_papers_published_earlier(pipeline_db, monkeypatch, capsys):
+    publish_under_another_key(1)
+    fake = FakeRun(monkeypatch, {None: [candidate(1), candidate(2)]})
+    monkeypatch.setattr(main, "fetch_backfill", lambda *a, **k: fake.fetch())
+    monkeypatch.setattr(main, "fill_domains", MagicMock())
+    assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 1
+    out = capsys.readouterr().out
+    assert "[Backfill] mCRC-MSI-H: 1 published, 1 published earlier, from 2 classified" in out.splitlines()
