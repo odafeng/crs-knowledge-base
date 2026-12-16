@@ -8,6 +8,7 @@ No more fragile regex-based JSON extraction from free-form text.
 import json
 import sys
 
+import anthropic
 from anthropic import Anthropic
 
 from agent_tools import AGENT_TOOLS, execute_tool
@@ -18,6 +19,8 @@ from usage import USAGE
 
 MAX_AGENT_TURNS = 8  # Max tool-use rounds per paper
 MAX_REPAIR_ATTEMPTS = 2  # Max self-repair passes when a score >= 3 paper fails the provenance gate (ADR-0029)
+# Runs in a row in which the repair API was briefly unavailable before the paper is held (#578)
+MAX_REPAIR_OUTAGES = 3
 MAX_OUTPUT_TOKENS = 16000  # Thinking is always on and counts toward max_tokens
 
 # Nudge sent when the agent runs out of turns (or stops) without submitting.
@@ -423,10 +426,24 @@ def _build_repair_prompt(paper: dict, reasons: list[str]) -> str:
 6. 請直接呼叫 `submit_classification` 提交修正結果，不要輸出純文字。"""
 
 
+class RepairUnavailableError(Exception):
+    """The repair API was briefly unavailable; the next run tries the paper again (#578)."""
+
+
+def is_transient_api_error(exc: BaseException) -> bool:
+    """A 5xx (529 overloaded included), a 429 rate limit, a timeout or a dropped connection: worth another run (#578).
+
+    Anything else (any other 4xx, or an error outside the API) is permanent for this paper."""
+    if isinstance(exc, anthropic.APITimeoutError | anthropic.APIConnectionError):
+        return True
+    return isinstance(exc, anthropic.APIStatusError) and (exc.status_code >= 500 or exc.status_code == 429)
+
+
 def repair_paper(client: Anthropic, paper: dict, reasons: list[str]) -> bool:
     """Ask the classifier to fix provenance/validation failures strictly from the verbatim abstract (ADR-0029).
 
     Returns True when a new submit_classification payload was applied onto `paper`, False otherwise.
+    Raises RepairUnavailableError when the API call failed for a transient reason (#578).
     """
     system_prompt = build_system_prompt(paper.get("topic", ""))
     messages: list[dict] = [{"role": "user", "content": _build_repair_prompt(paper, reasons)}]
@@ -435,6 +452,9 @@ def repair_paper(client: Anthropic, paper: dict, reasons: list[str]) -> bool:
         try:
             response = _create_message(client, system_prompt, messages, tools=[SUBMIT_CLASSIFICATION_TOOL])
         except Exception as exc:
+            if is_transient_api_error(exc):
+                print(f"    [Repair] API unavailable, will retry next run: {exc}", file=sys.stderr)
+                raise RepairUnavailableError(str(exc)) from exc
             print(f"    [Repair] API call failed: {exc}", file=sys.stderr)
             return False
 

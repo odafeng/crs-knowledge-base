@@ -17,7 +17,14 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from config import NCBI_API_KEY, PUBMED_FETCH_URL, PUBMED_SEARCH_URL, RELEVANCE_THRESHOLD, load_tracked_dois
+from config import (
+    NCBI_API_KEY,
+    PUBMED_FETCH_URL,
+    PUBMED_SEARCH_URL,
+    RELEVANCE_THRESHOLD,
+    load_tracked_dois,
+    tracked_papers,
+)
 from fetch_pubmed import article_title
 from net import fetch_json, fetch_with_retry
 
@@ -220,7 +227,7 @@ def _tool_fetch_paper_details(input_data):
 
 def _tool_lookup_existing(input_data):
     topic = input_data.get("topic", "")
-    tracked = load_tracked_dois()
+    tracked = tracked_papers(load_tracked_dois())  # not the reserved repair-retry entry (#578)
 
     # This topic's papers that reached the KB or a review issue. Low-score papers and
     # commentary are tracked too (so they are not re-processed) but are not "existing papers".

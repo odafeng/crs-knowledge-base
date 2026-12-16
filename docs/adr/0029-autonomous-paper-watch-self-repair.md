@@ -38,3 +38,6 @@ At the same time, we MUST keep the provenance gate intact so unverified numbers 
 ### Negative / Trade-offs
 - Score ≥4/5 papers whose PubMed abstract is genuinely missing or truncated (or still unverified after 2 repair passes) are skipped and logged in Cloud Run rather than queued in GitHub Issues, so they will not appear on the site unless manually added via `--review`.
 - Each repair attempt adds 1 Claude API call (capped at 2 per failing score ≥4/5 paper, with research tools disabled).
+
+## Addendum (2026-12-17, #578)
+A repair call that fails with a 5xx (529 included), a 429 rate limit, a timeout or a dropped connection no longer holds the paper: it stays untracked, so the next run fetches, classifies and repairs it again. After that happens in `MAX_REPAIR_OUTAGES = 3` runs, the paper is held and tracked as before. The count is kept under the reserved key `__repair_retries__` in the `tracked-dois` state and saved in the same write as the tracked papers, so no migration is needed. Every other failure, including any other 4xx, still holds the paper on the first run.

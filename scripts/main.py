@@ -8,7 +8,14 @@ from datetime import date, datetime
 
 from anthropic import Anthropic
 
-from classify import MAX_REPAIR_ATTEMPTS, can_repair, classify_all, repair_paper
+from classify import (
+    MAX_REPAIR_ATTEMPTS,
+    MAX_REPAIR_OUTAGES,
+    RepairUnavailableError,
+    can_repair,
+    classify_all,
+    repair_paper,
+)
 from commentary import CommentaryProposal, kb_papers, split_commentary, triage_commentary
 from config import (
     ANTHROPIC_API_KEY,
@@ -17,8 +24,10 @@ from config import (
     load_kb_data,
     load_tracked_abstracts,
     load_tracked_dois,
+    repair_retries,
     save_tracked_abstracts,
     save_tracked_dois,
+    set_repair_retries,
     tracking_key,
 )
 from congress_abstracts import CongressAbstractError, load_congress_paper
@@ -120,13 +129,18 @@ def publish_or_hold(
     backfill marks them as filling a thin specialty, not new (K19).
 
     A paper an earlier run already published (#570) is in neither list: it is not published or announced again, and
-    the run still records it as tracked."""
+    the run still records it as tracked.
+
+    Neither is a paper whose repair API call failed for a transient reason (#578): it is marked "repair_retry", left
+    untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs."""
     published, held = [], []
     client: Anthropic | None = None
+    retries: dict[str, int] | None = None  # read from the tracked state on the first outage
     for paper in classified:
         reasons: list[str] = []
         ok = False
         earlier: str | None = None
+        outage = False
         for attempt in range(max_repairs + 1):
             reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
             if not reasons and not dry_run:
@@ -158,24 +172,49 @@ def publish_or_hold(
                 client = Anthropic(api_key=ANTHROPIC_API_KEY)
             title = paper.get("title", "")[:60]
             print(f"  [Repair] Attempt {attempt + 1}/{max_repairs} for {title}: {'; '.join(reasons)}")
-            if not repair_paper(client, paper, reasons):
+            try:
+                repaired = repair_paper(client, paper, reasons)
+            except RepairUnavailableError:
+                outage = True  # one outage per run: try again next run, not again now
+                break
+            if not repaired:
                 break
             score = paper.get("ai_score")
             if isinstance(score, int) and score < RELEVANCE_THRESHOLD:
                 reasons = [f"AI 重修後調降評分至 {score}/5（低於門檻 {RELEVANCE_THRESHOLD}）"]
                 break
 
+        if outage:
+            if retries is None:
+                retries = repair_retries(load_tracked_dois())
+            paper["repair_outages"] = retries.get(tracking_key(paper) or "", 0) + 1
         if earlier is not None:
             print(f"  [Publish] Published by an earlier run, not announced again: {earlier}")
             paper["publish_status"] = "published_earlier"
         elif ok:
             paper["publish_status"] = "auto"
             published.append(paper)
+        elif outage and paper["repair_outages"] < MAX_REPAIR_OUTAGES:
+            title = paper.get("title", "")[:60]
+            print(f"  [Repair] Retry next run ({paper['repair_outages']}/{MAX_REPAIR_OUTAGES}): {title}")
+            paper["publish_status"] = "repair_retry"
         else:
+            if outage:
+                reasons = [*reasons, f"自動修正 API 連續 {MAX_REPAIR_OUTAGES} 次執行都暫時失敗"]
             paper["gate_reasons"] = reasons
             paper["publish_status"] = "held"
             held.append(paper)
     return published, held
+
+
+def _repair_retry_count(papers: list[dict]) -> int:
+    """Papers left untracked this run because the repair API was briefly unavailable (#578)."""
+    return sum(p.get("publish_status") == "repair_retry" for p in papers)
+
+
+def _repair_gave_up_count(held: list[dict]) -> int:
+    """Held papers whose repair API was briefly unavailable in MAX_REPAIR_OUTAGES runs (#578)."""
+    return sum(p.get("repair_outages", 0) >= MAX_REPAIR_OUTAGES for p in held)
 
 
 def publish_or_hold_commentary(
@@ -209,9 +248,13 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     Low-score papers are recorded too (with their score); previously only score ≥4
     and parse failures were, so the rest were re-classified on every run in the
     search window. Unclassified papers (no API key) are not recorded.
+
+    A paper whose repair API was briefly unavailable (#578) is not recorded either; its outage count is saved in the
+    same write instead, and cleared once the paper is recorded.
     """
     tracked_dois = load_tracked_dois()
     tracked_abstracts = load_tracked_abstracts()
+    retries = repair_retries(tracked_dois)
 
     def record(c: dict, extra: dict) -> None:
         entry = {"topic": c.get("topic", ""), "added": today, **extra}
@@ -222,10 +265,16 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
         key = tracking_key(c)
         if key:
             tracked_dois[key] = entry
+            retries.pop(key, None)
         if c.get("abstract_id"):
             tracked_abstracts[c["abstract_id"]] = entry
 
     for c in research:
+        if c.get("publish_status") == "repair_retry":
+            key = tracking_key(c)
+            if key:
+                retries[key] = c["repair_outages"]
+            continue
         if c.get("ai_score") is not None or c.get("ai_parse_failed"):
             record(c, {"score": c.get("ai_score")})
     for c, proposal in triaged:
@@ -236,6 +285,7 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
         record(c, {"kind": "commentary", "target": proposal.target_id})
 
     check_run_lock()  # a run that lost its lock must not record papers an overlapping run may be handling (#570)
+    set_repair_retries(tracked_dois, retries)  # saved with the tracked papers, in the same write (#578)
     save_tracked_dois(tracked_dois)
     save_tracked_abstracts(tracked_abstracts)
     print("\n[Pipeline] Updated tracking files.")
@@ -409,7 +459,8 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
         earlier = sum(p.get("publish_status") == "published_earlier" for p in classified)
         print(
             f"\n[Pipeline] {len(published)} published, {len(held)} skipped after auto-review,"
-            f" {earlier} published earlier"
+            f" {earlier} published earlier, {_repair_retry_count(classified)} repair retry next run,"
+            f" {_repair_gave_up_count(held)} held after {MAX_REPAIR_OUTAGES} repair outages"
         )
         for skipped in held:
             reasons = "; ".join(skipped.get("gate_reasons") or [])
@@ -452,7 +503,7 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         c["abstract_status"] = abstract_status(c.get("abstract", ""))
     research, _commentary = split_commentary(candidates)  # commentary needs a KB trial to hang on; not backfill
     published: list[dict] = []
-    earlier = 0
+    earlier = retry = gave_up = 0
     seen: list[dict] = []
     for start in range(0, len(research), BACKFILL_BATCH):
         if len(published) >= add:
@@ -465,9 +516,14 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True)
         published += done
         earlier += sum(p.get("publish_status") == "published_earlier" for p in ranked)
+        retry += _repair_retry_count(ranked)
+        gave_up += _repair_gave_up_count(held)
         for skipped in held:
             print(f"  [Skip] {skipped.get('title', '')[:80]} — {'; '.join(skipped.get('gate_reasons') or [])}")
-    print(f"[Backfill] {topic}: {len(published)} published, {earlier} published earlier, from {len(seen)} classified")
+    print(
+        f"[Backfill] {topic}: {len(published)} published, {earlier} published earlier, {retry} repair retry next run,"
+        f" {gave_up} held after {MAX_REPAIR_OUTAGES} repair outages, from {len(seen)} classified"
+    )
     if not dry_run:
         if published:
             summarize_new([p["kb_id"] for p in published if p.get("kb_id")])
