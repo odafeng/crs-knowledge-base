@@ -22,6 +22,7 @@ import tempfile
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -45,6 +46,107 @@ def event_key(action: Action, target: str) -> str:
     """Names one request. A re-run of the same GitHub Actions run reuses GITHUB_RUN_ID, so retries share the key."""
     run = os.environ.get("GITHUB_RUN_ID") or f"local-{uuid.uuid4()}"
     return f"{action}:{target}:{run}"
+
+
+def paper_watch_key(target: str) -> str:
+    """Names Paper Watch's publish of one paper, the same in every run (#570). A Cloud Run job has no GITHUB_RUN_ID,
+    so event_key differs per execution; this one lets a re-run after a failure find the paper it already published."""
+    return f"publish_paper:{target}:paper-watch"
+
+
+#: Held by a whole Paper Watch run (scan, backfill, review requests), from reading the tracked state to writing it
+#: (#570). A constant, so overlapping executions queue whatever their run or execution id. Not the content-writer key,
+#: which each publish inside the run takes on its own connection, so the two never wait on each other in a cycle.
+PAPER_WATCH_LOCK = "guthub-paper-watch"
+#: How long a run waits for an earlier one before failing; the job's task timeout is an hour.
+LOCK_WAIT = "30min"
+#: Supabase's transaction pooler. A session-level lock taken through it is held by whichever server connection ran
+#: that statement, not by this client, so a run there goes without the lock (paper_watch_key still dedups publishes).
+TRANSACTION_POOLER_PORT = "6543"
+#: TCP keepalive for the lock connection only, which sits idle for the whole run (up to the job's hour). A probe after
+#: 30 s idle keeps NAT and pooler idle timeouts from silently dropping it, and 3 unanswered probes 10 s apart mark a
+#: dead peer within about a minute, so the check before the tracking write (and a run waiting on the lock) fails
+#: instead of trusting a lock the server has already released. Other connections are short and keep libpq's defaults.
+LOCK_KEEPALIVES: dict[str, Any] = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
+#: The lock connection of the run in progress in this thread, or None (JSON mode, port 6543, no run).
+_run_lock: ContextVar[Any] = ContextVar("paper_watch_run_lock", default=None)
+
+
+def database_ports(url: str) -> list[str]:
+    """Every port in a libpq connection string (URI or keyword=value, one per host), 5432 where none is given.
+
+    Raises ValueError without the string or libpq's message, which can quote it (user, host, password)."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        port = str(conninfo_to_dict(url).get("port") or "")
+    except Exception:
+        raise ValueError(f"{DATABASE_ENV} is not a valid connection string") from None
+    ports = [p.strip() or "5432" for p in port.split(",")]
+    if not all(p.isdigit() for p in ports):
+        raise ValueError(f"{DATABASE_ENV} has a port that is not a number")
+    return ports
+
+
+@contextmanager
+def paper_watch_lock() -> Generator[Any]:
+    """Session-level advisory lock on its own autocommit connection; a no-op without the database (JSON mode) or on
+    the transaction pooler (port 6543), where it would not hold. Logs the port only, never the URL."""
+    url = os.environ.get(DATABASE_ENV)
+    if not url:
+        yield None
+        return
+    ports = database_ports(url)
+    if TRANSACTION_POOLER_PORT in ports:
+        print(
+            "[WARN] paper-watch run lock skipped: transaction-pooler port 6543 is not session mode;"
+            " stable dedup key still prevents duplicate publishes",
+            file=sys.stderr,
+        )
+        yield None
+        return
+    import psycopg
+
+    print(f"[Paper Watch] run lock on port {','.join(ports)}")
+    try:
+        conn = psycopg.connect(url, autocommit=True, **LOCK_KEEPALIVES)
+    except psycopg.OperationalError as exc:  # libpq's message names the host and user
+        raise RuntimeError(
+            f"Paper Watch run lock: cannot connect on port {','.join(ports)} ({type(exc).__name__})"
+        ) from None
+    with conn:
+        conn.execute("select set_config('lock_timeout', %s, false)", (LOCK_WAIT,))
+        try:
+            conn.execute("select pg_advisory_lock(hashtext(%s))", (PAPER_WATCH_LOCK,))
+        except psycopg.errors.LockNotAvailable as exc:
+            raise RuntimeError(f"另一個 Paper Watch 執行仍在進行，等候 {LOCK_WAIT} 後放棄") from exc
+        token = _run_lock.set(conn)
+        try:
+            yield conn
+        finally:
+            _run_lock.reset(token)
+            if not conn.broken:  # a dropped connection has already released it
+                conn.execute("select pg_advisory_unlock(hashtext(%s))", (PAPER_WATCH_LOCK,))
+
+
+def check_run_lock() -> None:
+    """Fail unless the run's lock connection still answers; called right before the tracking write.
+
+    Without a lock connection (JSON mode, port 6543) there is nothing to check and the write goes ahead."""
+    conn = _run_lock.get()
+    if conn is None:
+        return
+    try:
+        conn.execute("select 1")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Paper Watch run lock connection lost ({type(exc).__name__}); tracking not written, re-run the job"
+        ) from None
 
 
 @dataclass

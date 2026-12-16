@@ -57,3 +57,12 @@ B4 的匯入工具已能把 JSON 轉成資料表列，重跑會收斂到相同�
 
 - [E2 #73](https://github.com/odafeng/crs-knowledge-base/issues/73)、[E1 contract](../../contracts/pipeline-migration.md)
 - [ADR-0013](0013-gated-auto-publish.md)、[ADR-0016](0016-api-data-cloud-boundaries.md)、[ADR-0019](0019-nextjs-offline-sync-and-client-search.md)
+
+## 補記：publish_events 的 key（#570）
+
+`app.publish_events.key` 現在有兩種格式：
+
+- Paper Watch 發布文獻用固定的 `publish_paper:<doi|pmid>:paper-watch`，有 DOI 時放 DOI，沒有時放 `pmid:<PMID>`，每次執行都相同。Cloud Run job 沒有 `GITHUB_RUN_ID`，舊的 key 每次執行都不同，失敗後重跑會找不到前一次已發布的紀錄。
+- 其他 job 仍用 `event_key`：動作、目標，再加上 GitHub Actions 的 workflow run ID（`GITHUB_RUN_ID`），沒有 run ID 時改用 `local-<uuid>`。
+
+連線字串的 port 是 6543（Supabase transaction pooler）時，Paper Watch 不拿整次執行的 advisory lock，只在 stderr 記一行 `[WARN]`：transaction pooler 每個 statement 可能落在不同的後端連線，session-level lock 掛在那條後端連線上，不在這個 job 身上，拿了也擋不住另一次執行。這時防止重複發布只靠上面固定的 `paper-watch` key。其他 port 的鎖連線會開 TCP keepalive，而且寫 tracking 之前先在這條連線上跑 `select 1`：鎖連線整次執行都閒置，若被 NAT 或 pooler 斷掉，伺服器早已放掉鎖，這時寫 tracking 可能蓋掉另一次執行正在處理的狀態，所以寧可讓 job 失敗重跑。
