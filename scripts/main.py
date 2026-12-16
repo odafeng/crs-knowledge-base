@@ -132,7 +132,8 @@ def publish_or_hold(
     the run still records it as tracked.
 
     Neither is a paper whose repair API call failed for a transient reason (#578): it is marked "repair_retry", left
-    untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs."""
+    untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs. A paper whose
+    classification API call failed that way (#581, "classify_outage") goes the same way, with the same count."""
     published, held = [], []
     client: Anthropic | None = None
     retries: dict[str, int] | None = None  # read from the tracked state on the first outage
@@ -140,8 +141,9 @@ def publish_or_hold(
         reasons: list[str] = []
         ok = False
         earlier: str | None = None
-        outage = False
-        for attempt in range(max_repairs + 1):
+        unclassified = bool(paper.get("classify_outage"))  # nothing to gate or repair (#581)
+        outage = unclassified
+        for attempt in range(0 if unclassified else max_repairs + 1):
             reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
             if not reasons and not dry_run:
                 try:
@@ -196,10 +198,15 @@ def publish_or_hold(
             published.append(paper)
         elif outage and paper["repair_outages"] < MAX_REPAIR_OUTAGES:
             title = paper.get("title", "")[:60]
-            print(f"  [Repair] Retry next run ({paper['repair_outages']}/{MAX_REPAIR_OUTAGES}): {title}")
+            step = "Classify" if unclassified else "Repair"
+            print(f"  [{step}] Retry next run ({paper['repair_outages']}/{MAX_REPAIR_OUTAGES}): {title}")
             paper["publish_status"] = "repair_retry"
         else:
-            if outage:
+            if unclassified:  # held and tracked as a parse failure is (#581)
+                paper["ai_parse_failed"] = True
+                reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
+                reasons.append(f"AI 分類 API 連續 {MAX_REPAIR_OUTAGES} 次執行都暫時失敗")
+            elif outage:
                 reasons = [*reasons, f"自動修正 API 連續 {MAX_REPAIR_OUTAGES} 次執行都暫時失敗"]
             paper["gate_reasons"] = reasons
             paper["publish_status"] = "held"
@@ -208,12 +215,12 @@ def publish_or_hold(
 
 
 def _repair_retry_count(papers: list[dict]) -> int:
-    """Papers left untracked this run because the repair API was briefly unavailable (#578)."""
+    """Papers left untracked this run because the repair (#578) or classification (#581) API was briefly unavailable."""
     return sum(p.get("publish_status") == "repair_retry" for p in papers)
 
 
 def _repair_gave_up_count(held: list[dict]) -> int:
-    """Held papers whose repair API was briefly unavailable in MAX_REPAIR_OUTAGES runs (#578)."""
+    """Held papers whose repair (#578) or classification (#581) API was briefly unavailable in MAX_REPAIR_OUTAGES runs."""
     return sum(p.get("repair_outages", 0) >= MAX_REPAIR_OUTAGES for p in held)
 
 
@@ -250,7 +257,7 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     search window. Unclassified papers (no API key) are not recorded.
 
     A paper whose repair API was briefly unavailable (#578) is not recorded either; its outage count is saved in the
-    same write instead, and cleared once the paper is recorded.
+    same write instead, and cleared once the paper is recorded. So is one whose classification API was (#581).
     """
     tracked_dois = load_tracked_dois()
     tracked_abstracts = load_tracked_abstracts()
@@ -291,6 +298,17 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     print("\n[Pipeline] Updated tracking files.")
 
 
+def _classified_for_review(papers: list[dict]) -> list[dict]:
+    """The papers a maintainer's review request can open an issue for.
+
+    One the classification API could not reach (#581) gets no issue: it is not a parse failure, and update_tracking
+    leaves its tracking as it was, so asking again classifies it again."""
+    for p in papers:
+        if p.get("classify_outage"):
+            print(f"[Review] AI classification API unavailable, no issue opened; ask again: {p.get('title', '')[:60]}")
+    return [p for p in papers if not p.get("classify_outage")]
+
+
 @paper_watch_lock()  # one run at a time, through its tracking write (#570)
 def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int:
     """Classify papers the maintainer names and open a review issue for each, whatever the score (#214).
@@ -314,7 +332,7 @@ def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int
             f"維護者指定送審（AI 評分 {score if score is not None else '—'}/5）",
             *evaluate_paper_gate(p, AUTO_PUBLISH_TOPICS).reasons,
         ]
-    opened = create_issues(papers, dry_run=dry_run)
+    opened = create_issues(_classified_for_review(papers), dry_run=dry_run)
     if not dry_run:
         update_tracking(papers, [], date.today().isoformat())
     USAGE.report()
@@ -343,7 +361,7 @@ def review_dois(dois: list[str], topic: str, dry_run: bool = False) -> int:
             f"會議摘要（非同儕審查全文），維護者指定送審（AI 評分 {score if score is not None else '—'}/5）",
             *evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons,
         ]
-    opened = create_issues(papers, dry_run=dry_run)
+    opened = create_issues(_classified_for_review(papers), dry_run=dry_run)
     if not dry_run:
         update_tracking(papers, [], date.today().isoformat())
     USAGE.report()
@@ -512,7 +530,10 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         seen += batch
         classified = classify_all(batch, dry_run=dry_run)
         room = add - len(published)
-        ranked = sorted(classified, key=lambda p: -(p.get("ai_score") or 0))[:room]
+        # A paper the API could not classify (#581) takes no room; it is counted and retried next run
+        unclassified = [p for p in classified if p.get("classify_outage")]
+        scored = [p for p in classified if not p.get("classify_outage")]
+        ranked = sorted(scored, key=lambda p: -(p.get("ai_score") or 0))[:room] + unclassified
         done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True)
         published += done
         earlier += sum(p.get("publish_status") == "published_earlier" for p in ranked)

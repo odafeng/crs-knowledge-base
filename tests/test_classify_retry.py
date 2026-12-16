@@ -1,0 +1,631 @@
+"""A brief outage of the classification API no longer holds a paper for good (#581).
+
+Any classification call (an agent turn or the structured-output rescue) failing with a 5xx, a 429, a timeout or a
+dropped connection leaves the paper unclassified and untracked, so the next run fetches and classifies it again. It
+shares #578's count (the reserved key in tracked-dois) and limit: after MAX_REPAIR_OUTAGES such runs the paper is held
+and tracked as a parse failure. Any other 4xx keeps its old behaviour.
+
+The unit tests need nothing outside the process. The pipeline tests run against the local database (as
+test_repair_retry.py does) and skip without GUTHUB_TEST_DATABASE_URL unless GUTHUB_REQUIRE_DB=1. The Anthropic client
+is always a fake.
+"""
+
+import os
+import re
+import threading
+from collections import Counter
+from unittest.mock import MagicMock
+
+import anthropic
+import pytest
+
+import classify
+import config
+import main
+from classify import (
+    MAX_AGENT_TURNS,
+    MAX_REPAIR_OUTAGES,
+    SUBMIT_CLASSIFICATION_TOOL,
+    classify_all,
+    classify_paper,
+    is_transient_api_error,
+)
+from config import REPAIR_RETRIES_KEY, repair_retries, tracked_papers
+from test_publish import ABSTRACT, _paper
+from test_repair_retry import (
+    Store,
+    connection_error,
+    refusal_response,
+    status_error,
+    submit_response,
+    text_response,
+    timeout_error,
+)
+
+DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
+
+# Every other 4xx, built with the class the SDK raises for it (anthropic._error_classes: 409 -> ConflictError,
+# 422 -> UnprocessableEntityError).
+PERMANENT_4XX = [
+    (400, anthropic.BadRequestError),
+    (401, anthropic.AuthenticationError),
+    (403, anthropic.PermissionDeniedError),
+    (404, anthropic.NotFoundError),
+    (409, anthropic.ConflictError),
+    (422, anthropic.UnprocessableEntityError),
+]
+PERMANENT_IDS = [str(code) for code, _ in PERMANENT_4XX]
+
+TRANSIENT = [
+    lambda: status_error(500, anthropic.InternalServerError),
+    lambda: status_error(503, anthropic.InternalServerError),
+    lambda: status_error(529),
+    lambda: status_error(429, anthropic.RateLimitError),
+    timeout_error,
+    connection_error,
+]
+TRANSIENT_IDS = ["500", "503", "529", "429", "timeout", "connection"]
+
+HELD_REASON = f"AI 分類 API 連續 {MAX_REPAIR_OUTAGES} 次執行都暫時失敗"
+
+
+def entry(num: int, **js) -> dict:
+    """A submit_classification payload for test paper `num`; passes the gate unless js overrides break it (n=51)."""
+    good = _paper(id=f"test-581-{num}", relations=[], **js)
+    return {
+        "relevance_score": 4,
+        "contextual_analysis": good["ai_analysis"],
+        "bottom_line": good["ai_bottom_line"],
+        "suggested_js": good["ai_suggested_js"],
+        "suggested_filename": f"Test_581_{num}.html",
+        "relations": [],
+        "evidence": good["ai_evidence"],
+    }
+
+
+def classified(n: int) -> MagicMock:
+    return submit_response(entry(n))
+
+
+def gate_failing(n: int) -> MagicMock:
+    """Classified, but with an entry the gate refuses (51 is not in the abstract), so it goes to the repair call."""
+    return submit_response(entry(n, n=51))
+
+
+def rescue_then(outcome) -> list:
+    """Every agent turn ends without a submission, then the structured-output rescue call gets `outcome`."""
+    return [*[text_response() for _ in range(MAX_AGENT_TURNS)], outcome]
+
+
+class Api:
+    """A fake Anthropic client for classification and repair.
+
+    A classification request (the full tool list) takes the next outcome queued for the paper whose DOI is in its first
+    message, or a gate-passing classification once that queue is empty. A repair request (submit tool only) takes the
+    next repair outcome. An outcome is an exception to raise or a response to return."""
+
+    def __init__(self, classify_outcomes: dict[str, list] | None = None, repair: list | None = None):
+        self.queued = {doi: list(v) for doi, v in (classify_outcomes or {}).items()}
+        self.repair = list(repair or [])
+        self.classify_calls: Counter[str] = Counter()
+        self.repair_calls = 0
+        self.beta = MagicMock()
+        self.beta.messages.create.side_effect = self.create
+
+    def create(self, **params):
+        if params["tools"] == [SUBMIT_CLASSIFICATION_TOOL]:
+            self.repair_calls += 1
+            outcome = self.repair.pop(0)
+        else:
+            found = re.search(r"\*\*DOI:\*\* (\S+)", params["messages"][0]["content"])
+            assert found
+            doi = found[1]
+            self.classify_calls[doi] += 1
+            queue = self.queued.get(doi) or []
+            outcome = queue.pop(0) if queue else classified(int(doi.rsplit("-", 1)[1]))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def paper(n: int) -> dict:
+    return {
+        "topic": "mCRC-MSI-H",
+        "title": f"Test trial {n}",
+        "doi": f"10.9999/test-581-{n}",
+        "pmid": f"5810000{n}",
+        "journal": "Nat Med",
+        "year": "2026",
+        "abstract": ABSTRACT,
+        "abstract_status": "full",
+        "source": "pubmed",
+        "publication_types": ["Clinical Trial, Phase II"],
+    }
+
+
+def doi(n: int) -> str:
+    return f"10.9999/test-581-{n}"
+
+
+@pytest.fixture
+def no_prompt(monkeypatch):
+    monkeypatch.setattr(classify, "build_system_prompt", lambda topic: "system")
+
+
+def use(monkeypatch, api: Api) -> Api:
+    """classify_all and publish_or_hold both talk to `api`."""
+    monkeypatch.setattr(classify, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(classify, "Anthropic", lambda **_: api)
+    monkeypatch.setattr(main, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(main, "Anthropic", lambda **_: api)
+    return api
+
+
+# --- which failures are transient ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_every_other_4xx_is_permanent(code, cls):
+    error = status_error(code, cls)
+    assert isinstance(error, anthropic.APIStatusError) and error.status_code == code
+    assert is_transient_api_error(error) is False
+    assert is_transient_api_error(status_error(code)) is False  # by status code too, whatever the class
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_each_class_is_the_sdk_s_status_error_for_its_code(code, cls):
+    """The SDK raises these classes for these codes (its status-to-class table), all APIStatusError subclasses."""
+    assert issubclass(cls, anthropic.APIStatusError)
+    assert cls.status_code == code
+
+
+# --- classify_paper --------------------------------------------------------------------------------------------------
+
+
+def assert_outage(result: dict) -> None:
+    assert result["classify_outage"] is True
+    assert result["ai_parse_failed"] is False
+    assert result["ai_score"] is None
+
+
+@pytest.mark.parametrize("make", TRANSIENT, ids=TRANSIENT_IDS)
+def test_a_transient_failure_on_the_first_turn_marks_an_outage(make, no_prompt):
+    api = Api({doi(1): [make()]})
+    assert_outage(classify_paper(api, paper(1)))  # type: ignore[arg-type]
+    assert api.classify_calls[doi(1)] == 1
+
+
+@pytest.mark.parametrize("make", TRANSIENT, ids=TRANSIENT_IDS)
+def test_a_transient_failure_on_a_later_turn_marks_an_outage(make, no_prompt):
+    api = Api({doi(1): [text_response(), text_response(), make()]})
+    assert_outage(classify_paper(api, paper(1)))  # type: ignore[arg-type]
+    assert api.classify_calls[doi(1)] == 3
+
+
+@pytest.mark.parametrize("make", TRANSIENT, ids=TRANSIENT_IDS)
+def test_t5_a_transient_failure_of_the_rescue_call_marks_an_outage(make, no_prompt):
+    """The call issue #581 points at: the structured-output rescue after the last turn."""
+    api = Api({doi(1): rescue_then(make())})
+    assert_outage(classify_paper(api, paper(1)))  # type: ignore[arg-type]
+    assert api.classify_calls[doi(1)] == MAX_AGENT_TURNS + 1
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_another_4xx_on_the_rescue_call_is_still_a_parse_failure(code, cls, no_prompt):
+    result = classify_paper(Api({doi(1): rescue_then(status_error(code, cls))}), paper(1))  # type: ignore[arg-type]
+    assert result["ai_parse_failed"] is True and "classify_outage" not in result
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_another_4xx_on_an_agent_turn_still_raises(code, cls, no_prompt):
+    """Unchanged: an error on an agent turn that is not transient still ends the run (a bad key fails every paper)."""
+    error = status_error(code, cls)
+    with pytest.raises(cls) as info:
+        classify_paper(Api({doi(1): [error]}), paper(1))  # type: ignore[arg-type]
+    assert info.value is error
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [refusal_response(), text_response(), RuntimeError("API down"), MagicMock(stop_reason="end_turn", content=[])],
+    ids=["refusal", "no-json", "other-exception", "empty"],
+)
+def test_a_permanent_rescue_failure_is_still_a_parse_failure(outcome, no_prompt):
+    result = classify_paper(Api({doi(1): rescue_then(outcome)}), paper(1))  # type: ignore[arg-type]
+    assert result["ai_parse_failed"] is True and "classify_outage" not in result
+
+
+def test_a_success_is_not_an_outage(no_prompt):
+    result = classify_paper(Api(), paper(1))  # type: ignore[arg-type]
+    assert result["ai_score"] == 4 and result["ai_parse_failed"] is False and "classify_outage" not in result
+
+
+# --- classify_all ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [[status_error(503, anthropic.InternalServerError)], [text_response(), timeout_error()]],
+    ids=["first-turn", "later-turn"],
+)
+def test_classify_all_goes_on_after_an_outage_and_returns_the_paper(outcomes, monkeypatch, no_prompt):
+    api = use(monkeypatch, Api({doi(1): outcomes}))
+    papers = [paper(1), paper(2), paper(3)]
+    result = classify_all(papers)
+    assert [p["doi"] for p in result] == [doi(2), doi(3), doi(1)]
+    assert result[2]["classify_outage"] is True and result[2]["ai_parse_failed"] is False
+    assert [p["ai_score"] for p in result[:2]] == [4, 4]
+    assert api.classify_calls == Counter({doi(1): len(outcomes), doi(2): 1, doi(3): 1})
+
+
+# --- review_requested and review_dois --------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def review(monkeypatch, no_prompt):
+    """The two maintainer review paths, with the issues and the tracked state faked."""
+    store = Store(monkeypatch, {REPAIR_RETRIES_KEY: {doi(1): 1}})
+    issues = MagicMock(side_effect=lambda papers, dry_run=False: len(papers))
+    monkeypatch.setattr(main, "create_issues", issues)
+    monkeypatch.setattr(main, "check_run_lock", lambda: None)
+    monkeypatch.setattr(main, "efetch", lambda pmids: [paper(1), paper(2)])
+    monkeypatch.setattr(main, "load_congress_paper", lambda d: paper(int(d.rsplit("-", 1)[1])))
+    return store, issues
+
+
+@pytest.mark.parametrize("path", ["review_requested", "review_dois"])
+@pytest.mark.parametrize(
+    "outcomes",
+    [[status_error(503, anthropic.InternalServerError)], rescue_then(status_error(429, anthropic.RateLimitError))],
+    ids=["turn-503", "rescue-429"],
+)
+def test_a_review_request_opens_no_issue_for_an_outage_and_leaves_its_tracking(outcomes, path, monkeypatch, review):
+    store, issues = review
+    api = use(monkeypatch, Api({doi(1): outcomes}))
+    if path == "review_requested":
+        opened = main.review_requested(["58100001", "58100002"], "mCRC-MSI-H")
+    else:
+        opened = main.review_dois([doi(1), doi(2)], "mCRC-MSI-H")
+    assert opened == 1
+    [sent] = issues.call_args.args
+    assert [p["doi"] for p in sent] == [doi(2)]  # no parse-failure issue for paper 1
+    assert doi(1) not in tracked_papers(store.dois)  # so asking again classifies it again
+    assert store.retries() == {doi(1): 1}  # its count from the scan is left as it was
+    assert store.dois[doi(2)]["score"] == 4
+    assert api.classify_calls[doi(1)] == len(outcomes)
+
+
+def test_a_review_request_still_opens_a_parse_failure_issue(monkeypatch, review):
+    """A permanent rescue failure keeps its old path: a [Review] issue, and the paper is tracked."""
+    store, issues = review
+    use(monkeypatch, Api({doi(1): rescue_then(status_error(400, anthropic.BadRequestError))}))
+    assert main.review_requested(["58100001", "58100002"], "mCRC-MSI-H") == 2
+    [sent] = issues.call_args.args
+    assert {p["doi"]: p["ai_parse_failed"] for p in sent} == {doi(1): True, doi(2): False}
+    assert doi(1) in store.dois and store.retries() == {}
+
+
+# --- the pipeline against the local database -------------------------------------------------------------------------
+
+
+class FakeRun:
+    """Everything outside the database is a fake, the Anthropic client included; classification is the real
+    classify_all talking to an Api. fetch honours the tracked state, as fetch_pubmed does."""
+
+    def __init__(self, monkeypatch, pool: list[dict], api: Api):
+        self.pool = pool
+        self.runs: list[list[dict]] = []  # what each run's classify_all returned
+        self.api = use(monkeypatch, api)
+        self.notify = MagicMock()
+        self.news = MagicMock()
+        self.lock = threading.Lock()
+        monkeypatch.setattr(main, "fetch_pubmed", self.fetch)
+        monkeypatch.setattr(main, "fetch_rss", lambda **_: [])
+        monkeypatch.setattr(main, "fetch_backfill", lambda *a, **k: self.fetch())
+        monkeypatch.setattr(main, "classify_all", self.classify)
+        monkeypatch.setattr(main, "summarize_new", MagicMock())
+        monkeypatch.setattr(main, "write_news_for_new", self.news)
+        monkeypatch.setattr(main, "revalidate_site", MagicMock())
+        monkeypatch.setattr(main, "fill_domains", MagicMock())
+        monkeypatch.setattr(main, "notify_papers", self.notify)
+        monkeypatch.setattr(classify, "build_system_prompt", lambda topic: "system")
+
+    def fetch(self, topic=None, dry_run=False, **_):
+        dois, pmids = config.tracked_ids(config.load_tracked_dois())
+        return [dict(c) for c in self.pool if not config.is_tracked(c, dois, pmids)]
+
+    def classify(self, research, dry_run=False):
+        result = classify_all(research, dry_run=dry_run)
+        self.runs.append(result)
+        return result
+
+    def status(self, d: str) -> list[str]:
+        return [p.get("publish_status", "") for run in self.runs for p in run if p["doi"] == d]
+
+    def last(self, d: str) -> dict:
+        return [p for run in self.runs for p in run if p["doi"] == d][-1]
+
+
+def db():
+    import psycopg
+
+    return psycopg.connect(DB_URL, autocommit=True)
+
+
+def papers_with(d: str) -> list[tuple]:
+    with db() as conn:
+        return conn.execute("select id from app.papers where doi = %s", (d,)).fetchall()
+
+
+def stored() -> dict:
+    return config.load_tracked_dois()
+
+
+@pytest.fixture
+def pipeline_db(tmp_path, monkeypatch):
+    """Cutover committed for real; content, tracking and events are restored afterwards (as in #578's tests)."""
+    if not DB_URL:
+        if os.environ.get("GUTHUB_REQUIRE_DB") == "1":
+            pytest.fail("GUTHUB_REQUIRE_DB=1 but GUTHUB_TEST_DATABASE_URL is not set")
+        pytest.skip("no test database")
+    import content_writer
+    import psycopg
+    from import_content import apply, build_rows
+
+    from test_content_writer import ROOT, copy_repo
+
+    with psycopg.connect(DB_URL) as connection:
+        connection.execute("update app.content_writer set writer = 'json', watermark = null")
+        connection.execute("delete from app.publish_events")
+        apply(connection, build_rows(ROOT))
+        connection.commit()
+        content_writer.cutover(connection, copy_repo(tmp_path))
+    monkeypatch.setenv("GUTHUB_CONTENT_DATABASE_URL", DB_URL)
+    yield
+    with psycopg.connect(DB_URL, autocommit=True) as connection:
+        connection.execute("update app.content_writer set writer = 'json', watermark = null")
+        connection.execute("delete from app.publish_events")
+        connection.execute("delete from app.paper_watch_state")
+        connection.execute("delete from app.papers where id like 'test-581-%'")
+        apply(connection, build_rows(ROOT))
+
+
+def summary(out: str) -> str:
+    [line] = [line for line in out.splitlines() if line.startswith("[Pipeline] ") and " published, " in line]
+    return line
+
+
+def backfill_summary(out: str) -> str:
+    [line] = [
+        line for line in out.splitlines() if line.startswith("[Backfill] mCRC-MSI-H: ") and " published, " in line
+    ]
+    return line
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [[status_error(503, anthropic.InternalServerError)], rescue_then(status_error(503, anthropic.InternalServerError))],
+    ids=["turn", "rescue"],
+)
+def test_t1_a_503_then_a_success_publishes_once(outcomes, pipeline_db, monkeypatch, capsys):
+    d = doi(1)
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: outcomes}))
+
+    main.run_pipeline()
+    assert fake.status(d) == ["repair_retry"]
+    assert fake.last(d)["ai_parse_failed"] is False
+    assert papers_with(d) == []
+    assert d not in tracked_papers(stored())
+    assert repair_retries(stored()) == {d: 1}
+    fake.notify.assert_not_called()
+    assert summary(capsys.readouterr().out) == (
+        "[Pipeline] 0 published, 0 skipped after auto-review, 0 published earlier, 1 repair retry next run,"
+        " 0 held after 3 repair outages"
+    )
+
+    main.run_pipeline()
+    assert fake.status(d) == ["repair_retry", "auto"]
+    assert papers_with(d) == [("test-581-1",)]
+    assert d in stored() and REPAIR_RETRIES_KEY not in stored()
+    assert fake.notify.call_count == 1
+    assert [p["doi"] for p in fake.notify.call_args.args[0]] == [d]
+    assert fake.news.call_count == 1
+    assert fake.api.classify_calls[d] == len(outcomes) + 1  # the failed calls, then one classification
+    assert fake.api.repair_calls == 0
+    assert summary(capsys.readouterr().out) == (
+        "[Pipeline] 1 published, 0 skipped after auto-review, 0 published earlier, 0 repair retry next run,"
+        " 0 held after 3 repair outages"
+    )
+
+    main.run_pipeline()  # tracked now: not fetched or classified again
+    assert len(fake.status(d)) == 2 and fake.api.classify_calls[d] == len(outcomes) + 1
+    assert fake.notify.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        [status_error(503, anthropic.InternalServerError), status_error(529), timeout_error()],
+        [connection_error(), status_error(500, anthropic.InternalServerError), status_error(504)],
+    ],
+    ids=["503-529-timeout", "connection-500-504"],
+)
+def test_t2_three_outages_hold_and_track_the_paper_and_the_fourth_run_leaves_it(errors, pipeline_db, monkeypatch):
+    d = doi(1)
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: list(errors)}))
+
+    for run in range(1, MAX_REPAIR_OUTAGES):
+        main.run_pipeline()
+        assert repair_retries(stored()) == {d: run}
+        assert d not in tracked_papers(stored())
+
+    main.run_pipeline()
+    assert fake.status(d) == ["repair_retry", "repair_retry", "held"]
+    held = fake.last(d)
+    assert held["ai_parse_failed"] is True  # held and tracked as a parse failure is
+    assert held["gate_reasons"][-1] == HELD_REASON
+    assert "AI 分類失敗" in held["gate_reasons"]
+    assert stored()[d]["score"] is None
+    assert REPAIR_RETRIES_KEY not in stored()
+    assert papers_with(d) == []
+
+    main.run_pipeline()
+    assert fake.api.classify_calls[d] == MAX_REPAIR_OUTAGES  # no classification call on the fourth run
+    assert len(fake.status(d)) == MAX_REPAIR_OUTAGES
+    assert fake.api.repair_calls == 0
+    fake.notify.assert_not_called()
+
+
+def test_t3_a_429_then_a_success_publishes_once(pipeline_db, monkeypatch):
+    d = doi(1)
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: [status_error(429, anthropic.RateLimitError)]}))
+
+    main.run_pipeline()
+    assert fake.status(d) == ["repair_retry"]
+    assert d not in tracked_papers(stored()) and repair_retries(stored()) == {d: 1}
+    fake.notify.assert_not_called()
+
+    main.run_pipeline()
+    assert fake.status(d) == ["repair_retry", "auto"]
+    assert papers_with(d) == [("test-581-1",)]
+    assert d in stored() and REPAIR_RETRIES_KEY not in stored()
+    assert fake.notify.call_count == 1 and fake.news.call_count == 1
+    assert fake.api.classify_calls[d] == 2
+
+
+def test_t3_three_429s_hold_the_paper(pipeline_db, monkeypatch):
+    d = doi(1)
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: [status_error(429, anthropic.RateLimitError) for _ in range(3)]}))
+    for _ in range(MAX_REPAIR_OUTAGES + 1):
+        main.run_pipeline()
+    assert fake.status(d) == ["repair_retry", "repair_retry", "held"]
+    assert fake.last(d)["gate_reasons"][-1] == HELD_REASON
+    assert stored()[d]["score"] is None and REPAIR_RETRIES_KEY not in stored()
+    assert fake.api.classify_calls[d] == MAX_REPAIR_OUTAGES
+
+
+def test_a_count_left_by_repair_outages_is_shared(pipeline_db, monkeypatch):
+    """One count per paper: two runs whose repair call failed, then one whose classification call did, hold it."""
+    d = doi(1)
+    config.save_tracked_dois({REPAIR_RETRIES_KEY: {d: MAX_REPAIR_OUTAGES - 1}})
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: [timeout_error()]}))
+    main.run_pipeline()
+    assert fake.status(d) == ["held"]
+    assert fake.last(d)["repair_outages"] == MAX_REPAIR_OUTAGES
+    assert d in stored() and REPAIR_RETRIES_KEY not in stored()
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [[status_error(503, anthropic.InternalServerError)], [text_response(), status_error(529)]],
+    ids=["first-turn", "later-turn"],
+)
+def test_an_outage_on_one_paper_leaves_the_others_processed(outcomes, pipeline_db, monkeypatch):
+    fake = FakeRun(monkeypatch, [paper(1), paper(2), paper(3)], Api({doi(1): outcomes}))
+    main.run_pipeline()
+    assert fake.status(doi(1)) == ["repair_retry"]
+    assert fake.status(doi(2)) == ["auto"] and fake.status(doi(3)) == ["auto"]
+    assert papers_with(doi(2)) == [("test-581-2",)] and papers_with(doi(3)) == [("test-581-3",)]
+    assert {doi(2), doi(3)} <= set(stored()) and repair_retries(stored()) == {doi(1): 1}
+    assert [p["doi"] for p in fake.notify.call_args.args[0]] == [doi(2), doi(3)]
+
+
+# --- T4: every other 4xx holds at once, on both paths ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_another_4xx_on_the_repair_call_holds_and_tracks_at_once(code, cls, pipeline_db, monkeypatch):
+    """#578's repair path: the gate refuses the classification, the repair call gets the 4xx."""
+    d = doi(1)
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: [gate_failing(1)]}, repair=[status_error(code, cls)]))
+    main.run_pipeline()
+    assert fake.status(d) == ["held"]
+    assert "repair_outages" not in fake.last(d)
+    assert not any("暫時失敗" in r for r in fake.last(d)["gate_reasons"])
+    assert d in stored() and REPAIR_RETRIES_KEY not in stored()
+    main.run_pipeline()
+    assert fake.api.repair_calls == 1 and fake.api.classify_calls[d] == 1
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_another_4xx_on_the_rescue_call_holds_and_tracks_at_once(code, cls, pipeline_db, monkeypatch):
+    """The classification path, unchanged: a parse failure, held and tracked on the first run, no count."""
+    d = doi(1)
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: rescue_then(status_error(code, cls))}))
+    main.run_pipeline()
+    assert fake.status(d) == ["held"]
+    assert fake.last(d)["ai_parse_failed"] is True and "classify_outage" not in fake.last(d)
+    assert not any("暫時失敗" in r for r in fake.last(d)["gate_reasons"])
+    assert d in stored() and REPAIR_RETRIES_KEY not in stored()
+    main.run_pipeline()
+    assert fake.api.classify_calls[d] == MAX_AGENT_TURNS + 1 and fake.api.repair_calls == 0
+
+
+@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
+def test_t4_another_4xx_on_an_agent_turn_still_ends_the_run_without_a_count(code, cls, pipeline_db, monkeypatch):
+    """Unchanged from before #581: the error ends the run before the tracking write, so no count is kept."""
+    d = doi(1)
+    config.save_tracked_dois({REPAIR_RETRIES_KEY: {doi(2): 1}})
+    fake = FakeRun(monkeypatch, [paper(1)], Api({d: [status_error(code, cls)]}))
+    with pytest.raises(cls):
+        main.run_pipeline()
+    assert stored() == {REPAIR_RETRIES_KEY: {doi(2): 1}}
+    assert fake.api.classify_calls[d] == 1 and fake.api.repair_calls == 0
+
+
+# --- T6: the summary lines -------------------------------------------------------------------------------------------
+
+
+def mixed_outages() -> tuple[list[dict], Api]:
+    """Paper 1: classification outage, first time. 2: classification outage, third time. 3: repair outage, first time.
+    4: repair outage, third time."""
+    config.save_tracked_dois({REPAIR_RETRIES_KEY: {doi(2): MAX_REPAIR_OUTAGES - 1, doi(4): MAX_REPAIR_OUTAGES - 1}})
+    api = Api(
+        {
+            doi(1): [status_error(503, anthropic.InternalServerError)],
+            doi(2): rescue_then(timeout_error()),
+            doi(3): [gate_failing(3)],
+            doi(4): [gate_failing(4)],
+        },
+        repair=[status_error(529), connection_error()],
+    )
+    return [paper(n) for n in (1, 2, 3, 4)], api
+
+
+def test_t6_the_run_summary_counts_classification_and_repair_outages(pipeline_db, monkeypatch, capsys):
+    pool, api = mixed_outages()
+    fake = FakeRun(monkeypatch, pool, api)
+    main.run_pipeline()
+    assert summary(capsys.readouterr().out) == (
+        "[Pipeline] 0 published, 2 skipped after auto-review, 0 published earlier, 2 repair retry next run,"
+        " 2 held after 3 repair outages"
+    )
+    assert repair_retries(stored()) == {doi(1): 1, doi(3): 1}
+    assert {doi(2), doi(4)} <= set(stored()) and not {doi(1), doi(3)} & set(tracked_papers(stored()))
+    assert fake.last(doi(2))["gate_reasons"][-1] == HELD_REASON
+
+
+def test_t6_the_backfill_summary_counts_classification_and_repair_outages(pipeline_db, monkeypatch, capsys):
+    pool, api = mixed_outages()
+    FakeRun(monkeypatch, pool, api)
+    assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 0
+    assert backfill_summary(capsys.readouterr().out) == (
+        "[Backfill] mCRC-MSI-H: 0 published, 0 published earlier, 2 repair retry next run,"
+        " 2 held after 3 repair outages, from 4 classified"
+    )
+    assert repair_retries(stored()) == {doi(1): 1, doi(3): 1}
+    assert {doi(2), doi(4)} <= set(stored()) and not {doi(1), doi(3)} & set(tracked_papers(stored()))
+
+
+def test_t6_a_backfill_outage_takes_no_room_and_is_still_counted(pipeline_db, monkeypatch, capsys):
+    """With room for one paper, the classified one publishes and the unclassified one is counted for next run."""
+    fake = FakeRun(monkeypatch, [paper(1), paper(2)], Api({doi(1): [status_error(503, anthropic.InternalServerError)]}))
+    assert main.run_backfill("mCRC-MSI-H", 1, 2020, 10) == 1
+    assert backfill_summary(capsys.readouterr().out) == (
+        "[Backfill] mCRC-MSI-H: 1 published, 0 published earlier, 1 repair retry next run,"
+        " 0 held after 3 repair outages, from 2 classified"
+    )
+    assert fake.status(doi(1)) == ["repair_retry"]
+    assert repair_retries(stored()) == {doi(1): 1}
+    assert doi(2) in stored() and doi(1) not in tracked_papers(stored())
+    fake.notify.assert_not_called()  # backfill is never announced

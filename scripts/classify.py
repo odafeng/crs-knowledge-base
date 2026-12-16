@@ -20,6 +20,7 @@ from usage import USAGE
 MAX_AGENT_TURNS = 8  # Max tool-use rounds per paper
 MAX_REPAIR_ATTEMPTS = 2  # Max self-repair passes when a score >= 3 paper fails the provenance gate (ADR-0029)
 # Runs in a row in which the repair API was briefly unavailable before the paper is held (#578)
+# The classification API's outages count toward the same limit, with the same count (#581)
 MAX_REPAIR_OUTAGES = 3
 MAX_OUTPUT_TOKENS = 16000  # Thinking is always on and counts toward max_tokens
 
@@ -194,6 +195,18 @@ def _mark_for_review(paper: dict, note: str) -> dict:
     return paper
 
 
+def _mark_unavailable(paper: dict, exc: BaseException) -> dict:
+    """The classification API was briefly unavailable (#581): no result, but not a parse failure either.
+
+    The paper is marked "classify_outage"; publish_or_hold leaves it untracked so the next run classifies it again, and
+    holds it once that has happened in MAX_REPAIR_OUTAGES runs."""
+    print(f"    [WARN] Classification API unavailable, will retry next run: {exc}", file=sys.stderr)
+    _mark_for_review(paper, "(AI classification API briefly unavailable — classified again next run)")
+    paper["ai_parse_failed"] = False
+    paper["classify_outage"] = True
+    return paper
+
+
 def _build_batch_context(paper: dict, all_candidates: list[dict]) -> str:
     """Build a summary of other papers in the same batch for cross-paper context."""
     same_topic = [
@@ -283,7 +296,12 @@ def classify_paper(client: Anthropic, paper: dict, all_candidates: list[dict] | 
     messages: list[dict] = [{"role": "user", "content": user_prompt}]
 
     for _turn in range(MAX_AGENT_TURNS):
-        response = _create_message(client, system_prompt, messages)
+        try:
+            response = _create_message(client, system_prompt, messages)
+        except Exception as exc:
+            if is_transient_api_error(exc):
+                return _mark_unavailable(paper, exc)
+            raise  # any other error: unchanged, it still ends the run
 
         # Even the fallback model declined: retrying the same request won't help.
         if response.stop_reason == "refusal":
@@ -366,6 +384,8 @@ def classify_paper(client: Anthropic, paper: dict, all_candidates: list[dict] | 
         print("    [INFO] Recovered classification via structured output")
         return _apply_submission(paper, submission)
     except Exception as exc:  # network/API/JSON errors must not crash the whole run
+        if is_transient_api_error(exc):
+            return _mark_unavailable(paper, exc)
         print(f"    [WARN] Structured-output rescue failed: {exc}", file=sys.stderr)
 
     # If we get here, the agent never called submit_classification properly.
@@ -480,7 +500,8 @@ def classify_all(candidates: list[dict], dry_run: bool = False) -> list[dict]:
     """Classify a list of candidate papers using topic-specific agents.
 
     Returns papers that pass the relevance threshold OR had parse failures
-    (parse failures go to review, not silently dropped).
+    (parse failures go to review, not silently dropped), OR were left unclassified
+    because the API was briefly unavailable (marked "classify_outage", #581).
     """
     if not candidates:
         print("[Classify] No candidates to classify.")
@@ -515,7 +536,9 @@ def classify_all(candidates: list[dict], dry_run: bool = False) -> list[dict]:
         paper = classify_paper(client, paper, all_candidates=candidates_sorted)
         classified.append(paper)
 
-        if paper.get("ai_parse_failed"):
+        if paper.get("classify_outage"):
+            print("  ⚠ Classification API unavailable — will retry next run")
+        elif paper.get("ai_parse_failed"):
             print("  ⚠ Parse failed — will create review issue")
         else:
             print(f"  Score: {paper['ai_score']}/5")
@@ -524,9 +547,12 @@ def classify_all(candidates: list[dict], dry_run: bool = False) -> list[dict]:
     high_relevance = []
     low_relevance = []
     parse_failures = []
+    outages = []  # the API was briefly unavailable (#581): returned so the run can count them and retry next run
 
     for c in classified:
-        if c.get("ai_parse_failed"):
+        if c.get("classify_outage"):
+            outages.append(c)
+        elif c.get("ai_parse_failed"):
             parse_failures.append(c)
         elif c.get("ai_score") is None:
             high_relevance.append(c)  # No API key — pass through
@@ -539,5 +565,7 @@ def classify_all(candidates: list[dict], dry_run: bool = False) -> list[dict]:
         print(f"[Classify] Filtered out {len(low_relevance)} low-relevance papers (score < {RELEVANCE_THRESHOLD})")
     if parse_failures:
         print(f"[Classify] {len(parse_failures)} papers had parse failures — sending to review")
+    if outages:
+        print(f"[Classify] {len(outages)} papers not classified, API briefly unavailable — retrying next run")
 
-    return high_relevance + parse_failures
+    return high_relevance + parse_failures + outages
