@@ -431,12 +431,12 @@ class RepairUnavailableError(Exception):
 
 
 def is_transient_api_error(exc: BaseException) -> bool:
-    """A 5xx (529 overloaded included), a timeout or a dropped connection: worth another run (#578).
+    """A 5xx (529 overloaded included), a 429 rate limit, a timeout or a dropped connection: worth another run (#578).
 
-    Anything else (4xx including 429, or an error outside the API) is permanent for this paper."""
+    Anything else (any other 4xx, or an error outside the API) is permanent for this paper."""
     if isinstance(exc, anthropic.APITimeoutError | anthropic.APIConnectionError):
         return True
-    return isinstance(exc, anthropic.APIStatusError) and exc.status_code >= 500
+    return isinstance(exc, anthropic.APIStatusError) and (exc.status_code >= 500 or exc.status_code == 429)
 
 
 def repair_paper(client: Anthropic, paper: dict, reasons: list[str]) -> bool:

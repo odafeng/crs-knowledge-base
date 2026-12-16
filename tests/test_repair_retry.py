@@ -1,7 +1,7 @@
 """A brief outage of the repair API no longer holds a paper for good (#578).
 
-The repair call failing with a 5xx, a timeout or a dropped connection leaves the paper untracked, so the next run
-fetches, classifies and repairs it again; after MAX_REPAIR_OUTAGES such runs it is held, as before. The count lives
+The repair call failing with a 5xx, a 429, a timeout or a dropped connection leaves the paper untracked, so the next
+run fetches, classifies and repairs it again; after MAX_REPAIR_OUTAGES such runs it is held, as before. The count lives
 under a reserved key in tracked-dois and is written with the tracked papers, after the run-lock check.
 
 The unit tests need nothing outside the process. The pipeline tests run against the local database (as
@@ -108,7 +108,8 @@ class RepairApi:
         (lambda: status_error(403, anthropic.PermissionDeniedError), False),
         (lambda: status_error(404, anthropic.NotFoundError), False),
         (lambda: status_error(408, anthropic.APIStatusError), False),
-        (lambda: status_error(429, anthropic.RateLimitError), False),
+        (lambda: status_error(429, anthropic.RateLimitError), True),  # rate limited
+        (lambda: status_error(429, anthropic.APIStatusError), True),
         (lambda: status_error(499, anthropic.APIStatusError), False),
         (lambda: RuntimeError("timeout"), False),
         (lambda: ValueError("bad json"), False),
@@ -129,6 +130,7 @@ class RepairApi:
         "403",
         "404",
         "408",
+        "429-rate-limit",
         "429",
         "499",
         "runtime-error",
@@ -137,7 +139,7 @@ class RepairApi:
         "key-error",
     ],
 )
-def test_only_5xx_timeouts_and_dropped_connections_are_transient(make, transient):
+def test_only_5xx_429_timeouts_and_dropped_connections_are_transient(make, transient):
     assert is_transient_api_error(make()) is transient
 
 
@@ -151,8 +153,14 @@ def no_prompt(monkeypatch):
 
 @pytest.mark.parametrize(
     "error",
-    [status_error(503, anthropic.InternalServerError), status_error(529), timeout_error(), connection_error()],
-    ids=["503", "529", "timeout", "connection"],
+    [
+        status_error(503, anthropic.InternalServerError),
+        status_error(529),
+        status_error(429, anthropic.RateLimitError),
+        timeout_error(),
+        connection_error(),
+    ],
+    ids=["503", "529", "429", "timeout", "connection"],
 )
 def test_repair_paper_raises_on_a_transient_failure(error, no_prompt):
     api = RepairApi([error])
@@ -167,12 +175,11 @@ def test_repair_paper_raises_on_a_transient_failure(error, no_prompt):
     [
         [status_error(400, anthropic.BadRequestError)],
         [status_error(401, anthropic.AuthenticationError)],
-        [status_error(429, anthropic.RateLimitError)],
         [RuntimeError("timeout")],
         [refusal_response()],
         [text_response(), text_response()],  # no submission, even after the nudge
     ],
-    ids=["400", "401", "429", "other-exception", "refusal", "no-submission"],
+    ids=["400", "401", "other-exception", "refusal", "no-submission"],
 )
 def test_repair_paper_returns_false_on_a_permanent_failure(outcomes, no_prompt):
     assert repair_paper(RepairApi(outcomes), _paper(n=51), ["n"]) is False  # type: ignore[arg-type]
@@ -264,8 +271,9 @@ def test_offline_a_transient_failure_retries_next_run_and_a_success_clears_the_c
     [
         [status_error(503, anthropic.InternalServerError), status_error(529), timeout_error()],
         [connection_error(), status_error(500, anthropic.InternalServerError), status_error(504)],
+        [status_error(429, anthropic.RateLimitError) for _ in range(3)],
     ],
-    ids=["503-529-timeout", "connection-500-504"],
+    ids=["503-529-timeout", "connection-500-504", "429-429-429"],
 )
 def test_offline_the_third_outage_holds_and_tracks_the_paper(errors, monkeypatch, offline):
     store = Store(monkeypatch)
@@ -290,12 +298,11 @@ def test_offline_the_third_outage_holds_and_tracks_the_paper(errors, monkeypatch
     "outcomes",
     [
         [status_error(400, anthropic.BadRequestError)],
-        [status_error(429, anthropic.RateLimitError)],
         [refusal_response()],
         [text_response(), text_response()],
         [RuntimeError("parse")],
     ],
-    ids=["400", "429", "refusal", "no-submission", "other-exception"],
+    ids=["400", "refusal", "no-submission", "other-exception"],
 )
 def test_offline_a_permanent_failure_holds_at_once_without_a_count(outcomes, monkeypatch, offline):
     """T3: unchanged from before #578, and a count left by earlier outages is cleared."""
@@ -651,10 +658,54 @@ def test_t2_three_outages_hold_the_paper_and_the_fourth_run_leaves_it(pipeline_d
     assert fake.notify.call_count == 1  # paper 2 only
 
 
+def test_t1_a_429_then_a_success_publishes_once(pipeline_db, monkeypatch):
+    """A rate limit is transient too: retried next run, like a 5xx."""
+    doi = "10.9999/test-578-1"
+    fake = FakeRun(monkeypatch, [candidate(1)], [status_error(429, anthropic.RateLimitError), repaired])
+
+    main.run_pipeline()
+    assert fake.status(doi) == ["repair_retry"]
+    assert papers_with(doi) == []
+    assert doi not in tracked_papers(stored())
+    assert repair_retries(stored()) == {doi: 1}
+    fake.notify.assert_not_called()
+
+    main.run_pipeline()
+    assert fake.status(doi) == ["repair_retry", "auto"]
+    assert papers_with(doi) == [("test-578-1",)]
+    assert doi in stored() and REPAIR_RETRIES_KEY not in stored()
+    assert fake.notify.call_count == 1
+    assert [p["doi"] for p in fake.notify.call_args.args[0]] == [doi]
+    assert fake.news.call_count == 1
+    assert fake.api.calls == 2
+
+
+def test_t2_three_429s_hold_the_paper_and_the_fourth_run_leaves_it(pipeline_db, monkeypatch):
+    doi = "10.9999/test-578-1"
+    fake = FakeRun(monkeypatch, [candidate(1)], [status_error(429, anthropic.RateLimitError) for _ in range(3)])
+
+    for run in range(1, MAX_REPAIR_OUTAGES):
+        main.run_pipeline()
+        assert repair_retries(stored()) == {doi: run}
+        assert doi not in tracked_papers(stored())
+
+    main.run_pipeline()
+    assert fake.status(doi) == ["repair_retry", "repair_retry", "held"]
+    assert fake.classified[-1]["gate_reasons"][-1] == "自動修正 API 連續 3 次執行都暫時失敗"
+    assert stored()[doi]["score"] == 4
+    assert REPAIR_RETRIES_KEY not in stored()
+    assert papers_with(doi) == []
+
+    main.run_pipeline()
+    assert fake.api.calls == 3  # no repair call on the fourth run
+    assert len(fake.status(doi)) == 3
+    fake.notify.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "outcome",
-    [status_error(400, anthropic.BadRequestError), status_error(429, anthropic.RateLimitError), refusal_response()],
-    ids=["400", "429", "refusal"],
+    [status_error(400, anthropic.BadRequestError), refusal_response()],
+    ids=["400", "refusal"],
 )
 def test_t3_a_permanent_failure_holds_on_the_first_run(outcome, pipeline_db, monkeypatch):
     doi = "10.9999/test-578-1"
