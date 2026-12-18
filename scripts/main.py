@@ -31,7 +31,14 @@ from config import (
     tracking_key,
 )
 from congress_abstracts import CongressAbstractError, load_congress_paper
-from content_store import DATABASE_ENV, check_run_lock, content_session, paper_watch_key, paper_watch_lock
+from content_store import (
+    DATABASE_ENV,
+    check_run_lock,
+    content_session,
+    paper_watch_key,
+    paper_watch_lock,
+    require_writer_ready,
+)
 from create_issues import create_issues
 from digest import accepted_digests, finish, picked
 from fetch_pubmed import efetch, fetch_backfill, fetch_pubmed, resolve_dois
@@ -135,6 +142,7 @@ def publish_or_hold(
     untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs. A paper whose
     classification API call failed that way (#581, "classify_outage") goes the same way, with the same count."""
     published, held = [], []
+    writer_ready = False  # checked once, right before the run's first publish (#579)
     client: Anthropic | None = None
     retries: dict[str, int] | None = None  # read from the tracked state on the first outage
     for paper in classified:
@@ -146,6 +154,11 @@ def publish_or_hold(
         for attempt in range(0 if unclassified else max_repairs + 1):
             reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
             if not reasons and not dry_run:
+                if not writer_ready:
+                    # A writer in the wrong mode fails the run here, before anything is published or tracked, instead
+                    # of failing every paper with a PublishError that holds it for good (#579).
+                    require_writer_ready()
+                    writer_ready = True
                 try:
                     target = paper.get("doi") or f"pmid:{paper.get('pmid')}"
                     with content_session("publish_paper", target, key=paper_watch_key(target)) as session:
@@ -235,6 +248,7 @@ def publish_or_hold_commentary(
         gate = evaluate_commentary_gate(proposal, paper.get("abstract", ""))
         (auto if gate.passed else held).append(proposal)
     if auto and not dry_run:
+        require_writer_ready()  # as for papers (#579): fail the run, do not send the commentary to review
         try:
             items = [(p.target_id, p.to_entry(today)) for p in auto]
             with content_session("publish_commentary", ",".join(sorted({t for t, _ in items}))) as session:

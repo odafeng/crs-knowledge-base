@@ -206,6 +206,31 @@ def _connect(url: str | None) -> Any:
         raise RuntimeError(f"content database: cannot connect on {where} ({type(exc).__name__})") from None
 
 
+class WriterNotReadyError(RuntimeError):
+    """Publishes cannot go through in this run: the writer is not postgres (#579). A setting, not the paper's fault."""
+
+
+def require_writer_ready() -> None:
+    """Fail the whole run before its first publish when no publish could go through (#579).
+
+    Each publish checks the writer again inside its own transaction; this check is only there so that a writer left
+    in the wrong mode (during a cutover, say) fails the run once, before anything is published, held or tracked,
+    instead of failing every paper with a PublishError that holds it for good."""
+    url = os.environ.get(DATABASE_ENV)
+    if not url:
+        if not json_writer_active():
+            raise WriterNotReadyError(f"內容已改由資料庫寫入（data/WRITER），JSON writer 已凍結；請設定 {DATABASE_ENV}")
+        return
+    connection = _connect(url)
+    try:
+        row = connection.execute("select writer from app.content_writer").fetchone()
+    finally:
+        connection.close()
+    writer = row[0] if row else None
+    if writer != "postgres":
+        raise WriterNotReadyError(f"content writer is {writer!r}, not 'postgres': run stopped before publishing")
+
+
 def _database_session(conn: Any, url: str | None, action: Action, key: str) -> Generator[Session]:
 
     importer = _importer()
