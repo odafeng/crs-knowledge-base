@@ -90,8 +90,11 @@ def accepted_digests() -> list[dict] | None:
     return sorted(issues, key=lambda i: i["number"])
 
 
-def finish(number: int, sent: int, opened: int) -> None:
-    """Report the outcome on the digest and close it; with nothing ticked, ask again and drop the label."""
+def finish(number: int, sent: int, opened: int, outages: int = 0) -> None:
+    """Report the outcome on the digest and close it; with nothing ticked, ask again and drop the label.
+
+    `outages` is how many picks got no issue because the classification API was briefly unavailable (#581); the
+    comment asks for those to be sent again with --review, since the closed digest is not read again."""
     n = str(number)
     if not sent:
         run_gh(
@@ -102,5 +105,7 @@ def finish(number: int, sent: int, opened: int) -> None:
     report = f"已重新分類勾選的 {sent} 篇，開出 {opened} 張審核 issue（label `new-paper`）。"
     if opened < sent:
         report += f"其中 {sent - opened} 篇的 issue 沒開成，請看 paper-watch job 的 log。"
+    if outages:
+        report += f"{outages} 篇因 API 暫時失敗未開 issue，請重跑 --review。"
     run_gh(["issue", "comment", n, "--body", report])
     run_gh(["issue", "close", n, "--reason", "completed"])

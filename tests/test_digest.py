@@ -79,3 +79,28 @@ def test_finish_closes_the_digest_or_asks_again():
     calls = [c.args[0] for c in gh.call_args_list]
     assert calls[-1] == ["issue", "edit", "7", "--remove-label", "accepted"]
     assert not any(c[:2] == ["issue", "close"] for c in calls)
+
+
+RESUBMIT = "篇因 API 暫時失敗未開 issue，請重跑 --review"
+
+
+def test_finish_asks_for_the_outage_skips_to_be_sent_again_and_still_closes():
+    """#581: picks the classification API could not reach get no issue, and the closed digest is not read again."""
+    with patch("digest.run_gh") as gh:
+        digest.finish(7, 5, 2, 2)
+    calls = [c.args[0] for c in gh.call_args_list]
+    assert calls[-1] == ["issue", "close", "7", "--reason", "completed"]
+    body = calls[0][calls[0].index("--body") + 1]
+    assert "開出 2 張審核 issue" in body
+    assert "其中 3 篇的 issue 沒開成，請看 paper-watch job 的 log。" in body
+    assert f"2 {RESUBMIT}" in body
+    assert body.count(RESUBMIT) == 1
+
+
+def test_finish_without_an_outage_says_nothing_about_resubmitting():
+    for args in ((7, 2, 2), (7, 2, 2, 0), (7, 3, 2, 0)):
+        with patch("digest.run_gh") as gh:
+            digest.finish(*args)
+        calls = [c.args[0] for c in gh.call_args_list]
+        assert calls[-1] == ["issue", "close", "7", "--reason", "completed"]
+        assert RESUBMIT not in calls[0][calls[0].index("--body") + 1]

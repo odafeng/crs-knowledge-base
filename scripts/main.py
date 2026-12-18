@@ -132,7 +132,8 @@ def publish_or_hold(
     the run still records it as tracked.
 
     Neither is a paper whose repair API call failed for a transient reason (#578): it is marked "repair_retry", left
-    untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs."""
+    untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs. A paper whose
+    classification API call failed that way (#581, "classify_outage") goes the same way, with the same count."""
     published, held = [], []
     client: Anthropic | None = None
     retries: dict[str, int] | None = None  # read from the tracked state on the first outage
@@ -140,8 +141,9 @@ def publish_or_hold(
         reasons: list[str] = []
         ok = False
         earlier: str | None = None
-        outage = False
-        for attempt in range(max_repairs + 1):
+        unclassified = bool(paper.get("classify_outage"))  # nothing to gate or repair (#581)
+        outage = unclassified
+        for attempt in range(0 if unclassified else max_repairs + 1):
             reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
             if not reasons and not dry_run:
                 try:
@@ -196,10 +198,15 @@ def publish_or_hold(
             published.append(paper)
         elif outage and paper["repair_outages"] < MAX_REPAIR_OUTAGES:
             title = paper.get("title", "")[:60]
-            print(f"  [Repair] Retry next run ({paper['repair_outages']}/{MAX_REPAIR_OUTAGES}): {title}")
+            step = "Classify" if unclassified else "Repair"
+            print(f"  [{step}] Retry next run ({paper['repair_outages']}/{MAX_REPAIR_OUTAGES}): {title}")
             paper["publish_status"] = "repair_retry"
         else:
-            if outage:
+            if unclassified:  # held and tracked as a parse failure is (#581)
+                paper["ai_parse_failed"] = True
+                reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
+                reasons.append(f"AI 分類 API 連續 {MAX_REPAIR_OUTAGES} 次執行都暫時失敗")
+            elif outage:
                 reasons = [*reasons, f"自動修正 API 連續 {MAX_REPAIR_OUTAGES} 次執行都暫時失敗"]
             paper["gate_reasons"] = reasons
             paper["publish_status"] = "held"
@@ -208,12 +215,12 @@ def publish_or_hold(
 
 
 def _repair_retry_count(papers: list[dict]) -> int:
-    """Papers left untracked this run because the repair API was briefly unavailable (#578)."""
+    """Papers left untracked this run because the repair (#578) or classification (#581) API was briefly unavailable."""
     return sum(p.get("publish_status") == "repair_retry" for p in papers)
 
 
 def _repair_gave_up_count(held: list[dict]) -> int:
-    """Held papers whose repair API was briefly unavailable in MAX_REPAIR_OUTAGES runs (#578)."""
+    """Held papers whose repair (#578) or classification (#581) API was briefly unavailable in MAX_REPAIR_OUTAGES runs."""
     return sum(p.get("repair_outages", 0) >= MAX_REPAIR_OUTAGES for p in held)
 
 
@@ -250,7 +257,7 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     search window. Unclassified papers (no API key) are not recorded.
 
     A paper whose repair API was briefly unavailable (#578) is not recorded either; its outage count is saved in the
-    same write instead, and cleared once the paper is recorded.
+    same write instead, and cleared once the paper is recorded. So is one whose classification API was (#581).
     """
     tracked_dois = load_tracked_dois()
     tracked_abstracts = load_tracked_abstracts()
@@ -291,6 +298,26 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     print("\n[Pipeline] Updated tracking files.")
 
 
+# Every paper _classified_for_review has left without an issue in this process (#581). review_picks counts what one
+# digest adds to it, so review_requested keeps its signature and return value.
+_REVIEW_OUTAGES: list[dict] = []
+
+
+def _classified_for_review(papers: list[dict], flag: str) -> list[dict]:
+    """The papers a maintainer's review request can open an issue for.
+
+    One the classification API could not reach (#581) gets no issue: it is not a parse failure, and update_tracking
+    leaves its tracking as it was, so asking again classifies it again. How many were skipped is printed when any
+    were, with the flag (`--review` or `--review-doi`) that sends them again."""
+    skipped = [p for p in papers if p.get("classify_outage")]
+    _REVIEW_OUTAGES.extend(skipped)
+    for p in skipped:
+        print(f"[Review] AI classification API unavailable, no issue opened; ask again: {p.get('title', '')[:60]}")
+    if skipped:
+        print(f"[Review] skipped (transient API failure), resubmit with {flag}: {len(skipped)}")
+    return [p for p in papers if not p.get("classify_outage")]
+
+
 @paper_watch_lock()  # one run at a time, through its tracking write (#570)
 def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int:
     """Classify papers the maintainer names and open a review issue for each, whatever the score (#214).
@@ -314,7 +341,7 @@ def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int
             f"維護者指定送審（AI 評分 {score if score is not None else '—'}/5）",
             *evaluate_paper_gate(p, AUTO_PUBLISH_TOPICS).reasons,
         ]
-    opened = create_issues(papers, dry_run=dry_run)
+    opened = create_issues(_classified_for_review(papers, "--review"), dry_run=dry_run)
     if not dry_run:
         update_tracking(papers, [], date.today().isoformat())
     USAGE.report()
@@ -343,17 +370,19 @@ def review_dois(dois: list[str], topic: str, dry_run: bool = False) -> int:
             f"會議摘要（非同儕審查全文），維護者指定送審（AI 評分 {score if score is not None else '—'}/5）",
             *evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons,
         ]
-    opened = create_issues(papers, dry_run=dry_run)
+    opened = create_issues(_classified_for_review(papers, "--review-doi"), dry_run=dry_run)
     if not dry_run:
         update_tracking(papers, [], date.today().isoformat())
     USAGE.report()
     return opened
 
 
-def review_picks(dry_run: bool = False) -> bool:
+def review_picks(dry_run: bool = False, outages: list[dict] | None = None) -> bool:
     """Send the papers ticked on accepted digest issues to review (#218). Returns False if anything failed.
 
-    A digest that fails keeps its label, so the next run tries it again.
+    A digest that fails keeps its label, so the next run tries it again. Picks of a finished digest that the
+    classification API could not reach (#581) are counted in its closing comment and added to `outages`, for the
+    run summary; a failed digest's are not, since the next run sends them again.
     """
     digests = accepted_digests()
     if digests is None:
@@ -364,19 +393,29 @@ def review_picks(dry_run: bool = False) -> bool:
         picks = picked(issue["body"] or "")
         sent = sum(len(pmids) for pmids in picks.values())
         print(f"[Digest] #{issue['number']}: {sent} paper(s) ticked")
+        start = len(_REVIEW_OUTAGES)
         try:
             opened = sum(review_requested(pmids, topic, dry_run=dry_run) for topic, pmids in picks.items())
         except Exception as e:  # one digest's failure should not stop the scan or the other digests
             print(f"[Digest] #{issue['number']} failed, will retry next run: {e}", file=sys.stderr)
             ok = False
             continue
+        skipped = _REVIEW_OUTAGES[start:]
+        if outages is not None:
+            outages.extend(skipped)
         if not dry_run:
-            finish(issue["number"], sent, opened)
+            finish(issue["number"], sent, opened, len(skipped))
     return ok
 
 
+def _print_review_outages(count: int) -> None:
+    """Digest picks the classification API could not reach this run (#581), printed with every way the run ends."""
+    if count:
+        print(f"[Pipeline] {count} skipped (transient API failure), no issue opened, rerun --review")
+
+
 @paper_watch_lock()  # one run at a time, from reading the tracked state to writing it (#570)
-def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, reldate=None):
+def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, reldate=None, review_outages=0):
     """Run the full paper-watch pipeline.
 
     Sources: PubMed (primary) + RSS feeds (supplementary).
@@ -384,12 +423,14 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
 
     bootstrap: if True, use a 730-day PubMed window to seed a new topic.
     reldate: a one-off wider PubMed window in days, to catch papers an earlier query missed.
+    review_outages: digest picks review_picks left without an issue before this scan, reported with the summary.
     """
     # In daily mode (conference cron), check if we're in conference season
     if daily_mode:
         in_season, conf_name = is_conference_season()
         if not in_season:
             print("[Pipeline] Not in conference season. Skipping daily scan.")
+            _print_review_outages(review_outages)
             return False
         print(f"[Pipeline] Conference season active: {conf_name}")
 
@@ -429,6 +470,7 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
 
     if not candidates:
         print("[Pipeline] No new papers found. Done.")
+        _print_review_outages(review_outages)
         return journal_outage
 
     today_str = date.today().isoformat()
@@ -459,9 +501,10 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
         earlier = sum(p.get("publish_status") == "published_earlier" for p in classified)
         print(
             f"\n[Pipeline] {len(published)} published, {len(held)} skipped after auto-review,"
-            f" {earlier} published earlier, {_repair_retry_count(classified)} repair retry next run,"
-            f" {_repair_gave_up_count(held)} held after {MAX_REPAIR_OUTAGES} repair outages"
+            f" {earlier} published earlier, {_repair_retry_count(classified)} transient API failure, retry next run,"
+            f" {_repair_gave_up_count(held)} held after {MAX_REPAIR_OUTAGES} transient API failures"
         )
+        _print_review_outages(review_outages)
         for skipped in held:
             reasons = "; ".join(skipped.get("gate_reasons") or [])
             print(f"  [Skip] {skipped.get('title', '')[:80]} — {reasons}")
@@ -476,6 +519,7 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
             notify_papers(published, dry_run=dry_run)
     else:
         print("[Pipeline] No high-relevance papers.")
+        _print_review_outages(review_outages)
 
     if not dry_run:
         update_tracking(research, triaged, today_str)
@@ -512,7 +556,10 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         seen += batch
         classified = classify_all(batch, dry_run=dry_run)
         room = add - len(published)
-        ranked = sorted(classified, key=lambda p: -(p.get("ai_score") or 0))[:room]
+        # A paper the API could not classify (#581) takes no room; it is counted and retried next run
+        unclassified = [p for p in classified if p.get("classify_outage")]
+        scored = [p for p in classified if not p.get("classify_outage")]
+        ranked = sorted(scored, key=lambda p: -(p.get("ai_score") or 0))[:room] + unclassified
         done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True)
         published += done
         earlier += sum(p.get("publish_status") == "published_earlier" for p in ranked)
@@ -521,8 +568,9 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
         for skipped in held:
             print(f"  [Skip] {skipped.get('title', '')[:80]} — {'; '.join(skipped.get('gate_reasons') or [])}")
     print(
-        f"[Backfill] {topic}: {len(published)} published, {earlier} published earlier, {retry} repair retry next run,"
-        f" {gave_up} held after {MAX_REPAIR_OUTAGES} repair outages, from {len(seen)} classified"
+        f"[Backfill] {topic}: {len(published)} published, {earlier} published earlier,"
+        f" {retry} transient API failure, retry next run,"
+        f" {gave_up} held after {MAX_REPAIR_OUTAGES} transient API failures, from {len(seen)} classified"
     )
     if not dry_run:
         if published:
@@ -645,13 +693,15 @@ Examples:
         return
 
     # Before the scan, which returns early outside conference season on --daily days
-    picks_ok = review_picks(dry_run=args.dry_run)
+    review_outages: list[dict] = []
+    picks_ok = review_picks(dry_run=args.dry_run, outages=review_outages)
     journal_outage = run_pipeline(
         topic=args.topic,
         dry_run=args.dry_run,
         daily_mode=args.daily,
         bootstrap=args.bootstrap,
         reldate=args.reldate,
+        review_outages=len(review_outages),
     )
 
     # Fail loudly if every journal feed errored — never silently green again.
