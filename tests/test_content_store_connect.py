@@ -60,9 +60,14 @@ def test_the_port_in_the_string_wins_over_pgport(monkeypatch):
     assert database_ports("postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb") == [6543]
 
 
-def test_pgport_fills_only_the_hosts_without_a_port(monkeypatch):
+def test_an_empty_entry_in_the_string_s_own_list_is_5432_not_pgport(monkeypatch):
+    """libpq reads PGPORT only when the string gives no port at all (checked with psql: host=a,b port=1, with
+    PGPORT=6543 tries port 1 and then 5432)."""
     monkeypatch.setenv("PGPORT", "6543")
-    assert database_ports("postgresql://fakeuser@fake-host.example,fake-host.example:5432/fakedb") == [6543, 5432]
+    assert database_ports("postgresql://fakeuser@fake-host.example,fake-host.example:5432/fakedb") == [5432, 5432]
+    assert database_ports("host=fake-host.example,fake-host.example port=5432, user=fakeuser") == [5432, 5432]
+    monkeypatch.setenv("PGPORT", "bad")
+    assert database_ports("host=fake-host.example,fake-host.example port=5432, user=fakeuser") == [5432, 5432]
 
 
 def test_without_pgport_or_a_port_it_is_5432(monkeypatch):
@@ -86,18 +91,8 @@ def test_a_pgport_that_is_not_a_number_fails_without_quoting_it(value, monkeypat
 def test_a_pgport_list_gives_one_port_per_host(monkeypatch):
     monkeypatch.setenv("PGPORT", "5432,6543")
     assert database_ports("host=fake-host.example,fake-host.example user=fakeuser") == [5432, 6543]
-    assert database_ports("postgresql://fakeuser@fake-host.example,fake-host.example/fakedb") == [5432, 6543]
-
-
-def test_a_pgport_list_fills_the_hosts_without_a_port(monkeypatch):
-    monkeypatch.setenv("PGPORT", "5433,6543")
-    assert database_ports("host=fake-host.example,fake-host.example port=5432, user=fakeuser") == [5432, 6543]
-
-
-def test_a_pgport_list_that_does_not_match_the_hosts_fails(monkeypatch):
-    monkeypatch.setenv("PGPORT", "5432,6543,5433")
-    with pytest.raises(ValueError, match=r"^PGPORT does not give one port per host$"):
-        database_ports("host=fake-host.example,fake-host.example port=5432, user=fakeuser")
+    # A multi-host URI without ports already carries the port list "," (checked with psql): 5432 each, no PGPORT.
+    assert database_ports("postgresql://fakeuser@fake-host.example,fake-host.example/fakedb") == [5432, 5432]
 
 
 @pytest.mark.parametrize("value", ["65x43", "fakepass", ""])
