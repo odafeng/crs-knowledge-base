@@ -1684,3 +1684,57 @@ def test_the_newsroom_hook_does_not_title_an_event_revised_during_the_call() -> 
         assert write_display_title(conn, revised_during_the_call, event_id, _draft(), "") == (False, 0.001)
         stored = conn.execute("select display_title from app.news_events where id = %s", (event_id,))
         assert stored.fetchone() == (None,)
+
+
+# --- #458: an Arabic number before 千, 百 or 十 with no 萬 or 億 ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [
+        ("2千人", "2000人"),
+        ("3百人", "300人"),
+        ("5千3百人", "5300人"),
+        ("2千3百5十人", "2350人"),
+        ("3十位", "30位"),
+        ("2 千人", "2000人"),
+        ("1萬2千", "12000"),  # still read as one quantity with 萬 (PR #450)
+    ],
+)
+def test_458_a_digit_before_qian_bai_shi_is_read_by_value(written: str, value: str) -> None:
+    unread: list[str] = []
+    assert display_title._arabic(written, unread) == value
+    assert unread == []
+
+
+@pytest.mark.parametrize("written", ["2千3", "2.5千", "12千", "2千萬", "3百5", "2百3千"])
+def test_458_a_form_that_would_be_a_guess_is_not_read(written: str) -> None:
+    unread: list[str] = []
+    assert display_title._arabic(f"共{written}人", unread) == "共#人"
+    assert unread == [written]
+
+
+@pytest.mark.parametrize(
+    ("title", "sources"),
+    [
+        ("肝轉移3百人：轉化手術", "共 300 人"),
+        ("肝轉移300人：轉化手術", "共3百人"),
+        ("肝轉移5千3百人：轉化手術", "共 5300 人"),
+    ],
+)
+def test_458_the_value_matches_either_way(title: str, sources: str) -> None:
+    assert problems(title, sources) == []
+
+
+def test_458_two_thousand_is_no_longer_read_as_21000() -> None:
+    """2000 is refused as a count that looks like a year, as "2000人" and "兩千人" already are; it is not 21000."""
+    assert problems("肝轉移2千人：轉化手術", "共 2000 人") == ["contains a year"]
+    assert "21000" not in display_title._arabic("2千人")
+    assert problems("肝轉移3百人：轉化手術", "共 3100 人") == ["numbers not in the source: 300"]
+
+
+@pytest.mark.parametrize(
+    ("title", "unread"), [("肝轉移2千3人：轉化手術", "2千3"), ("肝轉移2.5千人：轉化手術", "2.5千")]
+)
+def test_458_an_unread_form_is_refused_whatever_the_source_says(title: str, unread: str) -> None:
+    assert problems(title, "共 2300 人，2500 人") == [f"numbers not in the source: {unread}"]
