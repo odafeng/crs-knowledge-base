@@ -13,7 +13,11 @@ import {
 } from "@/lib/feedback";
 import styles from "./feedback.module.css";
 
-export function FeedbackForm() {
+export const FEEDBACK_NOTE =
+  "發現錯誤、想看哪些主題，或對網站有任何建議，都歡迎告訴我們。不用登入。";
+
+/** `note` replaces the opening line, as the in-page error report does (#396). */
+export function FeedbackForm({ note = FEEDBACK_NOTE }: { note?: string } = {}) {
   const page = usePathname() ?? "/";
   const [message, setMessage] = useState("");
   const [email, setEmail] = useState("");
@@ -47,7 +51,7 @@ export function FeedbackForm() {
       aria-describedby="feedback-note"
     >
       <p id="feedback-note" className="note">
-        發現錯誤、想看哪些主題，或對網站有任何建議，都歡迎告訴我們。不用登入。
+        {note}
       </p>
       <label htmlFor="feedback-message">你的意見</label>
       <textarea

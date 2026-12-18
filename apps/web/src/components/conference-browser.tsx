@@ -18,6 +18,7 @@ import {
   type Conference,
   type Field,
 } from "@/lib/conferences";
+import { safeExternalUrl } from "@/lib/safe-href";
 import { useTaipeiToday } from "@/lib/use-taipei-today";
 
 const LANES = Object.keys(FIELDS) as Field[];
@@ -144,6 +145,7 @@ export function ConferenceBrowser({
           <ol className="conf-cards">
             {list.map((c) => {
               const calendar = googleCalendarUrl(c);
+              const site = safeExternalUrl(c.url); // official sites only as plain https links (#432)
               const live = ongoing(c, today);
               return (
                 <li
@@ -163,9 +165,17 @@ export function ConferenceBrowser({
                   <div className="conf-card__body">
                     <p className="conf-card__field">{FIELDS[c.field]}</p>
                     <h3 className="conf-card__name">
-                      <a href={c.url} target="_blank" rel="noopener">
-                        {c.name}
-                      </a>
+                      {site ? (
+                        <a
+                          href={site}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {c.name}
+                        </a>
+                      ) : (
+                        c.name
+                      )}
                     </h3>
                     <p className="conf-card__society">{c.society}</p>
                     <p className="conf-card__place">
@@ -180,11 +190,21 @@ export function ConferenceBrowser({
                       {countdown(c, today)}
                     </p>
                     <p className="conf-card__actions">
-                      <a href={c.url} target="_blank" rel="noopener">
-                        官網
-                      </a>
+                      {site && (
+                        <a
+                          href={site}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          官網
+                        </a>
+                      )}
                       {calendar && (
-                        <a href={calendar} target="_blank" rel="noopener">
+                        <a
+                          href={calendar}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
                           加入 Google 日曆
                         </a>
                       )}

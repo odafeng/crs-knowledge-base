@@ -790,3 +790,24 @@
   font-size: var(--text-sm);
   line-height: 1.7;
 }
+
+/* "回報這頁的錯誤" under a paper, news or event page (Q1 #396): collapsed until the reader opens it. */
+.page-error-report {
+  max-width: var(--measure);
+  margin-block-start: var(--space-8);
+  padding-block-start: var(--space-4);
+  border-block-start: 1px solid var(--line);
+}
+.page-error-report > summary {
+  cursor: pointer;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.page-error-report[open] > summary {
+  margin-block-end: var(--space-4);
+}
+@media print {
+  .page-error-report {
+    display: none;
+  }
+}

@@ -5,6 +5,7 @@ import { DataFigure } from "@/components/news-figure";
 import { GlanceFinding, PaperGlance } from "@/components/paper-summary";
 import { ReviewActions } from "@/components/review-actions";
 import { CorrectionNotice } from "@/components/corrections";
+import { PageErrorReport } from "@/components/page-error-report";
 import { extractPaperFigures } from "@/lib/paper-figures";
 import { ReaderComments } from "@/components/comments";
 import { notFound } from "next/navigation";
@@ -198,6 +199,7 @@ export default async function PaperPage({ params }: Props) {
               </ul>
             </section>
           )}
+          <PageErrorReport />
           <ReaderComments paperId={paper.id} />
         </div>
         <aside className="split__rail" aria-label="研究資料與連結">
@@ -231,9 +233,12 @@ export default async function PaperPage({ params }: Props) {
                 </dd>
               </>
             )}
-            <dt>最近複查</dt>
+            {/* Since ADR-0033 no person re-reads a paper: reviewedAt is the last day a program checked the numbers
+                against the abstract (#398). */}
+            <dt>數字核對</dt>
             <dd>
               <time dateTime={paper.reviewedAt}>{paper.reviewedAt}</time>
+              <span className="note">（程式比對摘要）</span>
             </dd>
           </dl>
           <div className="actions actions--rail">

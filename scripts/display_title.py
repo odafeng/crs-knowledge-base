@@ -122,6 +122,11 @@ _ARABIC_LARGE = re.compile(rf"(?<![\d.])(\d+(?:\.\d+)?)\s*([萬万億亿])((?:\d
 # four digits ("2000", "0500") or digits with 千, 百 and 十 in that order ("2千", "5千3百"); a count of 萬 may also be
 # fewer digits ("1億200萬"). A shorter section alone ("1萬2", "1萬200") is not read: spoken, "1萬2" is 12000.
 _SMALL = r"(?=[1-9][千百十])(?:[1-9]千)?(?:[1-9]百)?(?:[1-9]十)?"
+# An Arabic number before 千, 百 or 十 with no 萬 or 億 (#458): "2千" is 2000 and "3百" is 300, read with _section(). Only
+# one digit before each unit, in the order 千, 百, 十, and nothing after the last unit is read; "2千3", "2.5千", "12千"
+# and one followed by 萬 or 億 ("2千萬") are not read, since a reading of them would be a guess.
+_ARABIC_SMALL = re.compile(r"(?<![\d.])\d+(?:\.\d+)?\s*[千百十](?:\d|[千百十])*(?:[萬万億亿])?")
+_SMALL_EXACT = re.compile(rf"{_SMALL}")
 _AFTER_YI = re.compile(rf"(\d{{1,4}}|{_SMALL})[萬万](\d{{4}}|{_SMALL})?")
 _AFTER_WAN = re.compile(rf"\d{{4}}|{_SMALL}")
 # A share with no number in it. Allowed only when the source has the same wording; a lone 半 ("半年") is not one.
@@ -276,7 +281,17 @@ def _arabic(text: str, unread: list[str] | None = None) -> str:
             unread.append(m.group())
         return "#"
 
+    def small(m: re.Match[str]) -> str:
+        found = re.sub(r"\s+", "", m.group())
+        if _SMALL_EXACT.fullmatch(found):
+            return str(int(_section(found)))
+        if unread is not None:
+            unread.append(m.group())
+        return "#"
+
     text = _ARABIC_LARGE.sub(large, _ZH_SPACED.sub("", _close_gaps(text)))  # before 萬 alone can be read as 10000
+    # 2千 and 3百 before 千 or 百 alone is read as 1000 or 100 (21000, 3100), and before _NOT_NUMBERS takes 千萬 (#458).
+    text = _ARABIC_SMALL.sub(small, text)
     text = _NOT_NUMBERS.sub(lambda m: "#" * len(m.group()), text)
 
     def number(m: re.Match[str]) -> str:

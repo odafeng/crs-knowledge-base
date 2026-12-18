@@ -16,6 +16,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from guthub_api import errors
 from guthub_api.accounts import require_admin
 from guthub_api.auth import User, current_user
 from guthub_api.db import get_conn
@@ -464,8 +465,16 @@ def public_text_requests(text: str) -> list[tuple[str, str, dict[str, Any]]]:
     ],
 )
 def test_every_public_text_endpoint_refuses_before_touching_the_database(
-    api: TestClient, caplog: pytest.LogCaptureFixture, identifier: str, secrets: list[str]
+    api: TestClient,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    identifier: str,
+    secrets: list[str],
 ) -> None:
+    # The response and the log carry a request id. A random one sometimes held "1985" and failed the birthday case
+    # (#441), so ids here are hex letters only: no digit, so no secret can appear in one by chance. The PHI
+    # assertions below are unchanged.
+    monkeypatch.setattr(errors, "uuid4", lambda: UUID("abcdefab-cdef-4bcd-afab-cdefabcdefab"))
     caplog.set_level(logging.DEBUG)
     text = f"想請教大家這個個案：{identifier}，術後第三天發燒。"
     for method, path, payload in public_text_requests(text):
@@ -475,6 +484,7 @@ def test_every_public_text_endpoint_refuses_before_touching_the_database(
         assert error["code"] == "validation_error"
         assert error["message"] == MESSAGE
         assert set(error) == {"code", "message", "requestId"}  # no position, no category, no echo
+        assert error["requestId"] == "abcdefabcdef4bcdafabcdefabcdefab"  # the fixed id was used (#441)
         assert response.headers["Cache-Control"] == "no-store"
         for secret in secrets:
             assert secret not in response.text
