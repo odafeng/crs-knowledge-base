@@ -17,6 +17,7 @@ is already recorded (a retried workflow run) does nothing and reports what it di
 """
 
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -62,7 +63,9 @@ PAPER_WATCH_LOCK = "guthub-paper-watch"
 LOCK_WAIT = "30min"
 #: Supabase's transaction pooler. A session-level lock taken through it is held by whichever server connection ran
 #: that statement, not by this client, so a run there goes without the lock (paper_watch_key still dedups publishes).
-TRANSACTION_POOLER_PORT = "6543"
+TRANSACTION_POOLER_PORT = 6543
+#: libpq's port when neither the connection string nor PGPORT gives one.
+DEFAULT_PORT = 5432
 #: TCP keepalive for the lock connection only, which sits idle for the whole run (up to the job's hour). A probe after
 #: 30 s idle keeps NAT and pooler idle timeouts from silently dropping it, and 3 unanswered probes 10 s apart mark a
 #: dead peer within about a minute, so the check before the tracking write (and a run waiting on the lock) fails
@@ -77,20 +80,29 @@ LOCK_KEEPALIVES: dict[str, Any] = {
 _run_lock: ContextVar[Any] = ContextVar("paper_watch_run_lock", default=None)
 
 
-def database_ports(url: str) -> list[str]:
-    """Every port in a libpq connection string (URI or keyword=value, one per host), 5432 where none is given.
+def database_ports(url: str) -> list[int]:
+    """Every port in a libpq connection string (URI or keyword=value, one per host), as numbers, so "06543" is 6543.
 
-    Raises ValueError without the string or libpq's message, which can quote it (user, host, password)."""
+    A host without a port gets PGPORT, as libpq gives it, or 5432 when PGPORT is not set (#577). Raises ValueError
+    without the string, PGPORT's value or libpq's message, which can quote them (user, host, password)."""
     from psycopg.conninfo import conninfo_to_dict
 
     try:
         port = str(conninfo_to_dict(url).get("port") or "")
     except Exception:
         raise ValueError(f"{DATABASE_ENV} is not a valid connection string") from None
-    ports = [p.strip() or "5432" for p in port.split(",")]
-    if not all(p.isdigit() for p in ports):
+    env_port = os.environ.get("PGPORT", "").strip()
+    if env_port and not re.fullmatch(r"[0-9]+", env_port):
+        raise ValueError("PGPORT is not a number")
+    default = int(env_port) if env_port else DEFAULT_PORT
+    ports = [p.strip() for p in port.split(",")]
+    if not all(re.fullmatch(r"[0-9]*", p) for p in ports):
         raise ValueError(f"{DATABASE_ENV} has a port that is not a number")
-    return ports
+    return [int(p) if p else default for p in ports]
+
+
+def _ports_text(ports: list[int]) -> str:
+    return ",".join(str(p) for p in ports)
 
 
 @contextmanager
@@ -112,12 +124,12 @@ def paper_watch_lock() -> Generator[Any]:
         return
     import psycopg
 
-    print(f"[Paper Watch] run lock on port {','.join(ports)}")
+    print(f"[Paper Watch] run lock on port {_ports_text(ports)}")
     try:
         conn = psycopg.connect(url, autocommit=True, **LOCK_KEEPALIVES)
     except psycopg.OperationalError as exc:  # libpq's message names the host and user
         raise RuntimeError(
-            f"Paper Watch run lock: cannot connect on port {','.join(ports)} ({type(exc).__name__})"
+            f"Paper Watch run lock: cannot connect on port {_ports_text(ports)} ({type(exc).__name__})"
         ) from None
     with conn:
         conn.execute("select set_config('lock_timeout', %s, false)", (LOCK_WAIT,))
@@ -178,12 +190,27 @@ def content_session(action: Action, target: str, *, key: str | None = None, conn
     yield from _database_session(conn, url, action, key or event_key(action, target))
 
 
-def _database_session(conn: Any, url: str | None, action: Action, key: str) -> Generator[Session]:
+def _connect(url: str | None) -> Any:
+    """The content writer's own connection. On failure, names only the port and the exception type (#576): libpq's
+    message can quote the host and user, and it would reach the job log. Not a PublishError, which would hold the
+    paper being published; the run still ends, as it did before."""
     import psycopg
+
+    try:
+        return psycopg.connect(url)  # type: ignore[arg-type]
+    except psycopg.Error as exc:
+        try:
+            where = f"port {_ports_text(database_ports(url or ''))}"
+        except ValueError:
+            where = "an unreadable connection string"
+        raise RuntimeError(f"content database: cannot connect on {where} ({type(exc).__name__})") from None
+
+
+def _database_session(conn: Any, url: str | None, action: Action, key: str) -> Generator[Session]:
 
     importer = _importer()
     own = conn is None
-    connection = psycopg.connect(url) if own else conn  # type: ignore[arg-type]
+    connection = _connect(url) if own else conn  # type: ignore[arg-type]
     try:
         with connection.transaction():
             # One content writer at a time on every machine; the export below then sees all earlier writes.
