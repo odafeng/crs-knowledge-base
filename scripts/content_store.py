@@ -83,7 +83,8 @@ _run_lock: ContextVar[Any] = ContextVar("paper_watch_run_lock", default=None)
 def database_ports(url: str) -> list[int]:
     """Every port in a libpq connection string (URI or keyword=value, one per host), as numbers, so "06543" is 6543.
 
-    A host without a port gets PGPORT, as libpq gives it, or 5432 when PGPORT is not set (#577). Raises ValueError
+    As in libpq, PGPORT is read only when the string leaves a port out (#577): a single value fills every empty
+    entry, and a comma-separated list gives one port per entry; an empty item, or no PGPORT, is 5432. Raises ValueError
     without the string, PGPORT's value or libpq's message, which can quote them (user, host, password)."""
     from psycopg.conninfo import conninfo_to_dict
 
@@ -91,14 +92,23 @@ def database_ports(url: str) -> list[int]:
         port = str(conninfo_to_dict(url).get("port") or "")
     except Exception:
         raise ValueError(f"{DATABASE_ENV} is not a valid connection string") from None
-    env_port = os.environ.get("PGPORT", "").strip()
-    if env_port and not re.fullmatch(r"[0-9]+", env_port):
-        raise ValueError("PGPORT is not a number")
-    default = int(env_port) if env_port else DEFAULT_PORT
-    ports = [p.strip() for p in port.split(",")]
-    if not all(re.fullmatch(r"[0-9]*", p) for p in ports):
+    entries = [p.strip() for p in port.split(",")]
+    if not all(re.fullmatch(r"[0-9]*", p) for p in entries):
         raise ValueError(f"{DATABASE_ENV} has a port that is not a number")
-    return [int(p) if p else default for p in ports]
+    if all(entries):
+        return [int(p) for p in entries]  # PGPORT is not read, as libpq does not read it
+    env_port = os.environ.get("PGPORT", "").strip()
+    defaults = [d.strip() for d in env_port.split(",")] if env_port else [""]
+    if not all(re.fullmatch(r"[0-9]*", d) for d in defaults):
+        raise ValueError("PGPORT is not a number")
+    fallback = [int(d) if d else DEFAULT_PORT for d in defaults]
+    if not port:
+        return fallback  # no port in the string: PGPORT's list as it is, one per host
+    if len(fallback) == 1:
+        fallback = fallback * len(entries)
+    elif len(fallback) != len(entries):
+        raise ValueError("PGPORT does not give one port per host")
+    return [int(p) if p else d for p, d in zip(entries, fallback, strict=True)]
 
 
 def _ports_text(ports: list[int]) -> str:

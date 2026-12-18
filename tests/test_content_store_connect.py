@@ -72,12 +72,48 @@ def test_without_pgport_or_a_port_it_is_5432(monkeypatch):
     assert database_ports("postgresql://fakeuser:fakepass@fake-host.example/fakedb") == [5432]
 
 
-@pytest.mark.parametrize("value", ["65x43", "fakepass", "6543,5432", "-1", "６５４３"])
+@pytest.mark.parametrize("value", ["65x43", "fakepass", "6543,x", "-1", "６５４３"])
 def test_a_pgport_that_is_not_a_number_fails_without_quoting_it(value, monkeypatch):
     monkeypatch.setenv("PGPORT", value)
     with pytest.raises(ValueError, match=r"^PGPORT is not a number$") as info:
         database_ports("postgresql://fakeuser:fakepass@fake-host.example/fakedb")
     assert value not in chain(info.value)
+
+
+# --- PR #586 review: PGPORT as libpq reads it --------------------------------------------------------------------
+
+
+def test_a_pgport_list_gives_one_port_per_host(monkeypatch):
+    monkeypatch.setenv("PGPORT", "5432,6543")
+    assert database_ports("host=fake-host.example,fake-host.example user=fakeuser") == [5432, 6543]
+    assert database_ports("postgresql://fakeuser@fake-host.example,fake-host.example/fakedb") == [5432, 6543]
+
+
+def test_a_pgport_list_fills_the_hosts_without_a_port(monkeypatch):
+    monkeypatch.setenv("PGPORT", "5433,6543")
+    assert database_ports("host=fake-host.example,fake-host.example port=5432, user=fakeuser") == [5432, 6543]
+
+
+def test_a_pgport_list_that_does_not_match_the_hosts_fails(monkeypatch):
+    monkeypatch.setenv("PGPORT", "5432,6543,5433")
+    with pytest.raises(ValueError, match=r"^PGPORT does not give one port per host$"):
+        database_ports("host=fake-host.example,fake-host.example port=5432, user=fakeuser")
+
+
+@pytest.mark.parametrize("value", ["65x43", "fakepass", ""])
+def test_pgport_is_not_read_when_every_host_has_a_port(value, monkeypatch):
+    monkeypatch.setenv("PGPORT", value)
+    assert database_ports("postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb") == [6543]
+    assert database_ports("host=fake-host.example,fake-host.example port=5432,6543") == [5432, 6543]
+
+
+def test_the_lock_is_skipped_when_a_pgport_list_names_the_pooler(monkeypatch, capsys):
+    monkeypatch.setenv("PGPORT", "5432,6543")
+    monkeypatch.setenv("GUTHUB_CONTENT_DATABASE_URL", "host=fake-host.example,fake-host.example user=fakeuser")
+    monkeypatch.setattr(psycopg, "connect", MagicMock(side_effect=AssertionError("must not connect")))
+    with paper_watch_lock() as lock:
+        assert lock is None
+    assert "run lock skipped: transaction-pooler port 6543" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
