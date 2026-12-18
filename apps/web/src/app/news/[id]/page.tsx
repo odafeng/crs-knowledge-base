@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { ReviewActions } from "@/components/review-actions";
 import { CorrectionNotice } from "@/components/corrections";
+import { PageErrorReport } from "@/components/page-error-report";
 import { notFound } from "next/navigation";
 import { NewsFigure } from "@/components/news-figure";
 import {
@@ -130,6 +131,7 @@ export default async function NewsPage({ params }: Props) {
           </div>
         </aside>
       </div>
+      <PageErrorReport />
       {others.length > 0 && (
         <section className="page__section" aria-labelledby="others-title">
           <h2 id="others-title">其他消息</h2>
