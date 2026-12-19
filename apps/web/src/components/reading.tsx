@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { PushToggle } from "@/components/push-toggle";
 import { LINE_OA } from "@/lib/line-oa";
+import { segmentsNeedSpace } from "@/lib/plain-headline";
 import { pushEnabled } from "@/lib/push";
 import lineStyles from "./line-card.module.css";
 import {
@@ -172,14 +173,21 @@ export function PaperCard({ paper }: { paper: Paper }) {
   );
 }
 
-/** A headline as phrases: lines break between phrases, not inside a word. */
+/**
+ * A headline as phrases: lines break between phrases, not inside a word. Two Latin words or numbers on either side of a
+ * boundary ("後線 EC" + "mOS 9.0 個月") get one space instead of <wbr/>, so they never run together ("ECmOS"); the
+ * same rule as plainHeadline.
+ */
 export function Phrases({ item }: { item: Pick<News, "headline"> }) {
-  return item.headline.map((part, index) => (
-    <span key={index}>
-      {part}
-      {index < item.headline.length - 1 && <wbr />}
-    </span>
-  ));
+  return item.headline.map((part, index) => {
+    const next = item.headline[index + 1];
+    return (
+      <span key={index}>
+        {part}
+        {next !== undefined && (segmentsNeedSpace(part, next) ? " " : <wbr />)}
+      </span>
+    );
+  });
 }
 
 export function KeyStat({
