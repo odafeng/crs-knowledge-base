@@ -305,6 +305,39 @@ def test_drafted_story_is_marked_auto_not_accepted(monkeypatch: pytest.MonkeyPat
     assert drafted["review"] == {"status": "auto", "publishedAt": "2026-11-24"}
 
 
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        # The 12/18 headline: stored as "後線 EC" + "mOS 9.0 個月", which every plain join read as "ECmOS".
+        (["歐洲真實世界彙整：", "後線 EC", "mOS 9.0 個月"], ["歐洲真實世界彙整：", "後線 EC ", "mOS 9.0 個月"]),
+        # The 12/14 ADAGE headline (#547).
+        (["ADAGE：", "年長者輔助化療加 oxaliplatin", "grade 3-5 毒性 58.4%"],
+         ["ADAGE：", "年長者輔助化療加 oxaliplatin ", "grade 3-5 毒性 58.4%"]),
+        # The model's own trailing space survives instead of being stripped, and is never doubled.
+        (["一線 EC + mFOLFOX6 ", "mOS 達 30.3 個月"], ["一線 EC + mFOLFOX6 ", "mOS 達 30.3 個月"]),
+        (["一線 EC   ", "  mOS"], ["一線 EC ", "mOS"]),
+        # Chinese, punctuation, % and fullwidth boundaries are left alone; empty segments go.
+        (["BREAKWATER：", "", "一線", "加化療"], ["BREAKWATER：", "一線", "加化療"]),
+        (["58.4%", "grade"], ["58.4%", "grade"]),
+        (["中文", "English"], ["中文", "English"]),
+        (["ORR ３", "4"], ["ORR ３", "4"]),
+        # The last segment gets no trailing space.
+        (["A", "B"], ["A ", "B"]),
+    ],
+)  # fmt: skip
+def test_headline_segments_keep_latin_words_apart(parts: list[str], expected: list[str]) -> None:
+    assert news_writer.headline_segments(parts) == expected
+
+
+def test_drafted_headline_keeps_latin_words_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(news_writer, "USAGE", SimpleNamespace(record=lambda *_a: None))
+    story = _story()
+    raw = {k: story[k] for k in ("headline", "dek", "key", "figures", "figureNote", "body")}
+    raw["headline"] = ["BREAKWATER：", "一線 EC", "mOS 達 30.3 個月"]
+    drafted = news_writer.write(_FakeAnthropic(raw), PAPER, "bw-nejm-2025", "2026-11-24")  # type: ignore[arg-type]
+    assert "".join(drafted["headline"]) == "BREAKWATER：一線 EC mOS 達 30.3 個月"
+
+
 def _forbid(*_a: Any, **_kw: Any) -> Any:
     pytest.fail("must not be called")
 

@@ -254,6 +254,24 @@ def _clean_text(value: str) -> str:
     return MIDDLE_DOT.sub(".", value.strip())
 
 
+def _ascii_alnum(char: str) -> bool:
+    """One ASCII letter or digit, [A-Za-z0-9]; fullwidth, accented and CJK characters do not count."""
+    return "0" <= char <= "9" or "A" <= char <= "Z" or "a" <= char <= "z"
+
+
+def headline_segments(parts: list[str]) -> list[str]:
+    """The headline's phrase segments, cleaned. _clean_text strips each segment, which also drops the space the model
+    puts at a segment's end before a Latin word ("一線 EC + mFOLFOX6 ", "mOS ..."); every plain join ("".join in push,
+    search and display_title) then runs the two together: "後線 EC" + "mOS 9.0 個月" read "ECmOS". So one space is put
+    back at the end of a segment that ends with an ASCII letter or digit when the next one starts with one, the same
+    rule as plain_headline (contracts/plain-headline-cases.json). Empty segments are dropped first."""
+    cleaned = [_clean_text(part) for part in parts if part.strip()]
+    return [
+        f"{part} " if i + 1 < len(cleaned) and _ascii_alnum(part[-1]) and _ascii_alnum(cleaned[i + 1][0]) else part
+        for i, part in enumerate(cleaned)
+    ]
+
+
 def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -578,7 +596,7 @@ def write(
         "id": story_id,
         "paperId": paper["id"],
         "publishedAt": today,
-        "headline": [_clean_text(part) for part in raw["headline"] if part.strip()],
+        "headline": headline_segments(raw["headline"]),
         "dek": _clean_text(raw["dek"]),
         "key": {
             "label": _clean_text(raw["key"]["label"]),
