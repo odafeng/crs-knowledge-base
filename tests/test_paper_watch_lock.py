@@ -462,16 +462,17 @@ def test_on_any_other_port_the_run_holds_the_lock_on_a_keepalive_connection(url,
 @pytest.mark.parametrize(
     ("url", "ports"),
     [
-        ("postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb", ["6543"]),
-        ("postgres://fakeuser:fakepass@fake-host.example/fakedb", ["5432"]),
-        ("host=fake-host.example port=6543 user=fakeuser password=fakepass", ["6543"]),
-        ("host=fake-host.example user=fakeuser", ["5432"]),
-        ("postgresql://fakeuser:fakepass@fake-host.example:5432,fake-host.example:6543/fakedb", ["5432", "6543"]),
-        ("postgresql://fakeuser@fake-host.example,fake-host.example:6543/fakedb", ["5432", "6543"]),
-        ("host=fake-host.example,fake-host.example port=5432,6543", ["5432", "6543"]),
+        ("postgresql://fakeuser:fakepass@fake-host.example:6543/fakedb", [6543]),
+        ("postgres://fakeuser:fakepass@fake-host.example/fakedb", [5432]),
+        ("host=fake-host.example port=6543 user=fakeuser password=fakepass", [6543]),
+        ("host=fake-host.example user=fakeuser", [5432]),
+        ("postgresql://fakeuser:fakepass@fake-host.example:5432,fake-host.example:6543/fakedb", [5432, 6543]),
+        ("postgresql://fakeuser@fake-host.example,fake-host.example:6543/fakedb", [5432, 6543]),
+        ("host=fake-host.example,fake-host.example port=5432,6543", [5432, 6543]),
     ],
 )
-def test_database_ports_reads_both_libpq_forms(url, ports):
+def test_database_ports_reads_both_libpq_forms(url, ports, monkeypatch):
+    monkeypatch.delenv("PGPORT", raising=False)
     assert content_store.database_ports(url) == ports
 
 

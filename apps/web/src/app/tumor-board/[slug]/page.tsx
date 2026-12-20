@@ -124,8 +124,10 @@ export default async function TumorBoardPage({ params }: Props) {
                             {host(url)}
                           </a>
                         ) : (
+                          // A rejected URL gets no link and no text of its own (#432): its hostname can be empty
+                          // ("javascript:…") or the raw string.
                           <span className="note" key={url}>
-                            {host(url)}
+                            來源
                           </span>
                         ),
                       )}

@@ -246,10 +246,20 @@ Not read:
 
 The value of such a quantity is not guessed. In a title it is refused as "numbers not in the source", even when the source writes it the same way. In the source it supplies no number.
 
-Trade-offs. A title that copies an unread quantity word for word from its source is refused, so the page shows the original title. A Chinese number before 億 followed by more (二十億五千萬) is not read either: the conversion makes it 20億 followed by 50000000. A space between 萬 and the digits (1萬 2000) still makes two numbers, 10000 and 2000. Each has to be in the source, so the space cannot produce an invented number. An Arabic digit right before 千 or 百 with no 萬 (2千人) is outside this change and is still read as 2 followed by 1000. That gap is open.
+Trade-offs. A title that copies an unread quantity word for word from its source is refused, so the page shows the original title. A Chinese number before 億 followed by more (二十億五千萬) is not read either: the conversion makes it 20億 followed by 50000000. A space between 萬 and the digits (1萬 2000) still makes two numbers, 10000 and 2000. Each has to be in the source, so the space cannot produce an invented number. An Arabic digit right before 千 or 百 with no 萬 (2千人) was outside this change and was read as 2 followed by 1000; the #458 addendum below closes that gap.
 
 ## References
 - ADR-0013 (numbers in the source), ADR-0025, ADR-0031, ADR-0033, ADR-0034, ADR-0049
 - `scripts/display_title.py`, `scripts/paper_summary.py` (`summarize_new`), `scripts/news_writer.py` (`write_news_for_new`), `newsroom/pipeline.py` (`write_display_title`, `draft_and_gate`), `newsroom/publisher.py` (revise)
 - `apps/api/src/guthub_api/daily.py`, `contracts/openapi.yaml` (`DailyPick`)
 - `supabase/migrations/20261208080000_display_title.sql`
+
+## Addendum (2026-12-19, #458): an Arabic digit before 千, 百 or 十 with no 萬 or 億
+Before, "2千人" became 21000 and "3百人" 3100: the digit stayed as it was and the lone 千 or 百 was read as 1000 or 100. The
+maintainer's decision on #458 is to read the plain forms by value and refuse the ambiguous ones.
+- Read: one digit before each of 千, 百 and 十, in that order, with nothing after the last unit: 2千 is 2000, 3百 is 300,
+  5千3百 is 5300, 2千3百5十 is 2350. It is read before the 千萬 ("by all means") word rule and before lone Chinese numerals.
+  Forms with 萬 or 億 (1萬2千) keep the reading of the PR #450 addendum.
+- Not read: 2千3 (2300 or 2003), 2.5千, 12千, a unit out of order (2百3千), and one followed by 萬 or 億 (2千萬). Like an
+  unread 萬 or 億 quantity, it gives no number, and a title that holds one is refused whatever the source says.
+- 2000 written as 2千 is refused as a count that looks like a year, as "2000人" and "兩千人" already were.

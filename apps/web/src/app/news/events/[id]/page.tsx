@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { AiChip, Breadcrumb, Icon, JsonLd } from "@/components/reading";
 import { ReviewActions } from "@/components/review-actions";
 import { CorrectionNotice } from "@/components/corrections";
+import { PageErrorReport } from "@/components/page-error-report";
 import styles from "@/components/news-feed.module.css";
 import { getNewsEvent } from "@/lib/content";
 import { safeExternalUrl } from "@/lib/safe-href";
@@ -187,6 +188,7 @@ export default async function NewsEventPage({ params }: Props) {
           </div>
         </aside>
       </div>
+      <PageErrorReport />
     </article>
   );
 }

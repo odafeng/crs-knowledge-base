@@ -10,6 +10,7 @@ import { useAccount } from "@/components/account";
 import { Hits } from "@/components/ask-site";
 import { Icon } from "@/components/reading";
 import { KEYWORD_SHOWN, loadIndex, related } from "@/lib/hybrid";
+import { safeSitePath } from "@/lib/safe-href";
 import { findEntries, type SearchEntry } from "@/lib/search";
 import { grouped, semanticSearch, type SemanticHit } from "@/lib/semantic";
 
@@ -103,12 +104,16 @@ export function SearchBox() {
                   : "找不到符合的消息或文獻"}
             </p>
             <ul>
-              {shown.map((hit) => (
-                <li key={hit.path}>
-                  <Link href={hit.path}>{hit.title}</Link>
-                  <span>{hit.meta}</span>
-                </li>
-              ))}
+              {shown.map((hit) => {
+                // Same check as the meaning-search hits (#432): only a plain same-site path becomes a link.
+                const href = safeSitePath(hit.path);
+                return (
+                  <li key={hit.path}>
+                    {href ? <Link href={href}>{hit.title}</Link> : hit.title}
+                    <span>{hit.meta}</span>
+                  </li>
+                );
+              })}
             </ul>
           </>
         )}

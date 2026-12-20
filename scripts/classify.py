@@ -301,7 +301,12 @@ def classify_paper(client: Anthropic, paper: dict, all_candidates: list[dict] | 
         except Exception as exc:
             if is_transient_api_error(exc):
                 return _mark_unavailable(paper, exc)
-            raise  # any other error: unchanged, it still ends the run
+            if is_paper_specific_api_error(exc):  # this paper's request was refused; the others still run (#584)
+                code = exc.status_code  # type: ignore[attr-defined]
+                print(f"    [WARN] Classification API refused this paper (HTTP {code})", file=sys.stderr)
+                note = f"(AI classification API refused this paper, HTTP {code} — needs manual review)"
+                return _mark_for_review(paper, note)
+            raise  # 401/403 (key or configuration) and anything outside the API still end the run
 
         # Even the fallback model declined: retrying the same request won't help.
         if response.stop_reason == "refusal":
@@ -457,6 +462,17 @@ def is_transient_api_error(exc: BaseException) -> bool:
     if isinstance(exc, anthropic.APITimeoutError | anthropic.APIConnectionError):
         return True
     return isinstance(exc, anthropic.APIStatusError) and (exc.status_code >= 500 or exc.status_code == 429)
+
+
+#: 4xx answers about one paper's request, not about the key or configuration: that paper becomes a parse failure and the
+#: run goes on (#584). 401 and 403 are left out on purpose: a bad key or a missing permission fails every paper, so it
+#: still ends the run before anything is tracked.
+PAPER_SPECIFIC_STATUS = frozenset({400, 404, 409, 413, 422})
+
+
+def is_paper_specific_api_error(exc: BaseException) -> bool:
+    """A 400, 404, 409, 413 or 422 from the API: a problem with this paper's request only (#584)."""
+    return isinstance(exc, anthropic.APIStatusError) and exc.status_code in PAPER_SPECIFIC_STATUS
 
 
 def repair_paper(client: Anthropic, paper: dict, reasons: list[str]) -> bool:

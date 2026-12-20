@@ -3,7 +3,8 @@
 Any classification call (an agent turn or the structured-output rescue) failing with a 5xx, a 429, a timeout or a
 dropped connection leaves the paper unclassified and untracked, so the next run fetches and classifies it again. It
 shares #578's count (the reserved key in tracked-dois) and limit: after MAX_REPAIR_OUTAGES such runs the paper is held
-and tracked as a parse failure. Any other 4xx keeps its old behaviour.
+and tracked as a parse failure. A 400, 404, 409, 413 or 422 on an agent turn makes only that paper a parse failure
+(#584); a 401 or 403 still ends the run.
 
 The unit tests need nothing outside the process. The pipeline tests run against the local database (as
 test_repair_retry.py does) and skip without GUTHUB_TEST_DATABASE_URL unless GUTHUB_REQUIRE_DB=1. The Anthropic client
@@ -55,6 +56,18 @@ PERMANENT_4XX = [
     (422, anthropic.UnprocessableEntityError),
 ]
 PERMANENT_IDS = [str(code) for code, _ in PERMANENT_4XX]
+# #584: a 4xx about one paper's request makes only that paper a parse failure; 401/403 (the key, the configuration)
+# still end the run.
+PAPER_4XX = [
+    (400, anthropic.BadRequestError),
+    (404, anthropic.NotFoundError),
+    (409, anthropic.ConflictError),
+    (413, anthropic.RequestTooLargeError),
+    (422, anthropic.UnprocessableEntityError),
+]
+PAPER_IDS = [str(code) for code, _ in PAPER_4XX]
+FATAL_4XX = [(401, anthropic.AuthenticationError), (403, anthropic.PermissionDeniedError)]
+FATAL_IDS = [str(code) for code, _ in FATAL_4XX]
 
 TRANSIENT = [
     lambda: status_error(500, anthropic.InternalServerError),
@@ -216,13 +229,41 @@ def test_t4_another_4xx_on_the_rescue_call_is_still_a_parse_failure(code, cls, n
     assert result["ai_parse_failed"] is True and "classify_outage" not in result
 
 
-@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
-def test_t4_another_4xx_on_an_agent_turn_still_raises(code, cls, no_prompt):
-    """Unchanged: an error on an agent turn that is not transient still ends the run (a bad key fails every paper)."""
+@pytest.mark.parametrize(("code", "cls"), FATAL_4XX, ids=FATAL_IDS)
+def test_t4_a_401_or_403_on_an_agent_turn_still_raises(code, cls, no_prompt):
+    """A bad key or a missing permission fails every paper, so it still ends the run (#584 keeps this)."""
     error = status_error(code, cls)
     with pytest.raises(cls) as info:
         classify_paper(Api({doi(1): [error]}), paper(1))  # type: ignore[arg-type]
     assert info.value is error
+
+
+@pytest.mark.parametrize(("code", "cls"), PAPER_4XX, ids=PAPER_IDS)
+@pytest.mark.parametrize("turn", [0, 2], ids=["first-turn", "later-turn"])
+def test_584_a_paper_specific_4xx_on_an_agent_turn_is_a_parse_failure(code, cls, turn, no_prompt):
+    api = Api({doi(1): [text_response()] * turn + [status_error(code, cls)]})
+    result = classify_paper(api, paper(1))  # type: ignore[arg-type]
+    assert result["ai_parse_failed"] is True and "classify_outage" not in result
+    assert result["ai_score"] is None
+    assert f"HTTP {code}" in result["ai_analysis"]
+    assert api.classify_calls[doi(1)] == turn + 1  # no further turn and no rescue call after the refusal
+
+
+@pytest.mark.parametrize(("code", "cls"), PAPER_4XX, ids=PAPER_IDS)
+def test_584_classify_all_goes_on_after_a_paper_specific_4xx(code, cls, monkeypatch, no_prompt):
+    api = use(monkeypatch, Api({doi(1): [status_error(code, cls)]}))
+    result = classify_all([paper(1), paper(2), paper(3)])
+    by_doi = {p["doi"]: p for p in result}
+    assert by_doi[doi(1)]["ai_parse_failed"] is True
+    assert by_doi[doi(2)]["ai_score"] == 4 and by_doi[doi(3)]["ai_score"] == 4
+    assert api.classify_calls == Counter({doi(1): 1, doi(2): 1, doi(3): 1})
+
+
+def test_584_the_paper_specific_codes_are_exactly_these():
+    assert {400, 404, 409, 413, 422} == classify.PAPER_SPECIFIC_STATUS
+    for code in (401, 403, 429, 500, 529):
+        assert classify.is_paper_specific_api_error(status_error(code)) is False
+    assert classify.is_paper_specific_api_error(RuntimeError("400")) is False
 
 
 @pytest.mark.parametrize(
@@ -748,9 +789,22 @@ def test_t4_another_4xx_on_the_rescue_call_holds_and_tracks_at_once(code, cls, p
     assert fake.api.classify_calls[d] == MAX_AGENT_TURNS + 1 and fake.api.repair_calls == 0
 
 
-@pytest.mark.parametrize(("code", "cls"), PERMANENT_4XX, ids=PERMANENT_IDS)
-def test_t4_another_4xx_on_an_agent_turn_still_ends_the_run_without_a_count(code, cls, pipeline_db, monkeypatch):
-    """Unchanged from before #581: the error ends the run before the tracking write, so no count is kept."""
+@pytest.mark.parametrize(("code", "cls"), PAPER_4XX, ids=PAPER_IDS)
+def test_584_a_paper_specific_4xx_holds_that_paper_and_publishes_the_others(code, cls, pipeline_db, monkeypatch):
+    """#584: the refused paper is a parse failure, held and tracked at once with no outage count; the run goes on."""
+    fake = FakeRun(monkeypatch, [paper(1), paper(2), paper(3)], Api({doi(1): [status_error(code, cls)]}))
+    main.run_pipeline()
+    assert fake.status(doi(1)) == ["held"]
+    assert fake.last(doi(1))["ai_parse_failed"] is True and "classify_outage" not in fake.last(doi(1))
+    assert fake.status(doi(2)) == ["auto"] and fake.status(doi(3)) == ["auto"]
+    assert {doi(1), doi(2), doi(3)} <= set(stored()) and REPAIR_RETRIES_KEY not in stored()
+    main.run_pipeline()
+    assert fake.api.classify_calls[doi(1)] == 1  # tracked, so not classified again
+
+
+@pytest.mark.parametrize(("code", "cls"), FATAL_4XX, ids=FATAL_IDS)
+def test_t4_a_401_or_403_on_an_agent_turn_still_ends_the_run_without_a_count(code, cls, pipeline_db, monkeypatch):
+    """Unchanged from before #581 for 401/403: the run ends before the tracking write, so nothing is tracked."""
     d = doi(1)
     config.save_tracked_dois({REPAIR_RETRIES_KEY: {doi(2): 1}})
     fake = FakeRun(monkeypatch, [paper(1)], Api({d: [status_error(code, cls)]}))
