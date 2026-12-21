@@ -9,8 +9,10 @@ The content-requests job skips digests: it has no Anthropic key, so only Paper W
 """
 
 import json
+import shlex
 import sys
 from collections import defaultdict
+from collections.abc import Sequence
 
 from config import GITHUB_REPO
 from gh_cli import ensure_labels, run_gh
@@ -90,11 +92,21 @@ def accepted_digests() -> list[dict] | None:
     return sorted(issues, key=lambda i: i["number"])
 
 
-def finish(number: int, sent: int, opened: int, outages: int = 0) -> None:
+def skip_label(skip: dict) -> str:
+    """`PMID 58100001` or `DOI 10.1016/...` for a paper main._classified_for_review left without an issue (#581)."""
+    return f"{'PMID' if skip['flag'] == '--review' else 'DOI'} {skip['id']}"
+
+
+def resubmit_command(skip: dict) -> str:
+    """The command, run from scripts/, that sends that paper to review again, quoted for the shell."""
+    return shlex.join(["python", "main.py", skip["flag"], skip["id"], "--topic", skip["topic"]])
+
+
+def finish(number: int, sent: int, opened: int, outages: Sequence[dict] = ()) -> None:
     """Report the outcome on the digest and close it; with nothing ticked, ask again and drop the label.
 
-    `outages` is how many picks got no issue because the classification API was briefly unavailable (#581); the
-    comment asks for those to be sent again with --review, since the closed digest is not read again."""
+    `outages` are the picks that got no issue because the classification API was briefly unavailable (#581); the
+    comment asks for those to be sent again, one command per paper, since the closed digest is not read again."""
     n = str(number)
     if not sent:
         run_gh(
@@ -106,6 +118,9 @@ def finish(number: int, sent: int, opened: int, outages: int = 0) -> None:
     if opened < sent:
         report += f"其中 {sent - opened} 篇的 issue 沒開成，請看 paper-watch job 的 log。"
     if outages:
-        report += f"{outages} 篇因 API 暫時失敗未開 issue，請重跑 --review。"
+        report += f"{len(outages)} 篇因 API 暫時失敗未開 issue，請重跑 --review。"
+        report += "\n\n逐篇重送指令（在 `scripts/` 目錄執行）：\n" + "\n".join(
+            f"- {skip_label(s)}，topic `{s['topic']}`：`{resubmit_command(s)}`" for s in outages
+        )
     run_gh(["issue", "comment", n, "--body", report])
     run_gh(["issue", "close", n, "--reason", "completed"])

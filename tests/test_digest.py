@@ -1,9 +1,13 @@
 """3/5 papers listed in one digest issue for the maintainer to pick from (J6 #218)."""
 
+import argparse
 import json
+import re
+import shlex
 from unittest.mock import patch
 
 import digest
+import main
 
 PAPERS = [
     {"pmid": "1", "topic": "generic-CRS", "title": "OSERO", "journal": "Br J Cancer", "year": 2026,
@@ -82,25 +86,59 @@ def test_finish_closes_the_digest_or_asks_again():
 
 
 RESUBMIT = "篇因 API 暫時失敗未開 issue，請重跑 --review"
+# A SICI DOI has the parentheses, angle brackets, `;` and `#` a shell would read; the command must quote them.
+SICI = "10.1002/(SICI)1097-0142(19990101)85:1<1::AID-CNCR1>3.0.CO;2-#"
+SKIPS = [
+    {"flag": "--review", "id": "58100001", "topic": "mCRC-MSI-H"},
+    {"flag": "--review", "id": "58100002", "topic": "mCRC-RAS-wt"},
+]
+
+
+def parsed_commands(text: str) -> list[argparse.Namespace]:
+    """Every `python main.py ...` command in `text`, split as a shell would and parsed by main.py's own parser."""
+    commands = [shlex.split(c) for c in re.findall(r"python main\.py [^`\n]*", text)]
+    assert all(c[:2] == ["python", "main.py"] for c in commands)
+    return [main.build_parser().parse_args(c[2:]) for c in commands]
 
 
 def test_finish_asks_for_the_outage_skips_to_be_sent_again_and_still_closes():
     """#581: picks the classification API could not reach get no issue, and the closed digest is not read again."""
     with patch("digest.run_gh") as gh:
-        digest.finish(7, 5, 2, 2)
+        digest.finish(7, 5, 2, SKIPS)
     calls = [c.args[0] for c in gh.call_args_list]
     assert calls[-1] == ["issue", "close", "7", "--reason", "completed"]
     body = calls[0][calls[0].index("--body") + 1]
     assert "開出 2 張審核 issue" in body
     assert "其中 3 篇的 issue 沒開成，請看 paper-watch job 的 log。" in body
-    assert f"2 {RESUBMIT}" in body
+    assert f"2 {RESUBMIT}。\n\n" in body  # the sentence is kept as it was; the list comes after it
     assert body.count(RESUBMIT) == 1
 
 
+def test_finish_lists_one_command_per_skipped_paper_that_main_py_parses():
+    """Each skip gets its own line: the PMID or DOI, its topic, and a command main.py's parser reads back to the same
+    paper and topic. No title or abstract."""
+    skips = [*SKIPS, {"flag": "--review-doi", "id": SICI, "topic": "mCRC-MSI-H"}]
+    with patch("digest.run_gh") as gh:
+        digest.finish(7, 3, 0, skips)
+    body = gh.call_args_list[0].args[0][-1]
+    assert body.splitlines()[-3:] == [
+        "- PMID 58100001，topic `mCRC-MSI-H`：`python main.py --review 58100001 --topic mCRC-MSI-H`",
+        "- PMID 58100002，topic `mCRC-RAS-wt`：`python main.py --review 58100002 --topic mCRC-RAS-wt`",
+        f"- DOI {SICI}，topic `mCRC-MSI-H`：`python main.py --review-doi {shlex.quote(SICI)} --topic mCRC-MSI-H`",
+    ]
+    assert [(a.review, a.review_doi, a.topic) for a in parsed_commands(body)] == [
+        (["58100001"], None, "mCRC-MSI-H"),
+        (["58100002"], None, "mCRC-RAS-wt"),
+        (None, [SICI], "mCRC-MSI-H"),
+    ]
+
+
 def test_finish_without_an_outage_says_nothing_about_resubmitting():
-    for args in ((7, 2, 2), (7, 2, 2, 0), (7, 3, 2, 0)):
+    for args in ((7, 2, 2), (7, 2, 2, []), (7, 3, 2, [])):
         with patch("digest.run_gh") as gh:
             digest.finish(*args)
         calls = [c.args[0] for c in gh.call_args_list]
         assert calls[-1] == ["issue", "close", "7", "--reason", "completed"]
-        assert RESUBMIT not in calls[0][calls[0].index("--body") + 1]
+        body = calls[0][calls[0].index("--body") + 1]
+        assert RESUBMIT not in body
+        assert parsed_commands(body) == []

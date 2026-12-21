@@ -13,6 +13,7 @@ is always a fake.
 
 import os
 import re
+import shlex
 import threading
 from collections import Counter
 from unittest.mock import MagicMock
@@ -32,6 +33,7 @@ from classify import (
     is_transient_api_error,
 )
 from config import REPAIR_RETRIES_KEY, repair_retries, tracked_papers
+from test_digest import SICI, parsed_commands
 from test_publish import ABSTRACT, _paper
 from test_repair_retry import (
     Store,
@@ -377,6 +379,8 @@ def test_a_review_request_prints_how_many_it_skipped_for_an_outage(path, flag, m
     assert skipped_lines(capsys.readouterr().out) == [
         f"[Review] skipped (transient API failure), resubmit with {flag}: 2"
     ]
+    key = "pmid" if flag == "--review" else "doi"  # what the flag takes
+    assert [{"flag": flag, "id": papers[n][key], "topic": "mCRC-MSI-H"} for n in (0, 2)] == main._REVIEW_OUTAGES
 
 
 @pytest.mark.parametrize("path", ["review_requested", "review_dois"])
@@ -389,9 +393,14 @@ def test_a_review_request_with_no_outage_prints_no_skipped_count(path, monkeypat
     assert skipped_lines(capsys.readouterr().out) == []
 
 
+def skip(n: int, topic: str = "mCRC-MSI-H") -> dict:
+    """What _classified_for_review records for test paper `n` sent with --review under `topic`."""
+    return {"flag": "--review", "id": f"5810000{n}", "topic": topic}
+
+
 def test_a_digest_pick_skipped_for_an_outage_is_counted_under_its_digest(monkeypatch, review, capsys):
-    """review_picks sends each digest's picks through review_requested, so the count is printed under the digest it
-    came from, once per topic; the digest is still closed, so this line is how the maintainer learns to resubmit."""
+    """review_picks sends each digest's picks through review_requested, and prints the digest's count once it is
+    done, over all its topics; the digest is still closed, so this line is how the maintainer learns to resubmit."""
     _, issues = review
     by_pmid = {f"5810000{n}": paper(n) for n in (1, 2, 3)}
     monkeypatch.setattr(main, "efetch", lambda pmids: [by_pmid[p] for p in pmids])
@@ -415,12 +424,10 @@ def test_a_digest_pick_skipped_for_an_outage_is_counted_under_its_digest(monkeyp
     assert main.review_picks(outages=outages) is True
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "[Digest] #7: 3 paper(s) ticked"
-    assert skipped_lines("\n".join(lines)) == [
-        "[Review] skipped (transient API failure), resubmit with --review: 2",
-        "[Review] skipped (transient API failure), resubmit with --review: 1",
-    ]
-    finish.assert_called_once_with(7, 3, 0, 3)  # both topics' skips reach the closing comment
-    assert [p["doi"] for p in outages] == [doi(1), doi(2), doi(3)]
+    assert skipped_lines("\n".join(lines)) == ["[Review] skipped (transient API failure), resubmit with --review: 3"]
+    both = [skip(1), skip(2), skip(3, "mCRC-RAS-wt")]
+    finish.assert_called_once_with(7, 3, 0, both)  # both topics' skips reach the closing comment
+    assert outages == both
     issues.assert_called_with([], dry_run=False)
 
 
@@ -435,10 +442,10 @@ def digests(monkeypatch, picks: dict[int, dict[str, list[str]]]) -> MagicMock:
     return finish
 
 
-def test_each_digest_counts_only_its_own_skips_and_the_run_adds_them_up(monkeypatch, review):
+def test_each_digest_counts_only_its_own_skips_and_the_run_adds_them_up(monkeypatch, review, capsys):
     """Digest #8 comes after #7 in the same run: its comment counts its one skip, not #7's three, and the total for
     the run summary is all four. #9 has no skip, only a PMID PubMed does not know: that is an issue not opened but
-    not an outage, so it passes 0 and its comment has no resubmit sentence."""
+    not an outage, so it passes no skip, its comment has no resubmit sentence and the log has no skipped line."""
     finish = digests(
         monkeypatch,
         {
@@ -450,13 +457,19 @@ def test_each_digest_counts_only_its_own_skips_and_the_run_adds_them_up(monkeypa
     use(monkeypatch, Api({doi(n): [status_error(529)] for n in (1, 2, 3, 5)}))
     outages: list[dict] = []
     assert main.review_picks(outages=outages) is True
-    assert [c.args for c in finish.call_args_list] == [(7, 3, 0, 3), (8, 2, 1, 1), (9, 2, 1, 0)]
-    assert [p["doi"] for p in outages] == [doi(1), doi(2), doi(3), doi(5)]
+    seven = [skip(1), skip(2), skip(3, "mCRC-RAS-wt")]
+    assert [c.args for c in finish.call_args_list] == [(7, 3, 0, seven), (8, 2, 1, [skip(5)]), (9, 2, 1, [])]
+    assert outages == [*seven, skip(5)]
+    assert skipped_lines(capsys.readouterr().out) == [  # one line a digest, none for #9
+        "[Review] skipped (transient API failure), resubmit with --review: 3",
+        "[Review] skipped (transient API failure), resubmit with --review: 1",
+    ]
 
 
-def test_a_failed_digest_is_not_counted_since_the_next_run_sends_it_again(monkeypatch, review):
+def test_a_failed_digest_is_not_counted_since_the_next_run_sends_it_again(monkeypatch, review, capsys):
     """#7's first topic hits an outage, then its second topic fails outright: #7 keeps its label and is read again
-    next run, so its skip is neither in a comment nor in the run total. #8 after it is counted as usual."""
+    next run, so its skip is neither in a comment nor in the run total, and its log line says no one needs to act.
+    #8 after it is counted as usual, and asks for a resubmit since it is closed."""
     finish = digests(
         monkeypatch, {7: {"mCRC-MSI-H": ["58100001"], "mCRC-RAS-wt": ["58100009"]}, 8: {"mCRC-MSI-H": ["58100002"]}}
     )
@@ -471,8 +484,69 @@ def test_a_failed_digest_is_not_counted_since_the_next_run_sends_it_again(monkey
     use(monkeypatch, Api({doi(1): [status_error(529)], doi(2): [status_error(529)]}))
     outages: list[dict] = []
     assert main.review_picks(outages=outages) is False
-    assert [c.args for c in finish.call_args_list] == [(8, 1, 0, 1)]
-    assert [p["doi"] for p in outages] == [doi(2)]
+    assert [c.args for c in finish.call_args_list] == [(8, 1, 0, [skip(2)])]
+    assert outages == [skip(2)]
+    assert skipped_lines(capsys.readouterr().out) == [
+        "[Review] skipped (transient API failure) in failed digest: 1;"
+        " digest will be resent automatically next round, no manual action needed",
+        "[Review] skipped (transient API failure), resubmit with --review: 1",
+    ]
+
+
+def test_a_failed_digest_with_no_outage_prints_no_skipped_line(monkeypatch, review, capsys):
+    finish = digests(monkeypatch, {7: {"mCRC-MSI-H": ["58100001"]}})
+    monkeypatch.setattr(main, "efetch", MagicMock(side_effect=RuntimeError("PubMed down")))
+    assert main.review_picks() is False
+    finish.assert_not_called()
+    assert skipped_lines(capsys.readouterr().out) == []
+
+
+@pytest.mark.parametrize("entry", ["review_picks", "review_requested", "review_dois"])
+def test_a_run_starts_with_none_of_the_skips_of_an_earlier_run_in_the_same_process(entry, monkeypatch, review):
+    """The scheduled run's review_picks fills _REVIEW_OUTAGES with an outage; a later run in the same process, with
+    no outage of its own, starts from nothing instead of carrying the earlier run's skips."""
+    picks = {7: {"mCRC-MSI-H": ["58100001", "58100002"]}}
+    digests(monkeypatch, picks)
+    monkeypatch.setattr(main, "load_congress_paper", lambda d: paper(int(d.rsplit("-", 1)[1])))
+    use(monkeypatch, Api({doi(1): [status_error(529)]}))
+    assert main.review_picks() is True
+    assert [skip(1)] == main._REVIEW_OUTAGES
+
+    finish = digests(monkeypatch, picks)  # fresh papers, as PubMed would return: the first run marked paper 1
+    use(monkeypatch, Api({}))
+    if entry == "review_picks":
+        assert main.review_picks() is True
+        assert finish.call_args.args == (7, 2, 2, [])
+    elif entry == "review_requested":
+        assert main.review_requested(["58100001"], "mCRC-MSI-H") == 1
+    else:
+        assert main.review_dois([doi(1)], "mCRC-MSI-H") == 1
+    assert main._REVIEW_OUTAGES == []
+
+
+def test_a_failed_digest_counts_only_its_own_skips(monkeypatch, review, capsys):
+    """#7 is closed with two skips; #8 after it hits an outage and then fails outright. #8's line counts its own
+    one skip, not the two #7 already added to the run."""
+    finish = digests(
+        monkeypatch,
+        {7: {"mCRC-MSI-H": ["58100001", "58100002"]}, 8: {"mCRC-MSI-H": ["58100003"], "mCRC-RAS-wt": ["58100009"]}},
+    )
+    by_pmid = {f"5810000{n}": paper(n) for n in (1, 2, 3)}
+
+    def efetch(pmids):
+        if "58100009" in pmids:
+            raise RuntimeError("PubMed down")
+        return [by_pmid[p] for p in pmids]
+
+    monkeypatch.setattr(main, "efetch", efetch)
+    use(monkeypatch, Api({doi(n): [status_error(529)] for n in (1, 2, 3)}))
+    assert main.review_picks() is False
+    assert [c.args for c in finish.call_args_list] == [(7, 2, 0, [skip(1), skip(2)])]
+    assert skipped_lines(capsys.readouterr().out) == [
+        "[Review] skipped (transient API failure), resubmit with --review: 2",
+        "[Review] skipped (transient API failure) in failed digest: 1;"
+        " digest will be resent automatically next round, no manual action needed",
+    ]
 
 
 # --- the run summary -------------------------------------------------------------------------------------------------
@@ -491,46 +565,70 @@ def scan(monkeypatch):
     monkeypatch.setattr(main, "check_run_lock", lambda: None)
 
 
-def pipeline_lines(capsys) -> list[str]:
-    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("[Pipeline]")]
+# A congress abstract too, though digest picks are PMIDs: the list prints whichever flag a skip was asked with.
+SKIPPED = [skip(1), skip(3, "mCRC-RAS-wt"), {"flag": "--review-doi", "id": SICI, "topic": "mCRC-MSI-H"}]
+RESUBMIT_LINES = [
+    "  [Resubmit] PMID 58100001 (mCRC-MSI-H): python main.py --review 58100001 --topic mCRC-MSI-H",
+    "  [Resubmit] PMID 58100003 (mCRC-RAS-wt): python main.py --review 58100003 --topic mCRC-RAS-wt",
+    f"  [Resubmit] DOI {SICI} (mCRC-MSI-H): python main.py --review-doi {shlex.quote(SICI)} --topic mCRC-MSI-H",
+]
+PARSED = [(["58100001"], None, "mCRC-MSI-H"), (["58100003"], None, "mCRC-RAS-wt"), (None, [SICI], "mCRC-MSI-H")]
 
 
-@pytest.mark.parametrize("count", [3, 0])
-def test_the_run_summary_reports_the_digest_skips_right_after_its_counts(count, monkeypatch, scan, capsys):
+def reparsed(out: str) -> list[tuple]:
+    """(--review, --review-doi, --topic) of every command in `out`, as main.py's parser reads it."""
+    return [(a.review, a.review_doi, a.topic) for a in parsed_commands(out)]
+
+
+@pytest.mark.parametrize("skipped", [SKIPPED, []], ids=["skips", "none"])
+def test_the_run_summary_lists_the_digest_skips_right_after_its_counts(skipped, monkeypatch, scan, capsys):
     monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [paper(1)])
     monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False: list(research))
-    main.run_pipeline(dry_run=True, review_outages=count)
-    lines = pipeline_lines(capsys)
+    main.run_pipeline(dry_run=True, review_outages=skipped)
+    out = capsys.readouterr().out
+    lines = out.splitlines()
     summary = next(i for i, line in enumerate(lines) if "skipped after auto-review" in line)
-    if count:
-        assert lines[summary + 1] == f"[Pipeline] 3 {RERUN}"
-    assert sum(RERUN in line for line in lines) == (1 if count else 0)
+    if skipped:
+        assert lines[summary + 1 : summary + 5] == [f"[Pipeline] 3 {RERUN}", *RESUBMIT_LINES]
+    assert sum(RERUN in line for line in lines) == (1 if skipped else 0)
+    assert reparsed(out) == (PARSED if skipped else [])
 
 
 @pytest.mark.parametrize(
     "ending",
     ["no candidates", "no high-relevance paper", "out of conference season"],
 )
-@pytest.mark.parametrize("count", [2, 0])
-def test_a_run_without_the_summary_still_reports_the_digest_skips(ending, count, monkeypatch, scan, capsys):
+@pytest.mark.parametrize("skipped", [SKIPPED[:2], []], ids=["skips", "none"])
+def test_a_run_without_the_summary_still_lists_the_digest_skips(ending, skipped, monkeypatch, scan, capsys):
     monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [] if ending == "no candidates" else [paper(1)])
     monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False: [])
     monkeypatch.setattr(main, "is_conference_season", lambda: (ending != "out of conference season", "ASCO"))
-    main.run_pipeline(dry_run=True, daily_mode=True, review_outages=count)
-    lines = pipeline_lines(capsys)
+    main.run_pipeline(dry_run=True, daily_mode=True, review_outages=skipped)
+    out = capsys.readouterr().out
+    lines = out.splitlines()
     assert not any("skipped after auto-review" in line for line in lines)
-    assert [line for line in lines if RERUN in line] == ([f"[Pipeline] 2 {RERUN}"] if count else [])
+    rerun = [i for i, line in enumerate(lines) if RERUN in line]
+    if skipped:
+        assert len(rerun) == 1
+        assert lines[rerun[0] : rerun[0] + 3] == [f"[Pipeline] 2 {RERUN}", *RESUBMIT_LINES[:2]]
+    else:
+        assert rerun == [] and "[Resubmit]" not in out
+    assert reparsed(out) == (PARSED[:2] if skipped else [])
 
 
 def test_main_hands_the_digest_skips_to_the_run_summary(monkeypatch, review, scan, capsys):
-    """The scheduled run end to end: review_picks closes the digest with the count, then the scan reports it."""
+    """The scheduled run end to end: review_picks closes the digest with its skips, then the scan lists them."""
     finish = digests(monkeypatch, {7: {"mCRC-MSI-H": ["58100001", "58100002"], "mCRC-RAS-wt": ["58100003"]}})
     use(monkeypatch, Api({doi(1): [status_error(529)], doi(3): [connection_error()]}))
     monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [])
     monkeypatch.setattr("sys.argv", ["main.py"])
     main.main()
-    finish.assert_called_once_with(7, 3, 1, 2)
-    assert [line for line in pipeline_lines(capsys) if RERUN in line] == [f"[Pipeline] 2 {RERUN}"]
+    finish.assert_called_once_with(7, 3, 1, SKIPPED[:2])
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    rerun = lines.index(f"[Pipeline] 2 {RERUN}")
+    assert lines[rerun + 1 : rerun + 3] == RESUBMIT_LINES[:2]
+    assert reparsed(out) == PARSED[:2]
 
 
 # --- the pipeline against the local database -------------------------------------------------------------------------

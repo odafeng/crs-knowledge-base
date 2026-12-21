@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Sequence
 from datetime import date, datetime
 
 from anthropic import Anthropic
@@ -40,7 +41,7 @@ from content_store import (
     require_writer_ready,
 )
 from create_issues import create_issues
-from digest import accepted_digests, finish, picked
+from digest import accepted_digests, finish, picked, resubmit_command, skip_label
 from fetch_pubmed import efetch, fetch_backfill, fetch_pubmed, resolve_dois
 from fetch_rss import AllFeedsFailedError, fetch_rss
 from news_writer import write_news_for_new
@@ -312,34 +313,40 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     print("\n[Pipeline] Updated tracking files.")
 
 
-# Every paper _classified_for_review has left without an issue in this process (#581). review_picks counts what one
-# digest adds to it, so review_requested keeps its signature and return value.
+# Every paper _classified_for_review has left without an issue in this run (#581), as {"flag", "id", "topic"}: the
+# review flag, the PMID or DOI it takes, and the topic. Each run clears it where it starts; review_picks counts what
+# one digest adds to it, so review_requested keeps its return value.
 _REVIEW_OUTAGES: list[dict] = []
 
 
-def _classified_for_review(papers: list[dict], flag: str) -> list[dict]:
+def _classified_for_review(papers: list[dict], flag: str, announce: bool = True) -> list[dict]:
     """The papers a maintainer's review request can open an issue for.
 
     One the classification API could not reach (#581) gets no issue: it is not a parse failure, and update_tracking
     leaves its tracking as it was, so asking again classifies it again. How many were skipped is printed when any
-    were, with the flag (`--review` or `--review-doi`) that sends them again."""
+    were, with the flag (`--review` or `--review-doi`) that sends them again, unless `announce` is False: a digest
+    prints its own count once it knows whether it will be read again."""
     skipped = [p for p in papers if p.get("classify_outage")]
-    _REVIEW_OUTAGES.extend(skipped)
+    key = "pmid" if flag == "--review" else "doi"
+    _REVIEW_OUTAGES.extend({"flag": flag, "id": p[key], "topic": p["topic"]} for p in skipped)
     for p in skipped:
         print(f"[Review] AI classification API unavailable, no issue opened; ask again: {p.get('title', '')[:60]}")
-    if skipped:
+    if skipped and announce:
         print(f"[Review] skipped (transient API failure), resubmit with {flag}: {len(skipped)}")
     return [p for p in papers if not p.get("classify_outage")]
 
 
 @paper_watch_lock()  # one run at a time, through its tracking write (#570)
-def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int:
+def review_requested(pmids: list[str], topic: str, dry_run: bool = False, in_digest: bool = False) -> int:
     """Classify papers the maintainer names and open a review issue for each, whatever the score (#214).
 
     The scan never revisits a tracked paper, so this is the way back for one whose review
     issue failed to open, or one that scored under the threshold but belongs on the site.
     Nothing is published without review. Returns how many review issues were opened.
+    `in_digest`: called by review_picks for one topic of a digest, which keeps the run's outages and reports them.
     """
+    if not in_digest:
+        _REVIEW_OUTAGES.clear()
     papers = efetch(pmids)
     missing = set(pmids) - {p["pmid"] for p in papers}
     if missing:
@@ -355,7 +362,7 @@ def review_requested(pmids: list[str], topic: str, dry_run: bool = False) -> int
             f"維護者指定送審（AI 評分 {score if score is not None else '—'}/5）",
             *evaluate_paper_gate(p, AUTO_PUBLISH_TOPICS).reasons,
         ]
-    opened = create_issues(_classified_for_review(papers, "--review"), dry_run=dry_run)
+    opened = create_issues(_classified_for_review(papers, "--review", announce=not in_digest), dry_run=dry_run)
     if not dry_run:
         update_tracking(papers, [], date.today().isoformat())
     USAGE.report()
@@ -370,6 +377,7 @@ def review_dois(dois: list[str], topic: str, dry_run: bool = False) -> int:
     published. The abstract checked by the gate is the file under data/congress-abstracts/,
     not a publisher page. Every candidate is marked as a conference abstract.
     """
+    _REVIEW_OUTAGES.clear()
     papers = []
     for doi in dois:
         paper = load_congress_paper(doi)
@@ -395,9 +403,10 @@ def review_picks(dry_run: bool = False, outages: list[dict] | None = None) -> bo
     """Send the papers ticked on accepted digest issues to review (#218). Returns False if anything failed.
 
     A digest that fails keeps its label, so the next run tries it again. Picks of a finished digest that the
-    classification API could not reach (#581) are counted in its closing comment and added to `outages`, for the
+    classification API could not reach (#581) are listed in its closing comment and added to `outages`, for the
     run summary; a failed digest's are not, since the next run sends them again.
     """
+    _REVIEW_OUTAGES.clear()
     digests = accepted_digests()
     if digests is None:
         print("[Digest] Could not list digest issues", file=sys.stderr)
@@ -409,27 +418,39 @@ def review_picks(dry_run: bool = False, outages: list[dict] | None = None) -> bo
         print(f"[Digest] #{issue['number']}: {sent} paper(s) ticked")
         start = len(_REVIEW_OUTAGES)
         try:
-            opened = sum(review_requested(pmids, topic, dry_run=dry_run) for topic, pmids in picks.items())
+            opened = sum(
+                review_requested(pmids, topic, dry_run=dry_run, in_digest=True) for topic, pmids in picks.items()
+            )
         except Exception as e:  # one digest's failure should not stop the scan or the other digests
             print(f"[Digest] #{issue['number']} failed, will retry next run: {e}", file=sys.stderr)
+            if len(_REVIEW_OUTAGES) > start:
+                print(
+                    f"[Review] skipped (transient API failure) in failed digest: {len(_REVIEW_OUTAGES) - start};"
+                    " digest will be resent automatically next round, no manual action needed"
+                )
             ok = False
             continue
         skipped = _REVIEW_OUTAGES[start:]
+        if skipped:
+            print(f"[Review] skipped (transient API failure), resubmit with --review: {len(skipped)}")
         if outages is not None:
             outages.extend(skipped)
         if not dry_run:
-            finish(issue["number"], sent, opened, len(skipped))
+            finish(issue["number"], sent, opened, skipped)
     return ok
 
 
-def _print_review_outages(count: int) -> None:
-    """Digest picks the classification API could not reach this run (#581), printed with every way the run ends."""
-    if count:
-        print(f"[Pipeline] {count} skipped (transient API failure), no issue opened, rerun --review")
+def _print_review_outages(skipped: Sequence[dict]) -> None:
+    """Digest picks the classification API could not reach this run (#581), printed with every way the run ends,
+    each with the command that sends it to review again."""
+    if skipped:
+        print(f"[Pipeline] {len(skipped)} skipped (transient API failure), no issue opened, rerun --review")
+    for skip in skipped:
+        print(f"  [Resubmit] {skip_label(skip)} ({skip['topic']}): {resubmit_command(skip)}")
 
 
 @paper_watch_lock()  # one run at a time, from reading the tracked state to writing it (#570)
-def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, reldate=None, review_outages=0):
+def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, reldate=None, review_outages=()):
     """Run the full paper-watch pipeline.
 
     Sources: PubMed (primary) + RSS feeds (supplementary).
@@ -437,7 +458,7 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
 
     bootstrap: if True, use a 730-day PubMed window to seed a new topic.
     reldate: a one-off wider PubMed window in days, to catch papers an earlier query missed.
-    review_outages: digest picks review_picks left without an issue before this scan, reported with the summary.
+    review_outages: digest picks review_picks left without an issue before this scan, listed with the summary.
     """
     # In daily mode (conference cron), check if we're in conference season
     if daily_mode:
@@ -635,7 +656,8 @@ def fill_domains() -> None:
         print(f"[Backfill] WARN: domains not filled: {e}", file=sys.stderr)
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    """The command line; digest.resubmit_command writes commands for it (#581)."""
     parser = argparse.ArgumentParser(
         description="Seminar Hegemon Paper Watch Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -676,6 +698,11 @@ Examples:
         action="store_true",
         help="Write the Chinese summary of every paper with a DOI that has none, then stop",
     )
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     if args.summarize_missing:
@@ -715,7 +742,7 @@ Examples:
         daily_mode=args.daily,
         bootstrap=args.bootstrap,
         reldate=args.reldate,
-        review_outages=len(review_outages),
+        review_outages=review_outages,
     )
 
     # Fail loudly if every journal feed errored — never silently green again.
