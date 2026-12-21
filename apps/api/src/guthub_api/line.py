@@ -24,7 +24,9 @@ page-view count can tell the daily report how many views came from LINE (ADR-005
 plain.
 
 Mondays at 08:00 Taiwan time, line-weekly sends the maintainer follower counts, the past seven broadcasts and this
-month's quota. The same numbers are on /admin/line-followers.
+month's quota. The same numbers are on /admin/line-followers. It goes out once per Taipei week (#569): the job claims
+the week in app.line_weekly_sends with a retry key and the rendered text, and every retry pushes that stored text with
+that key, so a retry after a partial send does not deliver the report twice.
 """
 
 import calendar
@@ -66,6 +68,12 @@ logger = logging.getLogger("guthub_api.line")
 def line_day(now: datetime) -> date:
     """The day line-daily claims in app.line_broadcasts: the day before the run (#114). Not the heading's date."""
     return now.astimezone(TAIPEI).date() - timedelta(days=1)
+
+
+def line_week(now: datetime) -> date:
+    """The week line-weekly claims in app.line_weekly_sends: the Monday of `now`'s Taipei week (#569)."""
+    day = now.astimezone(TAIPEI).date()
+    return day - timedelta(days=day.weekday())
 
 
 def message(pick: Candidate, day: date, origin: str, source: str = PUSH_SOURCE) -> str:
@@ -223,12 +231,23 @@ def _get(
         return 0, None
 
 
-def _post(base: str, token: str, path: str, payload: dict[str, Any], *, timeout: float = TIMEOUT) -> int:
+def _post(
+    base: str,
+    token: str,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = TIMEOUT,
+    retry_key: str | None = None,
+) -> int:
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    if retry_key is not None:
+        headers["X-Line-Retry-Key"] = retry_key
     request = urllib.request.Request(
         _url(base, path),
         data=json.dumps(payload).encode(),
         method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -585,16 +604,44 @@ def deliver_weekly(
     now: datetime | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Build the Monday report and push it to the maintainer. Dry-run reads LINE and sends nothing."""
+    """Build the Monday report and push it to the maintainer, once per Taipei week (#569).
+
+    Dry-run reads LINE, sends nothing and records nothing. Without a maintainer nothing is claimed either, so the
+    week can still be sent once one is set. Otherwise the week is claimed with the text and a retry key; a week
+    already sent (a rerun, also later that week) is already-sent. A failed push leaves sent_at null, and the retry
+    pushes the stored text with the stored key, so LINE answers 409 if an earlier attempt did go out."""
+    moment = now if now is not None else datetime.now(TAIPEI)
+    week = line_week(moment)
     with psycopg.connect(url, autocommit=True) as conn:
-        stats = weekly_stats(conn, base, token, now, strict=True)
-    text = stats["summary"]
-    if dry_run:
-        return {"status": "dry-run", "text": text}
-    alert = alert_maintainer(base, maintainer, text)
-    if alert != "sent":
-        return {"status": "alert-failed", "alert": alert, "text": text}
-    return {"status": "sent", "text": text}
+        stats = weekly_stats(conn, base, token, moment, strict=True)
+        text = stats["summary"]
+        if dry_run:
+            return {"status": "dry-run", "text": text}
+        if maintainer is None or not maintainer.token or not maintainer.user_id:
+            return {"status": "alert-failed", "alert": "unconfigured", "text": text}
+        cur = conn.cursor(row_factory=dict_row)
+        cur.execute(
+            "insert into app.line_weekly_sends (week, body) values (%s, %s) on conflict (week) do nothing", (week, text)
+        )
+        claim = cur.execute(
+            "select retry_key, body, sent_at from app.line_weekly_sends where week = %s", (week,)
+        ).fetchone()
+        assert claim is not None
+        body = claim["body"]
+        if claim["sent_at"] is not None:
+            return {"status": "already-sent", "week": week.isoformat()}
+        status = _post(
+            base,
+            maintainer.token,
+            "/v2/bot/message/push",
+            {"to": maintainer.user_id, "messages": [{"type": "text", "text": body}]},
+            retry_key=str(claim["retry_key"]),
+        )
+        # 409: LINE already accepted this retry key, i.e. an earlier attempt went out.
+        if status not in (200, 409):
+            return {"status": "alert-failed", "alert": "failed", "text": body}
+        cur.execute("update app.line_weekly_sends set sent_at = now() where week = %s", (week,))
+    return {"status": "sent", "text": body}
 
 
 def broadcast_daily(

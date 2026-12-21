@@ -1,6 +1,7 @@
 """The LINE daily broadcast (G3 #114) against a mock LINE API and the real database. Needs GUTHUB_TEST_DATABASE_URL;
 skips without it unless GUTHUB_REQUIRE_DB=1. No test sends a real message."""
 
+import functools
 import json
 import os
 import threading
@@ -23,6 +24,7 @@ from guthub_api.line import (
     compose,
     compose_window,
     deliver_weekly,
+    line_week,
     message,
     project_month_end,
     reply_text,
@@ -60,6 +62,7 @@ class MockLine:
         self.requests: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []
         self.statuses: list[int] = []
+        self.push_statuses: list[int] = []
         self.accepted: set[str] = set()
         self.quota: dict[str, Any] = {"type": "none"}
         self.quota_status: int | None = None
@@ -104,15 +107,20 @@ class MockLine:
             def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 key = self.headers.get("X-Line-Retry-Key", "")
-                line.requests.append(
-                    {"path": self.path, "auth": self.headers.get("Authorization"), "key": key, "body": body}
-                )
+                record = {"path": self.path, "auth": self.headers.get("Authorization"), "key": key, "body": body}
+                line.requests.append(record)
                 if self.path == "/v2/bot/message/push":
-                    status = 200
+                    # A push without a retry key (the maintainer alerts) is always taken; one with a key is refused
+                    # with 409 once LINE has accepted that key, like a broadcast.
+                    refused = key and key in line.accepted
+                    status = line.push_statuses.pop(0) if line.push_statuses else (409 if refused else 200)
+                    if status == 200 and key:
+                        line.accepted.add(key)
                 else:
                     status = line.statuses.pop(0) if line.statuses else (409 if key in line.accepted else 200)
                     if status == 200:
                         line.accepted.add(key)
+                record["status"] = status
                 self.send_response(status)
                 self.send_header("content-length", "2")
                 self.end_headers()
@@ -484,7 +492,15 @@ def test_a_quota_outage_does_not_broadcast(day: date, line: tuple[str, MockLine]
     assert sql("select 1 from app.line_broadcasts where day = %s", (day,)) == []
 
 
-def test_weekly_report_uses_the_maintainer_account(line: tuple[str, MockLine]) -> None:
+@pytest.fixture
+def weekly_sends() -> Iterator[None]:
+    """app.line_weekly_sends holds one row per Taipei week; the weekly tests start and end with it empty."""
+    sql("delete from app.line_weekly_sends")
+    yield
+    sql("delete from app.line_weekly_sends")
+
+
+def test_weekly_report_uses_the_maintainer_account(line: tuple[str, MockLine], weekly_sends: None) -> None:
     # 15:30 UTC is 00:30 the next day in Japan and 23:30 the same day in Taipei, so the two calendars differ.
     now = datetime(2026, 12, 1, 15, 30, tzinfo=UTC)
     sent_day = date(2026, 11, 24)  # inside the Taipei week, outside a week that ended on the Japan date
@@ -511,6 +527,10 @@ def test_weekly_report_uses_the_maintainer_account(line: tuple[str, MockLine]) -
         assert result["status"] == "sent"
         [push] = [request for request in mock.requests if request["path"] == "/v2/bot/message/push"]
         assert push["auth"] == f"Bearer {MAINTAINER}" and push["body"]["to"] == MAINTAINER_USER
+        # Claimed on the Monday of the Taipei week (Tuesday 1 December, 23:30), with the key the push carried.
+        assert sql("select week, retry_key::text from app.line_weekly_sends where sent_at is not null") == [
+            (date(2026, 11, 30), push["key"])
+        ]
         assert all(request["auth"] != f"Bearer {TOKEN}" for request in mock.requests)
         assert any(read["auth"] == f"Bearer {TOKEN}" and "date=20261201" in read["path"] for read in mock.reads)
         missed = deliver_weekly(API_DB_URL, TOKEN, None, base=base, now=now)
@@ -524,6 +544,125 @@ def test_the_weekly_job_needs_the_reader_token(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.delenv("GUTHUB_LINE_CHANNEL_ACCESS_TOKEN", raising=False)
     assert maintenance.main(["line-weekly"]) == 1
     assert maintenance.main(["line-weekly", "--dry-run"]) == 1
+
+
+MONDAY = datetime(2026, 12, 21, 8, tzinfo=TAIPEI)
+
+
+def _weekly(base: str, now: datetime, maintainer: Maintainer | None = None, **kwargs: Any) -> dict[str, Any]:
+    chosen = maintainer if maintainer is not None else Maintainer(MAINTAINER, MAINTAINER_USER)
+    return deliver_weekly(API_DB_URL, TOKEN, chosen, base=base, now=now, **kwargs)
+
+
+def _pushes(mock: MockLine) -> list[dict[str, Any]]:
+    return [request for request in mock.requests if request["path"] == "/v2/bot/message/push"]
+
+
+def _weekly_rows() -> list[Any]:
+    return sql("select week, retry_key, body, sent_at from app.line_weekly_sends order by week")
+
+
+def test_the_weekly_week_is_the_taipei_monday() -> None:
+    # 16:30 UTC on Sunday 20 December is 00:30 on Monday 21 December in Taipei: a new week.
+    assert line_week(datetime(2026, 12, 20, 16, 30, tzinfo=UTC)) == date(2026, 12, 21)
+    # 15:59 UTC is still Sunday 23:59 in Taipei: the week that began on the 14th.
+    assert line_week(datetime(2026, 12, 20, 15, 59, tzinfo=UTC)) == date(2026, 12, 14)
+    assert line_week(datetime(2026, 12, 27, 23, 59, tzinfo=TAIPEI)) == date(2026, 12, 21)
+
+
+def test_a_weekly_run_late_on_utc_sunday_claims_the_taipei_monday(
+    line: tuple[str, MockLine], weekly_sends: None
+) -> None:
+    base, _ = line
+    assert _weekly(base, datetime(2026, 12, 20, 16, 30, tzinfo=UTC))["status"] == "sent"
+    assert [row[0] for row in _weekly_rows()] == [date(2026, 12, 21)]
+
+
+@pytest.mark.parametrize("failure", [500, 400])
+def test_a_failed_weekly_push_is_retried_with_the_stored_key_and_text(
+    line: tuple[str, MockLine], weekly_sends: None, failure: int
+) -> None:
+    base, mock = line
+    mock.consumption = {"totalUsage": 600}
+    mock.push_statuses = [failure]
+    first = _weekly(base, MONDAY)
+    assert first["status"] == "alert-failed" and first["alert"] == "failed"
+    [(week, key, body, sent_at)] = _weekly_rows()
+    assert week == date(2026, 12, 21) and sent_at is None and "已用 600 則" in body
+    # The numbers move before the retry; the retry still sends what was claimed.
+    mock.consumption = {"totalUsage": 700}
+    retry = _weekly(base, MONDAY + timedelta(minutes=5))
+    assert retry == {"status": "sent", "text": body}
+    pushes = _pushes(mock)
+    assert [push["status"] for push in pushes] == [failure, 200]
+    assert [push["key"] for push in pushes] == [str(key), str(key)]
+    assert [push["body"]["messages"][0]["text"] for push in pushes] == [body, body]
+    assert all(push["auth"] == f"Bearer {MAINTAINER}" and push["body"]["to"] == MAINTAINER_USER for push in pushes)
+    [(_, _, _, sent_at)] = _weekly_rows()
+    assert sent_at is not None
+
+
+def test_a_second_weekly_run_in_the_same_taipei_week_sends_nothing(
+    line: tuple[str, MockLine], weekly_sends: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base, mock = line
+    assert _weekly(base, MONDAY)["status"] == "sent"
+    assert _weekly(base, MONDAY + timedelta(hours=1)) == {"status": "already-sent", "week": "2026-12-21"}
+    wednesday = MONDAY + timedelta(days=2)
+    assert _weekly(base, wednesday) == {"status": "already-sent", "week": "2026-12-21"}
+    assert len(_pushes(mock)) == 1
+    # The scheduled job exits 0 on a week already sent (only LINE's address and the clock are swapped in).
+    monkeypatch.setenv("GUTHUB_DATABASE_URL", API_DB_URL)
+    monkeypatch.setenv("GUTHUB_LINE_CHANNEL_ACCESS_TOKEN", TOKEN)
+    monkeypatch.setenv("GUTHUB_MAINTAINER_LINE_TOKEN", MAINTAINER)
+    monkeypatch.setenv("GUTHUB_MAINTAINER_LINE_USER_ID", MAINTAINER_USER)
+    monkeypatch.setattr(maintenance, "deliver_weekly", functools.partial(deliver_weekly, base=base, now=wednesday))
+    capsys.readouterr()
+    assert maintenance.main(["line-weekly"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already-sent"
+    assert len(_pushes(mock)) == 1 and len(_weekly_rows()) == 1
+
+
+def test_a_weekly_key_line_already_took_counts_as_sent(line: tuple[str, MockLine], weekly_sends: None) -> None:
+    # LINE accepted the push but the job died before recording it: the retry gets 409 for the same key.
+    base, mock = line
+    key = uuid.uuid4()
+    sql(
+        "insert into app.line_weekly_sends (week, retry_key, body) values (%s, %s, 'stored report')",
+        (date(2026, 12, 21), key),
+    )
+    mock.accepted.add(str(key))
+    assert _weekly(base, MONDAY) == {"status": "sent", "text": "stored report"}
+    [push] = _pushes(mock)
+    assert push["status"] == 409 and push["key"] == str(key)
+    assert push["body"]["messages"][0]["text"] == "stored report"
+    [(_, _, _, sent_at)] = _weekly_rows()
+    assert sent_at is not None
+
+
+@pytest.mark.parametrize(
+    "maintainer", [None, Maintainer("", MAINTAINER_USER), Maintainer(MAINTAINER, "")], ids=["none", "token", "user"]
+)
+def test_a_weekly_dry_run_or_missing_maintainer_claims_nothing(
+    line: tuple[str, MockLine], weekly_sends: None, maintainer: Maintainer | None
+) -> None:
+    base, mock = line
+    assert _weekly(base, MONDAY, dry_run=True)["status"] == "dry-run"
+    missed = deliver_weekly(API_DB_URL, TOKEN, maintainer, base=base, now=MONDAY)
+    assert missed["status"] == "alert-failed" and missed["alert"] == "unconfigured"
+    assert _pushes(mock) == [] and _weekly_rows() == []
+    # Once the maintainer is set, the same week still goes out.
+    assert _weekly(base, MONDAY + timedelta(hours=1))["status"] == "sent"
+
+
+def test_the_next_monday_is_a_new_weekly_send(line: tuple[str, MockLine], weekly_sends: None) -> None:
+    base, mock = line
+    assert _weekly(base, MONDAY)["status"] == "sent"
+    assert _weekly(base, MONDAY + timedelta(days=7))["status"] == "sent"
+    rows = _weekly_rows()
+    assert [row[0] for row in rows] == [date(2026, 12, 21), date(2026, 12, 28)]
+    assert rows[0][1] != rows[1][1] and all(row[3] is not None for row in rows)
+    assert [push["key"] for push in _pushes(mock)] == [str(rows[0][1]), str(rows[1][1])]
 
 
 def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(line: tuple[str, MockLine]) -> None:
