@@ -1,12 +1,13 @@
 """Coverage and approval watch (G5 #116): findings from fixed samples, deduplication and unreachable sources."""
 
 import argparse
+import contextlib
 import io
 import json
 import re
 import sys
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
 from typing import Any
@@ -293,17 +294,33 @@ def test_reachable_sources_give_the_same_result_with_or_without_the_flag(
     ]
 
 
+def free_run_lock(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """main() takes the run lock first (#571); here it is always free. Returns the (url, key) of each lock taken.
+    The lock against a real database is tested in test_overlap_locks.py."""
+    taken: list[tuple[str, str]] = []
+
+    @contextlib.contextmanager
+    def try_run_lock(url: str, key: str) -> Iterator[bool]:
+        taken.append((url, key))
+        yield True
+
+    monkeypatch.setattr(watch, "try_run_lock", try_run_lock)
+    return taken
+
+
 @pytest.mark.parametrize(("flags", "status"), [([], 1), (["--defer-source-failure"], 0)])
 def test_main_defers_only_with_the_flag(
     flags: list[str], status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     issues = FakeIssues(existing=[])
+    locks = free_run_lock(monkeypatch)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
     monkeypatch.setattr(watch, "load_cards", lambda url: [TFDA_CARD])
     monkeypatch.setattr(watch, "fetch", fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA}))
     monkeypatch.setattr(watch, "GitHubIssues", lambda repo, dry_run: issues)
     monkeypatch.setattr(watch, "card_updater", lambda args: None)
     assert watch.main(["--database-url", "postgresql://unused", *flags]) == status
+    assert locks == [("postgresql://unused", watch.REGULATORY_WATCH_LOCK)]
     assert issues.created == [TFDA_TITLE]
     deferred = [line for line in json_lines(capsys.readouterr().out) if line.get("deferred")]
     assert len(deferred) == (1 if flags else 0)
@@ -459,7 +476,9 @@ def test_main_sends_the_user_agent_and_accept_to_the_list_the_export_and_the_rul
     monkeypatch.setattr(watch, "load_cards", lambda url: db.cards)
     monkeypatch.setattr(watch, "GitHubIssues", lambda repo, dry_run: issues)
     monkeypatch.setattr(watch, "card_updater", lambda args: db.apply)
+    locks = free_run_lock(monkeypatch)
     assert watch.main(["--database-url", "postgresql://unused", "--defer-source-failure"]) == 0
+    assert locks == [("postgresql://unused", watch.REGULATORY_WATCH_LOCK)]
     assert db.applied == ["9.27.20261101"]  # the PDF was read on the way
     assert sorted(request.full_url for request in sent) == sorted(replies)
     for request in sent:

@@ -34,6 +34,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from content_store import NEWSROOM_PIPELINE_LOCK, try_run_lock  # noqa: E402
 from display_title import SCHEMA as DISPLAY_TITLE_SCHEMA  # noqa: E402
 from display_title import event_text, generate  # noqa: E402
 from display_title import store as store_display_title  # noqa: E402
@@ -1044,19 +1045,33 @@ def main() -> int:
 
     import psycopg
 
-    with psycopg.connect(url, autocommit=True) as conn:
-        run(
-            conn,
-            flags=NewsroomFlags.from_env(),
-            today=datetime.now(TAIPEI).date(),
-            poll=lambda: poll_inbox_issues(repo, token=token, label=INBOX_LABEL),
-            repo=repo,
-            fetcher=default_fetcher,
-            model_caller=anthropic_caller,
-            revalidate_fn=revalidate,
-            collect=collect_sources,
-            title_caller=lambda: anthropic_caller()[0],
-        )
+    # One execution per slot (#571): the lock sits on its own connection, apart from the run's.
+    with try_run_lock(url, NEWSROOM_PIPELINE_LOCK) as acquired:
+        if acquired is False:
+            print(
+                json.dumps(
+                    {
+                        "job": "newsroom-pipeline",
+                        "event": "skipped",
+                        "reason": "another newsroom-pipeline execution is running",
+                    }
+                ),
+                flush=True,
+            )
+            return 0
+        with psycopg.connect(url, autocommit=True) as conn:
+            run(
+                conn,
+                flags=NewsroomFlags.from_env(),
+                today=datetime.now(TAIPEI).date(),
+                poll=lambda: poll_inbox_issues(repo, token=token, label=INBOX_LABEL),
+                repo=repo,
+                fetcher=default_fetcher,
+                model_caller=anthropic_caller,
+                revalidate_fn=revalidate,
+                collect=collect_sources,
+                title_caller=lambda: anthropic_caller()[0],
+            )
     # run() printed the one numbers-only summary line. Titles, URLs and gate reasons stay in app.news_runs and on
     # /admin/newsroom/, never in the log (ADR-0048).
     return 0

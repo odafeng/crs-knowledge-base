@@ -59,6 +59,7 @@ from zoneinfo import ZoneInfo
 
 import nhi_auto_update
 import nhi_rules
+from content_store import REGULATORY_WATCH_LOCK, try_run_lock
 
 NHI_LIST = "https://info.nhi.gov.tw/api/iode0000s01/Dataset?rId=A21030000I-E41001-001"
 TFDA_LICENCES = "https://data.fda.gov.tw/data/opendata/export/37/json"
@@ -597,13 +598,18 @@ def main(argv: list[str] | None = None) -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if not repo:
         parser.error("GITHUB_REPOSITORY is required")
-    return run(
-        load_cards(args.database_url),
-        fetch,
-        GitHubIssues(repo, args.dry_run),
-        card_updater(args),
-        defer_source_failure=args.defer_source_failure,
-    )
+    # A Scheduler retry can start while the first execution still runs, and 09:00 and 12:00 share the key (#571).
+    with try_run_lock(args.database_url, REGULATORY_WATCH_LOCK) as acquired:
+        if acquired is False:
+            print(json.dumps({"job": "regulatory-watch", "skipped": "another regulatory-watch execution is running"}))
+            return 0
+        return run(
+            load_cards(args.database_url),
+            fetch,
+            GitHubIssues(repo, args.dry_run),
+            card_updater(args),
+            defer_source_failure=args.defer_source_failure,
+        )
 
 
 def card_updater(args: argparse.Namespace) -> Apply:
