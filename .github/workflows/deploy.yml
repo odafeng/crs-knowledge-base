@@ -381,6 +381,7 @@ jobs:
             --member="serviceAccount:$WORKER_RUNTIME" --role=roles/run.invoker --format=none
           ARGS=(--project="$PROJECT" --location="$REGION" --schedule="0 16 * * *" --time-zone="Asia/Taipei"
             --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/paper-watch:run"
+            --max-retry-attempts=3 --min-backoff=30s --max-backoff=300s --max-retry-duration=900s --attempt-deadline=60s
             --http-method=POST --oauth-service-account-email="$WORKER_RUNTIME")
           if gcloud scheduler jobs describe paper-watch-daily --project="$PROJECT" --location="$REGION" >/dev/null 2>&1; then
             gcloud scheduler jobs update http paper-watch-daily "${ARGS[@]}"

@@ -6,9 +6,11 @@ scheduler jobs whose Cloud Run job has a code-cited idempotency basis:
 
     purge-deleted-authors-daily, search-index-daily, regulatory-watch-daily, regulatory-watch-retry-noon
 
-The jobs that send things out (announce-news, LINE daily and weekly, the comment digest), Paper Watch and the
-Newsroom pipeline get no Scheduler retry for now. Scheduler retry and Cloud Run ``--max-retries`` are separate
-layers: this change touches only the first, and the second is locked here so it cannot move by accident.
+#567 gives Paper Watch (paper-watch-daily) the same R1 policy.
+
+The jobs that send things out (announce-news, LINE daily and weekly, the comment digest) and the Newsroom pipeline
+get no Scheduler retry for now. Scheduler retry and Cloud Run ``--max-retries`` are separate layers: #566 and #567
+touch only the first, and the second is locked here so it cannot move by accident (Paper Watch stays at 0).
 
 Every scheduler job builds one ``ARGS`` array that both its ``create`` and its ``update`` call expand, so R1 lives in
 that array and the two calls cannot drift apart. The two regulatory jobs share the array in ``deploy_watch()``.
@@ -17,7 +19,7 @@ The last test locks the whole file. ``BASELINE_SHA256`` is the sha256 of deploy.
 
     git show 96c35d0:.github/workflows/deploy.yml | shasum -a 256
 
-The test removes the three R1 lines from the current file and compares the rest with that hash. Any later
+The test removes the four R1 lines from the current file and compares the rest with that hash. Any later
 legitimate edit to deploy.yml must update ``BASELINE_SHA256`` in the same PR, so the change is a deliberate
 review point rather than a silent one.
 """
@@ -48,6 +50,7 @@ R1_JOBS = {
     "search-index-daily": "30 1 * * *",
     "regulatory-watch-daily": "0 9 * * *",
     "regulatory-watch-retry-noon": "0 12 * * *",
+    "paper-watch-daily": "0 16 * * *",  # #567
 }
 # These get no Scheduler retry (#566).
 NO_RETRY_JOBS = {
@@ -55,10 +58,9 @@ NO_RETRY_JOBS = {
     "line-daily-0700",
     "line-weekly-0800",
     "comment-digest-0730",
-    "paper-watch-daily",
     "newsroom-pipeline-3x-daily",
 }
-# Cloud Run job -> --max-retries. A separate layer from Scheduler retry; #566 leaves it as it was.
+# Cloud Run job -> --max-retries. A separate layer from Scheduler retry; #566 and #567 leave it as it was.
 CLOUD_RUN_MAX_RETRIES = {
     "purge-deleted-authors": 1,
     "announce-news": 0,
@@ -187,6 +189,14 @@ def test_other_scheduler_jobs_have_no_scheduler_retry(name: str):
     assert not mentions, f"{name}: step {job.step!r} mentions Scheduler retry flags: {mentions}"
 
 
+def test_paper_watch_gets_r1_but_keeps_cloud_run_max_retries_0():
+    args = _scheduler_jobs()["paper-watch-daily"].args
+    for flag in R1_FLAGS:
+        assert args.count(flag) == 1, f"paper-watch-daily: expected {flag} once in ARGS (#567)"
+    assert _flag(args, "--schedule") == ["0 16 * * *"], "paper-watch-daily: schedule changed"
+    assert _cloud_run_max_retries()["paper-watch"] == [0], "paper-watch: Cloud Run --max-retries must stay 0"
+
+
 def test_announce_news_never_gets_retry():
     job = _scheduler_jobs()["announce-news-every-30-minutes"]
     assert not RETRY_FLAG.findall(job.script), "announce-news never gets retry: no Scheduler retry flags in its step"
@@ -203,9 +213,9 @@ def test_cloud_run_max_retries_are_unchanged():
 def test_deploy_yml_differs_from_96c35d0_only_by_the_r1_lines():
     lines = DEPLOY.read_bytes().splitlines(keepends=True)
     r1 = [line for line in lines if line.strip() == R1_LINE.encode()]
-    assert len(r1) == 3, f"expected exactly 3 R1 lines in deploy.yml, found {len(r1)}"
+    assert len(r1) == 4, f"expected exactly 4 R1 lines in deploy.yml, found {len(r1)}"
     rest = b"".join(line for line in lines if line.strip() != R1_LINE.encode())
     assert hashlib.sha256(rest).hexdigest() == BASELINE_SHA256, (
-        "deploy.yml changed beyond the three R1 lines; if the change is intended, update BASELINE_SHA256 "
+        "deploy.yml changed beyond the four R1 lines; if the change is intended, update BASELINE_SHA256 "
         "in the same PR (see the module docstring)"
     )
