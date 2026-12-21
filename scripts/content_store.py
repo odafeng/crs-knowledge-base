@@ -76,6 +76,10 @@ LOCK_KEEPALIVES: dict[str, Any] = {
     "keepalives_interval": 10,
     "keepalives_count": 3,
 }
+#: Held by a whole regulatory-watch run, the 09:00 job and the 12:00 retry alike, and by a whole newsroom-pipeline
+#: run (#571). Constants for the same reason as PAPER_WATCH_LOCK, and distinct from it and from the content-writer key.
+REGULATORY_WATCH_LOCK = "guthub-regulatory-watch"
+NEWSROOM_PIPELINE_LOCK = "guthub-newsroom-pipeline"
 #: The lock connection of the run in progress in this thread, or None (JSON mode, port 6543, no run).
 _run_lock: ContextVar[Any] = ContextVar("paper_watch_run_lock", default=None)
 
@@ -148,6 +152,40 @@ def paper_watch_lock() -> Generator[Any]:
             _run_lock.reset(token)
             if not conn.broken:  # a dropped connection has already released it
                 conn.execute("select pg_advisory_unlock(hashtext(%s))", (PAPER_WATCH_LOCK,))
+
+
+@contextmanager
+def try_run_lock(url: str, key: str) -> Generator[bool | None]:
+    """One run of a job at a time, without waiting (#571): True when this run holds the session-level advisory lock on
+    `key`, False when another run holds it (the caller skips its work), None on the transaction pooler (port 6543),
+    where the lock would not hold and the run goes on without it. Own autocommit connection with LOCK_KEEPALIVES,
+    released on the way out, an exception included. Logs and errors name the port only, never the URL."""
+    job = key.removeprefix("guthub-")
+    ports = database_ports(url)
+    if TRANSACTION_POOLER_PORT in ports:
+        print(
+            f"[WARN] {job} run lock skipped: transaction-pooler port 6543 is not session mode;"
+            " the run goes on without it",
+            file=sys.stderr,
+        )
+        yield None
+        return
+    import psycopg
+
+    try:
+        conn = psycopg.connect(url, autocommit=True, **LOCK_KEEPALIVES)
+    except psycopg.OperationalError as exc:  # libpq's message names the host and user
+        raise RuntimeError(
+            f"{job} run lock: cannot connect on port {_ports_text(ports)} ({type(exc).__name__})"
+        ) from None
+    with conn:
+        row = conn.execute("select pg_try_advisory_lock(hashtext(%s))", (key,)).fetchone()
+        acquired = bool(row and row[0])
+        try:
+            yield acquired
+        finally:
+            if acquired and not conn.broken:  # a dropped connection has already released it
+                conn.execute("select pg_advisory_unlock(hashtext(%s))", (key,))
 
 
 def check_run_lock() -> None:

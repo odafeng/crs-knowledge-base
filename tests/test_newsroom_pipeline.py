@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -518,7 +519,17 @@ def test_main_prints_only_the_summary_line(monkeypatch: pytest.MonkeyPatch, caps
     for flag in ("NEWSROOM_COLLECT_ENABLED", "NEWSROOM_DRAFT_ENABLED", "NEWSROOM_AUTO_PUBLISH_ENABLED"):
         monkeypatch.delenv(flag, raising=False)
     monkeypatch.setattr(psycopg, "connect", lambda *a, **k: contextlib.nullcontext(RecordingConn()))
+    locks: list[tuple[str, str]] = []
+
+    @contextlib.contextmanager
+    def free_run_lock(url: str, key: str) -> Iterator[bool]:
+        # Always free here; the lock against a real database is tested in test_overlap_locks.py (#571).
+        locks.append((url, key))
+        yield True
+
+    monkeypatch.setattr(pipeline, "try_run_lock", free_run_lock)
     assert pipeline.main() == 0
+    assert locks == [("postgresql://unused", pipeline.NEWSROOM_PIPELINE_LOCK)]
     (line,) = capsys.readouterr().out.splitlines()
     assert json.loads(line)["event"] == "run_summary"
 
