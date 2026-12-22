@@ -593,10 +593,11 @@ def _attach_urls(conn: Any, existing: ExistingStory, ev: CandidateEvent) -> None
         incoming_key = event_story_key(ev)
         if incoming_key:
             meta["story_key"] = meta.get("story_key") or incoming_key
+        # The better source has its own text: do not make it wait for the old one's retry (ADR-0059).
         if row[3] == "new" and authority_rank(ev.source_id, ev.canonical_url) < authority_rank(row[1], row[2]):
             ev_meta = {
                 **ev.raw_metadata,
-                **meta,
+                **{k: v for k, v in meta.items() if k != "source_retry"},
                 "related_urls": list(dict.fromkeys([*related, row[2]])),
                 "geography": ev.geography,
                 "evidence_status": ev.raw_metadata.get("evidence_status")

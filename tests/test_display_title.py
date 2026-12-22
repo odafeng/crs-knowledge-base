@@ -1018,7 +1018,7 @@ def _draft_one_event(
     gate = SimpleNamespace(passed=True, route=route, risk_tier="low", violations=[])
     published: list[str] = []
     monkeypatch.setattr(pipeline, "budget_for_today", lambda conn, today: BudgetGuard())
-    monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit: [dict(cand)])
+    monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit, today: [dict(cand)])
     monkeypatch.setattr(pipeline, "run_editorial_batch", batch)
     monkeypatch.setattr(pipeline, "evaluate_event_gate", lambda draft, ctx, auto_publish_enabled: gate)
     monkeypatch.setattr(pipeline, "check_before_publish", lambda conn, cand, category, today: None)

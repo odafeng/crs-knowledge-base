@@ -29,6 +29,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from config import CLASSIFY_MODEL, FALLBACK_BETA  # noqa: E402
+from newsroom.abstract_sources import FetchedText, SourcePendingError  # noqa: E402
 from taxonomy_registry import TaxonomyError, TaxonomyRegistry, load_registry  # noqa: E402
 from usage import PRICES  # noqa: E402
 
@@ -110,13 +111,15 @@ class VerifiedSource:
     canonical_url: str
     verified_text: str = ""
     rejection_reason: str | None = None
+    pending: bool = False  # nothing to verify against yet; try again later (ADR-0059)
+    abstract_only: bool = False
 
 
 @dataclass(frozen=True)
 class DraftResult:
     ok: bool
     candidate_key: str
-    status: str  # drafted | held_classification | rejected | budget_stopped
+    status: str  # drafted | held_classification | rejected | source_pending | budget_stopped
     draft: dict[str, Any] | None = None
     estimated_cost_usd: float = 0.0
     reason: str | None = None
@@ -181,10 +184,17 @@ def extract_plain_source_text(raw_bytes: bytes) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+type Fetcher = Callable[[str], bytes | FetchedText]
+
+
+def source_plain_text(fetched: bytes | FetchedText) -> str:
+    return extract_plain_source_text(fetched.body if isinstance(fetched, FetchedText) else fetched)
+
+
 def verify_candidate_source(
     candidate: dict[str, Any],
     *,
-    fetcher: Callable[[str], bytes],
+    fetcher: Fetcher,
 ) -> VerifiedSource:
     """Re-fetch primary URL on the backend; never trust external candidate summaries."""
     url = str(candidate.get("canonical_url") or "").strip()
@@ -192,16 +202,19 @@ def verify_candidate_source(
         return VerifiedSource(ok=False, canonical_url=url, rejection_reason="non-https canonical_url")
     try:
         raw = fetcher(url)
+    except SourcePendingError as exc:
+        return VerifiedSource(ok=False, canonical_url=url, rejection_reason=f"source pending: {exc}", pending=True)
     except Exception as exc:
         return VerifiedSource(ok=False, canonical_url=url, rejection_reason=f"primary source fetch failed: {exc}")
-    plain = extract_plain_source_text(raw)
+    plain = source_plain_text(raw)
     if len(plain) < MIN_VERIFIED_TEXT_CHARS:
         return VerifiedSource(
             ok=False,
             canonical_url=url,
             rejection_reason=f"primary source text too short ({len(plain)} chars < {MIN_VERIFIED_TEXT_CHARS})",
         )
-    return VerifiedSource(ok=True, canonical_url=url, verified_text=plain)
+    abstract_only = isinstance(raw, FetchedText) and raw.abstract_only
+    return VerifiedSource(ok=True, canonical_url=url, verified_text=plain, abstract_only=abstract_only)
 
 
 def score_candidate(
@@ -334,11 +347,18 @@ def validate_draft_schema(
 
 def build_draft_prompt(candidate: dict[str, Any], verified_text: str, registry: TaxonomyRegistry) -> str:
     domains_desc = "\n".join(f"- {d.slug}: {d.label_zh} ({d.label_en}) — {d.description_zh}" for d in registry.domains)
+    abstract_only = bool(candidate.get("abstract_only"))
+    abstract_note = (
+        "本篇只取得書目資料庫提供的摘要，不是全文；evidence_limitations 必須說明本文僅依摘要撰寫。\n"
+        if abstract_only
+        else ""
+    )
     return (
         "你是 GutHub 大腸直腸外科每日情報編輯。請嚴格依據下方已由後端重新抓取的原始來源文字，"
         "使用繁體中文撰寫結構化臨床短訊，依指定的 JSON 格式回覆。\n"
         "絕對禁止引用原始來源文字以外的數字、療效宣稱、核准範圍或外部摘要。\n"
-        "每一個關鍵陳述都必須在 claims 中附上原文逐字摘錄（evidence_quote）與 source_url。\n\n"
+        "每一個關鍵陳述都必須在 claims 中附上原文逐字摘錄（evidence_quote）與 source_url。\n"
+        f"{abstract_note}\n"
         f"## 八大專科領域清單（僅能從此清單選擇，不可自造 slug）\n{domains_desc}\n\n"
         f"## 候選事件\n"
         f"- 標題：{candidate.get('title', '')}\n"
@@ -346,7 +366,7 @@ def build_draft_prompt(candidate: dict[str, Any], verified_text: str, registry: 
         f"- 類型：{candidate.get('event_type', 'clinical')}\n"
         f"- 地區：{candidate.get('geography', 'global')}\n"
         f"- 領域提示（僅供參考，須以研究核心問題判斷）：{candidate.get('primary_domain_hint') or '無'}\n\n"
-        f"## 後端驗證之原始來源全文（節錄上限 12000 字元）\n{verified_text[:12000]}\n"
+        f"## 後端驗證之原始來源{'摘要' if abstract_only else '全文'}（節錄上限 12000 字元）\n{verified_text[:12000]}\n"
     )
 
 
@@ -417,7 +437,7 @@ def run_editorial_batch(
     candidates: list[dict[str, Any]],
     *,
     today: date,
-    fetcher: Callable[[str], bytes],
+    fetcher: Fetcher,
     model_caller: ModelCaller,
     budget: BudgetGuard,
     registry: TaxonomyRegistry | None = None,
@@ -433,11 +453,19 @@ def run_editorial_batch(
         # Unknown non-empty domain hints are preserved for audit, never coerced to generic-CRS.
         check = verify_candidate_source(cand, fetcher=fetcher)
         if not check.ok:
+            status = "source_pending" if check.pending else "rejected"
             rejected_results.append(
-                DraftResult(ok=False, candidate_key=key, status="rejected", reason=check.rejection_reason)
+                DraftResult(ok=False, candidate_key=key, status=status, reason=check.rejection_reason)
             )
             continue
-        verified.append({**cand, "verified_source_text": check.verified_text, "primary_domain_hint": hint})
+        verified.append(
+            {
+                **cand,
+                "verified_source_text": check.verified_text,
+                "primary_domain_hint": hint,
+                "abstract_only": check.abstract_only,
+            }
+        )
 
     selected = select_candidates(verified, today=today, max_candidates=budget.max_daily_candidates)
     results: list[DraftResult] = list(rejected_results)

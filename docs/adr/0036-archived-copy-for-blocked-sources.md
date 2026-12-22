@@ -3,6 +3,8 @@
 ## Status
 Accepted (2026-11-30). Amends ADR-0031 (primary-source verification). Tracked in N14 (#339).
 
+- Update 2026-12-22: papers with a DOI try open bibliographic APIs before the archived copy, and are retried daily instead of rejected (ADR-0059).
+
 ## Context
 Before drafting, the Newsroom re-fetches each candidate's `canonical_url` and checks that the text is there and on topic (ADR-0031). On 2026-11-30 an FDA approval announcement submitted through the inbox was rejected with `HTTP 401` from fda.gov. The same URL returns 200 with the pipeline's User-Agent from a home connection, so FDA refuses the Cloud Run egress address, not the request. Every fda.gov candidate would fail the same way, and FDA is one of the six direct sources.
 

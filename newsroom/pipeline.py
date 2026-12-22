@@ -38,15 +38,17 @@ from content_store import NEWSROOM_PIPELINE_LOCK, try_run_lock  # noqa: E402
 from display_title import SCHEMA as DISPLAY_TITLE_SCHEMA  # noqa: E402
 from display_title import event_text, generate  # noqa: E402
 from display_title import store as store_display_title  # noqa: E402
+from newsroom.abstract_sources import FetchedText, doi_from_url, fetch_doi_source  # noqa: E402
 from newsroom.duplicates import DuplicateHit, candidate_story_key, check_before_publish  # noqa: E402
 from newsroom.editorial import (  # noqa: E402
     MAX_DAILY_CANDIDATES,
     MAX_DAILY_DRAFTS,
     BudgetGuard,
+    Fetcher,
     ModelCaller,
     anthropic_draft_caller,
-    extract_plain_source_text,
     run_editorial_batch,
+    source_plain_text,
 )
 from newsroom.event_gate import EventContext, evaluate_event_gate  # noqa: E402
 from newsroom.freshness import (  # noqa: E402, F401  (the constants and candidate_age_days are re-exported)
@@ -97,8 +99,10 @@ EVIDENCE_STATUSES = frozenset(
     {"approved", "guideline", "peer_reviewed", "conference", "preprint", "registry", "press_release"}
 )
 
-type Fetcher = Callable[[str], bytes]
 type Collector = Callable[[], tuple[list[CandidateEvent], list[SourceHealth]]]
+# A paper whose publisher refuses us and whose abstract no open source has yet is tried once a Taipei day for this long,
+# then rejected (ADR-0059). As long as a candidate may be old (CANDIDATE_MAX_AGE_DAYS): later it is no longer news.
+SOURCE_RETRY_DAYS = 14
 BASELINE_REASON = "baseline: listed before the source was first polled"
 # CANDIDATE_MAX_AGE_DAYS, CANDIDATE_MAX_FUTURE_DAYS, UNDATED_ALLOWED_SOURCES and candidate_age_days live in
 # newsroom.freshness, shared with the inbox (ADR-0052, #462), and are re-exported by the import above.
@@ -546,7 +550,40 @@ def mark_candidate(conn: Any, dedup_key: str, status: str, reason: str | None, r
     )
 
 
-def load_new_candidates(conn: Any, limit: int) -> list[dict[str, Any]]:
+def defer_candidate(conn: Any, cand: dict[str, Any], reason: str | None, today: date) -> bool:
+    """Keep a candidate `new` for another try tomorrow, noting the tries in raw_metadata.source_retry. False once it has
+    waited SOURCE_RETRY_DAYS: the caller then rejects it."""
+    from psycopg.types.json import Jsonb
+
+    retry = (cand.get("raw_metadata") or {}).get("source_retry") or {}
+    first = date.fromisoformat(retry["first"]) if retry.get("first") else today
+    if (today - first).days >= SOURCE_RETRY_DAYS:
+        return False
+    note = {
+        "first": first.isoformat(),
+        "last": today.isoformat(),
+        "attempts": int(retry.get("attempts") or 0) + 1,
+        "reason": reason,
+    }
+    conn.execute(
+        "update app.news_candidates set raw_metadata = raw_metadata || %s, updated_at = now() where dedup_key = %s",
+        (Jsonb({"source_retry": note}), cand["dedup_key"]),
+    )
+    return True
+
+
+def record_text_origin(conn: Any, dedup_key: str, origin: str) -> None:
+    """Which source the verified text came from, when it was not simply the candidate's own page (ADR-0059)."""
+    from psycopg.types.json import Jsonb
+
+    conn.execute(
+        "update app.news_candidates set raw_metadata = raw_metadata || %s where dedup_key = %s",
+        (Jsonb({"text_origin": origin}), dedup_key),
+    )
+
+
+def load_new_candidates(conn: Any, limit: int, today: date) -> list[dict[str, Any]]:
+    """The oldest `new` candidates, without those already tried today and waiting for their source."""
     from psycopg.rows import dict_row
 
     with conn.cursor(row_factory=dict_row) as cur:
@@ -554,8 +591,9 @@ def load_new_candidates(conn: Any, limit: int) -> list[dict[str, Any]]:
             cur.execute(
                 "select dedup_key, canonical_url, title, event_type, published_at, event_date, effective_date,"
                 " primary_domain_hint, secondary_domain_hints, raw_metadata from app.news_candidates"
-                " where status = 'new' order by created_at limit %s",
-                (limit,),
+                " where status = 'new' and coalesce(raw_metadata->'source_retry'->>'last', '') < %s"
+                " order by created_at limit %s",
+                (today.isoformat(), limit),
             ).fetchall()
         )
 
@@ -575,15 +613,15 @@ def draft_and_gate(
     """Draft new candidates within budget, gate each draft, store passing events and publish them if allowed.
     With `title_caller`, each stored event also gets a checked display title before it is published (ADR-0051)."""
     budget = budget_for_today(conn, today)
-    candidates = load_new_candidates(conn, MAX_DAILY_CANDIDATES * 3)
+    candidates = load_new_candidates(conn, MAX_DAILY_CANDIDATES * 3, today)
     for cand in candidates:
         cand["geography"] = _choice(cand.get("raw_metadata") or {}, "geography", GEOGRAPHIES, "global")
         for key in ("published_at", "event_date", "effective_date"):
             cand[key] = _iso(cand.get(key))
     by_key = {c["dedup_key"]: c for c in candidates}
-    fetched: dict[str, bytes] = {}
+    fetched: dict[str, bytes | FetchedText] = {}
 
-    def recording_fetcher(url: str) -> bytes:
+    def recording_fetcher(url: str) -> bytes | FetchedText:
         # Keep what editorial verified, so the gate checks the draft against the very same text.
         fetched[url] = fetcher(url)
         return fetched[url]
@@ -614,7 +652,13 @@ def draft_and_gate(
         if result.status == "budget_stopped":
             counts["budget_stopped"] = counts.get("budget_stopped", 0) + 1
             continue
-        if result.status == "rejected" or result.draft is None:
+        text = fetched.get(cand["canonical_url"])
+        if isinstance(text, FetchedText) and text.origin != "publisher":
+            record_text_origin(conn, cand["dedup_key"], text.origin)
+        if result.status == "source_pending" and defer_candidate(conn, cand, result.reason, today):
+            counts["source_pending"] = counts.get("source_pending", 0) + 1
+            continue
+        if result.status in ("rejected", "source_pending") or result.draft is None:
             mark_candidate(conn, cand["dedup_key"], "rejected", result.reason, "editorial_reject")
             counts["rejected"] = counts.get("rejected", 0) + 1
             stop(cand, "rejected", "editorial_reject")
@@ -624,7 +668,7 @@ def draft_and_gate(
             counts["held_classification"] = counts.get("held_classification", 0) + 1
             stop(cand, "held", "classification_hold")
             continue
-        verified_text = extract_plain_source_text(fetched[cand["canonical_url"]])
+        verified_text = source_plain_text(fetched[cand["canonical_url"]])
         ctx = event_context(cand, verified_text, today, needs_manual=False)
         gate = evaluate_event_gate(result.draft, ctx, auto_publish_enabled=flags.auto_publish_enabled)
         if not gate.passed:
@@ -726,7 +770,10 @@ PDF_HOSTS = frozenset({"info.nhi.gov.tw"})
 MAX_PDF_TEXT_CHARS = 200_000
 
 
-def default_fetcher(url: str) -> bytes:
+def default_fetcher(url: str) -> bytes | FetchedText:
+    doi = doi_from_url(url)
+    if doi is not None:
+        return fetch_doi_source(url, doi)
     body = fetch_primary_source(url)
     if body.startswith(b"%PDF-") and urllib.parse.urlparse(url).hostname in PDF_HOSTS:
         # NHI rule chapters are PDFs; the draft and the gate both work on their text.
@@ -844,6 +891,8 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "gate_routes": {route: _count(counts.get(key)) for route, key in GATE_ROUTE_COUNTS.items()},
             # Stored for review by the duplicate check (ADR-0049): no gate route, so in neither held nor rejected (#523).
             "held_duplicate": _count(counts.get("held_duplicate")),
+            # Still `new`, waiting for their abstract to appear somewhere open (ADR-0059): neither held nor rejected.
+            "source_pending": _count(counts.get("source_pending")),
             "budget_stopped": _count(counts.get("budget_stopped")),
             "not_selected": _count(counts.get("not_selected")),
             "no_valid_short_title": _count(counts.get("no_valid_short_title")),
