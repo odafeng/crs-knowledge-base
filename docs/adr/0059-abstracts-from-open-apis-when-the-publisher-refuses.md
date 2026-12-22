@@ -14,8 +14,8 @@ What open sources held on 2026-12-22 (a sample of the 11 DOIs was read from each
 |---|---|---|
 | Crossref | abstract | record without abstract |
 | Europe PMC (all of PubMed) | abstract | no record |
-| OpenAlex | not checked | lookup fails; last year's 235eP has a record with no abstract |
-| Semantic Scholar | not checked | lookup fails; last year's 235eP has a record with no abstract |
+| OpenAlex | not checked | lookup failed, inconclusive; last year's 235eP has a record with no abstract |
+| Semantic Scholar | not checked | lookup failed, inconclusive; last year's 235eP has a record with no abstract |
 
 Elsevier's own API needs a key and a verified institutional entitlement ("An API key alone does not grant access"), and its text mining terms cover non-commercial academic research, not a public site. ESMO's OncologyPRO conditions forbid extracting content "programmatically or automatically".
 
@@ -29,7 +29,7 @@ Elsevier's own API needs a key and a verified institutional entitlement ("An API
 
 ## Consequences
 - Papers whose publisher deposits abstracts with Crossref, or that PubMed indexes within two weeks, no longer need anyone to paste text.
-- **This does not make Annals of Oncology supplement abstracts available.** No open source checked has them, and last year's still have none a year later. They will wait 14 days and then be rejected. Getting them takes Elsevier's or ESMO's permission, which is the maintainer's to ask for. With it, one more entry in `ABSTRACT_SOURCES` is enough.
+- **This does not make Annals of Oncology supplement abstracts available.** Crossref and Europe PMC did not have the ones we could read, and last year's 235eP still has no abstract in OpenAlex or Semantic Scholar a year later. They will wait 14 days and then be rejected. Getting them takes Elsevier's or ESMO's permission, which is the maintainer's to ask for. With it, one more entry in `ABSTRACT_SOURCES` is enough.
 - A draft from an abstract knows less than one from the full page. That is now stated in the draft instead of hidden.
 - Candidates rejected before this change are not retried. Putting them back to `new` is a separate production write.
 - Press releases on GlobeNewswire are refused the same way but carry no DOI, so nothing changes for them.
