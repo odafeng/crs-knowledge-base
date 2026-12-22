@@ -209,6 +209,7 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         "budget_cap": "daily_drafts", "drafts_today": 3,
         "gate_routes": {"editorial_reject": 1, "classification_hold": 0, "gate_hold": 1, "gate_reject": 0},
         "held_duplicate": 0,
+        "source_pending": 0,
     }  # fmt: skip
     assert summary["auto_publish"] == 1
 
@@ -312,13 +313,13 @@ def test_every_gate_route_is_listed_as_0_without_a_gate_stop(out: dict[str, Any]
 def test_the_gate_route_counts_only_add_a_key_to_the_summary() -> None:
     summary = pipeline.run_summary(_gate_out(), "ok")
     assert set(summary) == SUMMARY_KEYS
-    # gate_routes (#483) and held_duplicate (#523) are the only draft keys added since.
-    assert set(summary["draft"]) == DRAFT_KEYS | {"gate_routes", "held_duplicate"}
+    # gate_routes (#483), held_duplicate (#523) and source_pending (ADR-0059) are the only draft keys added since.
+    assert set(summary["draft"]) == DRAFT_KEYS | {"gate_routes", "held_duplicate", "source_pending"}
     assert summary["draft"] == {
         "status": "ok", "candidates": 14, "drafted": 10, "published": 1, "stored_draft": 1, "held": 4, "rejected": 3,
         "budget_stopped": 1, "not_selected": 5, "no_valid_short_title": 1, "budget_cap": "none", "drafts_today": 0,
         "gate_routes": {"editorial_reject": 2, "classification_hold": 1, "gate_hold": 3, "gate_reject": 1},
-        "held_duplicate": 4,
+        "held_duplicate": 4, "source_pending": 0,
     }  # fmt: skip
 
 
@@ -424,7 +425,7 @@ def _stop_on_every_route(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any
 
     marked: list[tuple[str, str | None]] = []
     monkeypatch.setattr(pipeline, "budget_for_today", lambda conn, today: BudgetGuard())
-    monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit: [dict(c) for c in candidates])
+    monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit, today: [dict(c) for c in candidates])
     monkeypatch.setattr(pipeline, "run_editorial_batch", batch)
     monkeypatch.setattr(
         pipeline, "event_context", lambda cand, text, today, needs_manual: SimpleNamespace(key=cand["dedup_key"],

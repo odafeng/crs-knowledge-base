@@ -809,8 +809,12 @@ def ctgov_plain_text(json_bytes: bytes) -> str:
 
 # Some sites (fda.gov) answer 401/403 to cloud egress IPs while serving the same page to anyone else (N14 #339,
 # ADR-0036). The latest Wayback capture of the exact URL stands in; "id_" asks for the page as captured, no toolbar.
-_BLOCKED_STATUSES = frozenset({401, 403})
+BLOCKED_STATUSES = frozenset({401, 403})
 WAYBACK_LATEST = "https://web.archive.org/web/29991231235959id_/"
+
+
+def fetch_archived_copy(url: str, *, fetch: Callable[[str], FetchResult] = safe_fetch) -> bytes:
+    return _gunzip_capped(fetch(WAYBACK_LATEST + url).body)
 
 
 def fetch_primary_source(url: str, *, fetch: Callable[[str], FetchResult] = safe_fetch) -> bytes:
@@ -826,13 +830,14 @@ def fetch_primary_source(url: str, *, fetch: Callable[[str], FetchResult] = safe
     try:
         return fetch(url).body
     except UpstreamHTTPError as exc:
-        if exc.status not in _BLOCKED_STATUSES:
+        if exc.status not in BLOCKED_STATUSES:
             raise
         try:
-            archived = fetch(WAYBACK_LATEST + url)
+            return fetch_archived_copy(url, fetch=fetch)
+        except ResponseTooLargeError:
+            raise
         except Exception as archive_exc:
             raise RuntimeError(f"{exc}; no archived copy: {archive_exc}") from archive_exc
-        return _gunzip_capped(archived.body)
 
 
 def _gunzip_capped(body: bytes, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
@@ -1148,6 +1153,15 @@ def crossref_url(today: datetime | None = None, *, days: int = ONLINE_FIRST_DAYS
     return f"https://api.crossref.org/works?{urllib.parse.urlencode(query)}"
 
 
+# ESMO prints its congress abstracts in Annals of Oncology supplements, titled by poster number ("192P ...", "193eP ...",
+# "LBA25 ..."); ASCO's sit in JCO supplements with "_suppl." in the DOI. Crossref types both as journal articles.
+_ESMO_ABSTRACT_RE = re.compile(r"^(?:LBA\d{1,4}|\d{1,4}(?:e?P|e?TiP|MO|O|PD|RF))(?:_PR)?\s")
+
+
+def is_congress_abstract(doi: str, title: str, journal: str) -> bool:
+    return "_suppl." in doi or (journal == "Annals of Oncology" and bool(_ESMO_ABSTRACT_RE.match(title)))
+
+
 def parse_crossref_works(
     json_bytes: bytes, *, source_id: str = "journals-online-first", tally: Tally | None = None
 ) -> list[CandidateEvent]:
@@ -1194,7 +1208,11 @@ def parse_crossref_works(
                 external_id=f"doi:{doi}",
                 primary_domain_hint=_infer_specialty_hint(title, "colorectal-oncology"),
                 geography="global",
-                raw_metadata={"doi": doi, "journal": journal, "evidence_status": "peer_reviewed"},
+                raw_metadata={
+                    "doi": doi,
+                    "journal": journal,
+                    "evidence_status": "conference" if is_congress_abstract(doi, title, journal) else "peer_reviewed",
+                },
             )
         )
     return deduplicate_events(events)
@@ -1205,13 +1223,14 @@ def fetch_feed(url: str, fetch: Callable[[str], FetchResult]) -> bytes:
     try:
         return fetch(url).body
     except UpstreamHTTPError as exc:
-        if exc.status not in _BLOCKED_STATUSES:
+        if exc.status not in BLOCKED_STATUSES:
             raise
         try:
-            archived = fetch(WAYBACK_LATEST + url)
+            return fetch_archived_copy(url, fetch=fetch)
+        except ResponseTooLargeError:
+            raise
         except Exception as archive_exc:
             raise RuntimeError(f"{exc}; no archived copy: {archive_exc}") from archive_exc
-        return _gunzip_capped(archived.body)
 
 
 def _fda_items(
