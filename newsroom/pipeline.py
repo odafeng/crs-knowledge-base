@@ -84,6 +84,13 @@ from newsroom.story import (  # noqa: E402
     match_existing,
     merge_story_events,
 )
+from newsroom.trial_conclusion import (  # noqa: E402
+    NO_CONCLUSION,
+    TrialLookup,
+    add_taiwan_sites,
+    fetch_trial,
+    study_url,
+)
 from taxonomy_registry import TaxonomyRegistry, load_registry  # noqa: E402
 
 DATABASE_ENV = "GUTHUB_CONTENT_DATABASE_URL"
@@ -238,13 +245,18 @@ def collect_direct(
     }
     # The inbox stores URLs as the producer wrote them, so compare canonical forms to catch the same page twice.
     # Related URLs of a merged story are also already seen, as are sources already hanging on a published event.
+    # A trial dropped for having no conclusion is not: its registry page keeps its URL when the results are posted
+    # (ADR-0060). The same page with nothing new still stops at its dedup key.
     known = {
         canonicalize_url(row[0])
         for row in conn.execute(
-            "select canonical_url from app.news_candidates"
-            " union select jsonb_array_elements_text(raw_metadata->'related_urls') from app.news_candidates"
+            "with seen as (select canonical_url, raw_metadata from app.news_candidates"
+            " where not starts_with(coalesce(rejection_reason, ''), %s))"
+            " select canonical_url from seen"
+            " union select jsonb_array_elements_text(raw_metadata->'related_urls') from seen"
             " where raw_metadata ? 'related_urls'"
-            " union select url from app.news_event_sources"
+            " union select url from app.news_event_sources",
+            (NO_CONCLUSION,),
         )
     }
     existing = load_existing_stories(conn, today)
@@ -609,9 +621,11 @@ def draft_and_gate(
     registry: TaxonomyRegistry,
     revalidate_fn: Callable[[], Any] | None = None,
     title_caller: ModelCaller | None = None,
+    trial_lookup: TrialLookup | None = None,
 ) -> dict[str, Any]:
     """Draft new candidates within budget, gate each draft, store passing events and publish them if allowed.
-    With `title_caller`, each stored event also gets a checked display title before it is published (ADR-0051)."""
+    With `title_caller`, each stored event also gets a checked display title before it is published (ADR-0051).
+    With `trial_lookup`, trials without a conclusion are dropped before drafting (ADR-0060)."""
     budget = budget_for_today(conn, today)
     candidates = load_new_candidates(conn, MAX_DAILY_CANDIDATES * 3, today)
     for cand in candidates:
@@ -633,6 +647,7 @@ def draft_and_gate(
         model_caller=model_caller,
         budget=budget,
         registry=registry,
+        trial_lookup=trial_lookup,
     )
     counts: dict[str, int] = {}
     events: list[dict[str, Any]] = []
@@ -651,6 +666,11 @@ def draft_and_gate(
             continue
         if result.status == "budget_stopped":
             counts["budget_stopped"] = counts.get("budget_stopped", 0) + 1
+            continue
+        if result.status == "no_conclusion":
+            # The owner's rule at work, not a failure: no gate route, so no alert mail and no row on /admin/newsroom/.
+            mark_candidate(conn, cand["dedup_key"], "rejected", result.reason)
+            counts["no_conclusion"] = counts.get("no_conclusion", 0) + 1
             continue
         text = fetched.get(cand["canonical_url"])
         if isinstance(text, FetchedText) and text.origin != "publisher":
@@ -676,13 +696,18 @@ def draft_and_gate(
             counts[f"gate_{gate.route}"] = counts.get(f"gate_{gate.route}", 0) + 1
             stop(cand, f"gate_{gate.route}", f"gate_{gate.route}")
             continue
+        draft = result.draft
+        if result.taiwan_trial is not None:
+            draft = add_taiwan_sites(draft, result.taiwan_trial)
+            page = study_url(result.taiwan_trial.nct_id)
+            if canonicalize_url(cand["canonical_url"]) != page:
+                meta = cand["raw_metadata"] or {}
+                cand["raw_metadata"] = {**meta, "related_urls": list(dict.fromkeys([*_story_urls(meta), page]))}
         duplicate = check_before_publish(conn, cand, ctx.category, today)
         if duplicate is not None:
             # Stored for review, never published and never public; the log names ids and the reason code only
             # (ADR-0049). store_event also marks the candidate held, so no later path treats it as drafted.
-            held_id = store_event(
-                conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name, hold=duplicate
-            )
+            held_id = store_event(conn, cand, draft, ctx, gate.risk_tier, today, registry, model_name, hold=duplicate)
             counts["held_duplicate"] = counts.get("held_duplicate", 0) + 1
             rejections.append(
                 {
@@ -693,11 +718,11 @@ def draft_and_gate(
                 }
             )
             continue
-        event_id = store_event(conn, cand, result.draft, ctx, gate.risk_tier, today, registry, model_name)
+        event_id = store_event(conn, cand, draft, ctx, gate.risk_tier, today, registry, model_name)
         titled = False
         if title_caller is not None:
             # Before publishing, so the page the publish revalidates already has it.
-            titled, title_cost = write_display_title(conn, title_caller, event_id, result.draft, verified_text)
+            titled, title_cost = write_display_title(conn, title_caller, event_id, draft, verified_text)
             cost += title_cost
             if not titled:
                 # The event goes on without one and the page shows its headline. Once per event, however many calls
@@ -893,6 +918,9 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "held_duplicate": _count(counts.get("held_duplicate")),
             # Still `new`, waiting for their abstract to appear somewhere open (ADR-0059): neither held nor rejected.
             "source_pending": _count(counts.get("source_pending")),
+            # Dropped before drafting: a trial still under way or stopped without a conclusion (ADR-0060). Not a failure,
+            # so in neither held nor rejected.
+            "no_conclusion": _count(counts.get("no_conclusion")),
             "budget_stopped": _count(counts.get("budget_stopped")),
             "not_selected": _count(counts.get("not_selected")),
             "no_valid_short_title": _count(counts.get("no_valid_short_title")),
@@ -935,6 +963,7 @@ def run(
     collect: Collector | None = None,
     title_caller: Callable[[], ModelCaller] | None = None,
     now: datetime | None = None,
+    trial_lookup: TrialLookup | None = None,
 ) -> dict[str, Any]:
     """Run every enabled stage, then store and print one numbers-only summary, also when a stage raised."""
     out: dict[str, Any] = {
@@ -957,6 +986,7 @@ def run(
             collect=collect,
             title_caller=title_caller,
             now=now,
+            trial_lookup=trial_lookup,
         )
     except BaseException:
         _emit_summary(conn, run_summary(out, "failed"))
@@ -981,6 +1011,7 @@ def _run(
     collect: Collector | None,
     title_caller: Callable[[], ModelCaller] | None = None,
     now: datetime | None = None,
+    trial_lookup: TrialLookup | None = None,
 ) -> dict[str, Any]:
     reg = registry or load_registry()
     if not flags.collect_enabled:
@@ -1047,6 +1078,7 @@ def _run(
             registry=reg,
             revalidate_fn=revalidate_fn,
             title_caller=titles,
+            trial_lookup=trial_lookup,
         )
     except Exception as exc:
         record_run(
@@ -1064,7 +1096,8 @@ def _run(
         "draft",
         "budget_stopped" if draft_summary["status"] == "budget_stopped" else "ok",
         draft_summary,
-        processed=draft_summary["candidates"],
+        # A dropped trial costs nothing, so it does not count toward the day's candidate cap (budget_for_today).
+        processed=draft_summary["candidates"] - _count(draft_summary["counts"].get("no_conclusion")),
         drafts=draft_summary["drafted"],
         cost=draft_summary["estimated_cost_usd"],
     )
@@ -1120,6 +1153,7 @@ def main() -> int:
                 revalidate_fn=revalidate,
                 collect=collect_sources,
                 title_caller=lambda: anthropic_caller()[0],
+                trial_lookup=fetch_trial,
             )
     # run() printed the one numbers-only summary line. Titles, URLs and gate reasons stay in app.news_runs and on
     # /admin/newsroom/, never in the log (ADR-0048).
