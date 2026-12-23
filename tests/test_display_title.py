@@ -1021,7 +1021,7 @@ def _draft_one_event(
     monkeypatch.setattr(pipeline, "load_new_candidates", lambda conn, limit, today: [dict(cand)])
     monkeypatch.setattr(pipeline, "run_editorial_batch", batch)
     monkeypatch.setattr(pipeline, "evaluate_event_gate", lambda draft, ctx, auto_publish_enabled: gate)
-    monkeypatch.setattr(pipeline, "check_before_publish", lambda conn, cand, category, today: None)
+    monkeypatch.setattr(pipeline, "check_before_publish", lambda conn, cand, category, today, draft: None)
     monkeypatch.setattr(pipeline, "store_event", lambda *args, **kwargs: "e1")
     monkeypatch.setattr(pipeline, "apply_review_action", lambda conn, **kwargs: published.append(kwargs["event_id"]))
     prompts: list[str] = []

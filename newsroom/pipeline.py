@@ -703,7 +703,7 @@ def draft_and_gate(
             if canonicalize_url(cand["canonical_url"]) != page:
                 meta = cand["raw_metadata"] or {}
                 cand["raw_metadata"] = {**meta, "related_urls": list(dict.fromkeys([*_story_urls(meta), page]))}
-        duplicate = check_before_publish(conn, cand, ctx.category, today)
+        duplicate = check_before_publish(conn, cand, ctx.category, today, draft)
         if duplicate is not None:
             # Stored for review, never published and never public; the log names ids and the reason code only
             # (ADR-0049). store_event also marks the candidate held, so no later path treats it as drafted.
