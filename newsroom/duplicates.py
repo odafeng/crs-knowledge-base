@@ -8,6 +8,8 @@ whose story already has an event in the last STORY_GUARD_DAYS is held instead of
 - Same story_key on both sides: a duplicate.
 - A story_key missing on either side: the same drug and the same category is a duplicate; a partial drug overlap,
   several matching events, or a near-identical title is ambiguous. Every match is held, never published.
+- Two trials with different NCT numbers are two stories (ADR-0061). A drug shared by two trial stories does not count
+  when each names a drug the other does not and all they share is a common partner drug such as pembrolizumab.
 - Hidden events (hidden_at set) still count, so a duplicate that was hidden is not published again.
 
 Reasons name event ids only, never titles or URLs.
@@ -30,11 +32,35 @@ DUPLICATE_DRUG_EVENT_TYPE = "duplicate_drug_event_type"
 AMBIGUOUS_DUPLICATE = "ambiguous_duplicate"
 
 # International nonproprietary name stems common in colorectal oncology and GI: fruquintinib, cetuximab,
-# oxaliplatin, irinotecan, fluorouracil. Brand names are not recognised.
+# oxaliplatin, irinotecan, fluorouracil. -tug, -bart and -mig are the antibody stems WHO uses since 2021 (porustobart).
+# Brand names are not recognised.
 _INN_RE = re.compile(
-    r"\b([a-z]{3,}(?:mab|nib|ciclib|parib|lisib|degib|zomib|platin|taxel|tecan|rubicin|citabine|uracil|vedotin))\b",
+    r"\b([a-z]{3,}(?:mab|tug|bart|mig|nib|ciclib|parib|lisib|degib|zomib|platin|taxel|tecan|rubicin|citabine|uracil|vedotin))\b",
     re.IGNORECASE,
 )
+
+# Drugs that many unrelated trials are built on: sharing one of these says nothing about which trial it is.
+PARTNER_DRUGS = frozenset(
+    {
+        "pembrolizumab",
+        "nivolumab",
+        "ipilimumab",
+        "atezolizumab",
+        "durvalumab",
+        "bevacizumab",
+        "cetuximab",
+        "panitumumab",
+        "oxaliplatin",
+        "irinotecan",
+        "fluorouracil",
+        "capecitabine",
+    }
+)
+_NCT_RE = re.compile(r"NCT\d{8}", re.IGNORECASE)
+
+
+def nct_ids(*texts: str | None) -> frozenset[str]:
+    return frozenset(m.group(0).upper() for text in texts for m in _NCT_RE.finditer(text or ""))
 
 
 def drug_names(*texts: str) -> frozenset[str]:
@@ -52,6 +78,7 @@ class RecentEvent:
     story_key: str | None
     category: str
     texts: tuple[str, ...]  # headline and every source title
+    ncts: frozenset[str] = frozenset()  # of its key, headline, text and source URLs
 
 
 @dataclass(frozen=True)
@@ -63,8 +90,16 @@ class DuplicateHit:
         return f"{self.reason}: event {', '.join(self.event_ids)}"
 
 
+def _share_only_partner_drugs(drugs: frozenset[str], theirs: frozenset[str]) -> bool:
+    return bool(drugs - theirs and theirs - drugs) and (drugs & theirs) <= PARTNER_DRUGS
+
+
 def find_duplicate(
-    story_key: str | None, category: str, texts: tuple[str, ...], recent: list[RecentEvent]
+    story_key: str | None,
+    category: str,
+    texts: tuple[str, ...],
+    recent: list[RecentEvent],
+    ncts: frozenset[str] = frozenset(),
 ) -> DuplicateHit | None:
     """The recent event(s) this candidate repeats, or None when it is a new story."""
     keyed = [e.id for e in recent if story_key and e.story_key == story_key]
@@ -78,11 +113,15 @@ def find_duplicate(
         if story_key and e.story_key:
             continue  # two different keys are two different stories
         theirs = drug_names(*e.texts)
+        both_trials = category == e.category == "trial"
+        if both_trials and ncts and e.ncts and ncts.isdisjoint(e.ncts):
+            continue  # two registered trials are two different stories
         if drugs and theirs and e.category == category:
             if drugs == theirs:
                 exact.append(e.id)
                 continue
-            if drugs & theirs:
+            by_chance = both_trials and not ncts & e.ncts and _share_only_partner_drugs(drugs, theirs)
+            if drugs & theirs and not by_chance:
                 loose.append(e.id)
                 continue
         if any(titles_similar(mine, other) for mine in texts for other in e.texts):
@@ -124,14 +163,15 @@ def load_recent_events(conn: Any, today: date) -> list[RecentEvent]:
     since = today - timedelta(days=STORY_GUARD_DAYS)
     rows = conn.execute(
         "select e.id, e.story_key, e.category, r.headline,"
-        " array_agg(s.title) filter (where s.title is not null) as titles"
+        " array_agg(s.title) filter (where s.title is not null) as titles, r.what_happened,"
+        " array_agg(s.url) filter (where s.url is not null) as urls"
         " from app.news_events e"
         " left join app.news_revisions r on r.id = e.current_revision_id"
         " left join app.news_event_sources s on s.event_id = e.id"
         " where e.status in ('draft', 'pending_review', 'published') and e.withdrawn_at is null"
         " and greatest(e.published_at, (e.first_published_at at time zone 'Asia/Taipei')::date,"
         " (e.created_at at time zone 'Asia/Taipei')::date) >= %s"
-        " group by e.id, r.headline order by e.id",
+        " group by e.id, r.headline, r.what_happened order by e.id",
         (since,),
     ).fetchall()
     return [
@@ -140,12 +180,20 @@ def load_recent_events(conn: Any, today: date) -> list[RecentEvent]:
             story_key=row[1],
             category=row[2],
             texts=tuple(t for t in (row[3], *(row[4] or ())) if t),
+            ncts=nct_ids(row[1], row[3], row[5], *(row[4] or ()), *(row[6] or ())),
         )
         for row in rows
     ]
 
 
-def check_before_publish(conn: Any, candidate: dict[str, Any], category: str, today: date) -> DuplicateHit | None:
+def check_before_publish(
+    conn: Any, candidate: dict[str, Any], category: str, today: date, draft: dict[str, Any]
+) -> DuplicateHit | None:
+    """The draft is asked for its NCT number only: a press release often gives it in the text and not in the title."""
     meta = candidate.get("raw_metadata") or {}
     texts = tuple(str(t) for t in (candidate.get("title"), meta.get("summary")) if t)
-    return find_duplicate(candidate_story_key(candidate), category, texts, load_recent_events(conn, today))
+    key = candidate_story_key(candidate)
+    ncts = nct_ids(
+        key, str(candidate.get("canonical_url") or ""), *texts, draft.get("headline"), draft.get("what_happened")
+    )
+    return find_duplicate(key, category, texts, load_recent_events(conn, today), ncts)

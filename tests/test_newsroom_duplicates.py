@@ -32,6 +32,7 @@ def ev(eid: str, key: str | None, category: str = "regulatory", *texts: str) -> 
 def test_drug_names_reads_codes_and_inn_stems_but_not_ordinary_words() -> None:
     assert drug_names("FDA Grants Fast Track to ARR-217 plus cetuximab") == {"arr-217", "cetuximab"}
     assert drug_names("Zanzalintinib 快速審查", "Fruquintinib results") == {"zanzalintinib", "fruquintinib"}
+    assert drug_names("Porustobart plus muzastotug") == {"porustobart", "muzastotug"}
     assert drug_names("Society concept statement on accepted surgical standards") == frozenset()
 
 
@@ -76,6 +77,59 @@ def test_ambiguous_matches_are_held_for_review_not_published() -> None:
         None, "guideline", ("ASCRS updates guideline on rectal cancer surveillance intervals",), titled
     )
     assert hit is not None and hit.reason == AMBIGUOUS_DUPLICATE
+
+
+SIRIUS = RecentEvent(
+    id="sirius",
+    story_key=None,
+    category="trial",
+    texts=(
+        "SIRIUS 第二期隨機試驗：ctDNA 陽性之根治性切除後大腸直腸癌，擬評估 S-531011 單用或併用 pembrolizumab",
+        "S-531011 Alone or in Combination With Pembrolizumab in Patients With Circulating Tumor DNA-Positive Colorectal"
+        " Cancer After Curative Surgery",
+    ),
+    ncts=frozenset({"NCT07975266"}),
+)
+STELLAR = RecentEvent(
+    id="stellar",
+    story_key="nct:NCT07750158|trial",
+    category="trial",
+    texts=(
+        "Zanzalintinib Alone or in Combination With Pembrolizumab and Berahyaluronidase Alfa in Participants With"
+        " Colorectal Cancer With Molecular Residual Disease",
+    ),
+    ncts=frozenset({"NCT07750158"}),
+)
+PORUSTOBART = (
+    "Harbour BioMed's Partner, Solstice Oncology, Doses First Patient in Phase 2 Trial of Porustobart in Combination with"
+    " Pembrolizumab for Neoadjuvant Treatment of MSS Colon Cancer",
+)
+
+
+def test_two_trials_that_share_only_pembrolizumab_are_two_stories() -> None:
+    # The two false holds of 2026-12-19 and 2026-12-22.
+    assert find_duplicate(STELLAR.story_key, "trial", STELLAR.texts, [SIRIUS], STELLAR.ncts) is None
+    assert find_duplicate(None, "trial", PORUSTOBART, [SIRIUS, STELLAR], frozenset({"NCT07808151"})) is None
+    # Without a number, by the drug each one has to itself; SIRIUS names no recognised drug but pembrolizumab, so it holds.
+    assert find_duplicate(None, "trial", PORUSTOBART, [STELLAR]) is None
+    assert find_duplicate(None, "trial", PORUSTOBART, [SIRIUS]) is not None
+
+
+def test_the_same_trial_or_drug_is_still_held() -> None:
+    same = find_duplicate(None, "trial", PORUSTOBART, [STELLAR], STELLAR.ncts)
+    assert same is not None and same.reason == AMBIGUOUS_DUPLICATE
+    titles = [
+        ev("e1", None, "trial", "Zanzalintinib and pembrolizumab in MSS colorectal cancer meets primary endpoint")
+    ]
+    near = ("Zanzalintinib and pembrolizumab in MSS colorectal cancer meets primary endpoint, regorafenib control",)
+    assert find_duplicate(None, "trial", near, titles) is not None
+    # Another trial's number does not excuse a regulatory story: one approval can name two trials.
+    approval = RecentEvent("e1", None, "regulatory", ("FDA approves zanzalintinib",), frozenset({"NCT00000001"}))
+    hit = find_duplicate(None, "regulatory", ("Zanzalintinib approved",), [approval], frozenset({"NCT00000002"}))
+    assert hit is not None and hit.reason == DUPLICATE_DRUG_EVENT_TYPE
+    # The shared drug is the one being tested, so naming different comparators does not make two stories.
+    results = [ev("e1", None, "trial", "Fruquintinib beats bevacizumab in mCRC")]
+    assert find_duplicate(None, "trial", ("Fruquintinib versus cetuximab results",), results) is not None
 
 
 def test_a_new_story_passes() -> None:
@@ -342,6 +396,20 @@ def test_a_keyless_candidate_is_held_by_drug_and_category_or_as_ambiguous() -> N
         assert _held(conn, "dup-e") == ("held", f"ambiguous_duplicate: event {', '.join(matched)}")
         public = conn.execute("select id from app.public_news_events order by id").fetchall()
         assert public == [("dedupe-infl-1",), ("dedupe-infl-2",)]
+
+
+@needs_db
+def test_another_trial_with_the_same_partner_drug_is_published() -> None:
+    """The earlier event gives its number in the source URL only (ADR-0061)."""
+    with _connect() as conn, conn.transaction(force_rollback=True):
+        _event(conn, "dedupe-pembro-1", None, "S-531011 with pembrolizumab after surgery")
+        conn.execute(
+            "update app.news_event_sources set url = 'https://clinicaltrials.gov/study/NCT07975266'"
+            " where event_id = 'dedupe-pembro-1'"
+        )
+        _candidate(conn, "dup-pembro", "PERIQxA (NCT05123456): pembrolizumab before drainage", None)
+        out = _run(conn)
+        assert out["draft"]["counts"] == {"published": 1}
 
 
 @needs_db

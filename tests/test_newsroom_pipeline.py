@@ -422,7 +422,7 @@ def _stop_on_every_route(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any
             )
         return SimpleNamespace(passed=True, route="allow_auto_candidate", risk_tier="low", violations=[])
 
-    def duplicate(conn: Any, cand: dict[str, Any], category: str, today: date) -> Any:
+    def duplicate(conn: Any, cand: dict[str, Any], category: str, today: date, draft: Any) -> Any:
         return DuplicateHit(DUPLICATE_STORY_KEY, (MATCHED_EVENT,)) if cand["dedup_key"] == "duplicate" else None
 
     marked: list[tuple[str, str | None]] = []
