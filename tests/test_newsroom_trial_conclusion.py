@@ -325,6 +325,10 @@ def test_the_model_catches_a_trial_its_title_hides() -> None:
     assert result.status == "rejected" and "stopped" in result.reason
     result, _ = _batch(title, lookup=TAIWAN_TRIAL)
     assert result.status == "drafted" and result.taiwan_trial == TAIWAN_TRIAL
+    # The number is read from the title and the metadata too, as it is before the draft.
+    no_number = PRESS_TEXT.replace(" (NCT07808151)", "")
+    result, asked = _batch(title, lookup=TAIWAN_TRIAL, text=no_number, meta={"external_id": "nct07808151-update"})
+    assert result.status == "drafted" and asked["trial"] == ["NCT07808151"]
     result, asked = _batch(title, lookup=here, draft=_draft(trial_news="none"))
     assert result.status == "drafted" and result.taiwan_trial is None and asked["trial"] == []
 

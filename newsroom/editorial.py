@@ -248,6 +248,12 @@ class TrialScreen:
     settled: bool = False  # the registry decided, so the draft model's reading is not asked
 
 
+def _stated_nct(candidate: dict[str, Any], text: str = "") -> str | None:
+    """The candidate's NCT number: from its title, else its metadata, else the text of its source."""
+    meta = json.dumps(candidate.get("raw_metadata") or {}, ensure_ascii=False, default=str)
+    return find_nct(str(candidate.get("title") or ""), meta, text)
+
+
 def _ongoing_trial(nct_id: str | None, lookup: TrialLookup) -> TrialScreen:
     """An announcement that a trial is under way: news only when the registry shows it recruiting in Taiwan."""
     try:
@@ -275,7 +281,7 @@ def screen_trial(candidate: dict[str, Any], *, lookup: TrialLookup, fetcher: Fet
         return TrialScreen(drop=no_conclusion_reason(trial), trial=trial, settled=True)
     if not announces_ongoing_trial(title, url):
         return TrialScreen()
-    nct_id = find_nct(title, json.dumps(candidate.get("raw_metadata") or {}, ensure_ascii=False, default=str))
+    nct_id = _stated_nct(candidate)
     if nct_id is None:
         source = verify_candidate_source(candidate, fetcher=fetcher)
         if source.pending:
@@ -583,7 +589,7 @@ def run_editorial_batch(
             # What the title did not show, the model read in the text. The draft is already paid for.
             told = draft_payload.get("trial_news")
             if told == "ongoing":
-                screen = _ongoing_trial(find_nct(cand["verified_source_text"]), trial_lookup)
+                screen = _ongoing_trial(_stated_nct(cand, cand["verified_source_text"]), trial_lookup)
             elif told == "stopped_without_conclusion":
                 screen = TrialScreen(drop=f"{NO_CONCLUSION}: a trial stopped, not for futility or safety")
             if screen.drop or screen.pending:
