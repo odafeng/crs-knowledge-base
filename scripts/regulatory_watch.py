@@ -36,6 +36,9 @@ whether or not 09:00 succeeded, without the flag: it exits 1 if a source is down
 the 12:00 run fails, including after a good morning, and never for a 09:00 failure alone. Running twice
 is safe: an applied chapter has moved the cards to the new version, so it is no longer a finding, and issue titles
 are deduplicated. Without the flag (manual runs, and until the 12:00 job is deployed) a failed source still exits 1.
+ADR-0062 (#602) amends that: without the flag, a run whose failed sources all failed transiently (connection closed,
+reset or refused, timeout, DNS failure, HTTP 5xx) logs the same WARNING line without retryAt and exits 0; any other
+failed source (HTTP 4xx, a reply that cannot be read) still exits 1.
 """
 
 import argparse
@@ -44,9 +47,11 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 import zlib
@@ -86,7 +91,12 @@ type Card = tuple[str, dict[str, Any]]  # (topic key, regulatory row)
 
 
 class SourceUnavailableError(RuntimeError):
-    pass
+    """`transient`: fetch() gave up on an error that may pass by itself (_transient, ADR-0062). False, the default, for
+    HTTP 4xx and for every reply that was fetched but cannot be read."""
+
+    def __init__(self, message: str, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
 
 
 @dataclass(frozen=True)
@@ -121,9 +131,21 @@ def fetch(url: str) -> bytes:
                 return response.read()
         except OSError as error:
             if attempt == ATTEMPTS - 1:
-                raise SourceUnavailableError(f"{url}: {error}") from error
+                raise SourceUnavailableError(f"{url}: {error}", transient=_transient(error)) from error
             time.sleep(30 * (attempt + 1))
     raise AssertionError("unreachable")
+
+
+def _transient(error: OSError) -> bool:
+    """HTTP 5xx, a timeout, a DNS failure, or a connection closed, reset, refused or aborted by the other end
+    (http.client.RemoteDisconnected is a ConnectionResetError). urlopen wraps errors raised while connecting in a
+    URLError; its reason is read instead. HTTP 4xx is not transient, and neither is any other OSError (an SSL error, a
+    URLError whose reason is text): a failure nobody has classified should alert."""
+    if isinstance(error, urllib.error.HTTPError):
+        return 500 <= error.code < 600
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, OSError):
+        error = error.reason
+    return isinstance(error, TimeoutError | ConnectionError | socket.gaierror)
 
 
 def rule_versions(nhi_csv: bytes) -> dict[str, tuple[str, str]]:
@@ -449,7 +471,9 @@ def run(
     today: Callable[[], date] = taipei_today,
 ) -> int:
     """Exit status: 1 when a source could not be fetched, unless a retry later the same day will try again
-    (`defer_source_failure`), in which case a deferred warning is logged and the run succeeds.
+    (`defer_source_failure`), in which case a deferred warning is logged and the run succeeds. Without the flag, a run
+    whose failed sources are all transient (SourceUnavailableError.transient) logs the warning without retryAt and
+    succeeds too (ADR-0062).
 
     No cards, or cards of which none cites an NHI chapter or a TFDA licence, is a configuration or data error (an
     empty database, a changed query or row format), not a source failure: the run fetches nothing and exits 1, with or
@@ -497,6 +521,7 @@ def run(
         )
     findings: list[Finding] = []
     failed: list[str] = []
+    persistent = False  # some failed source is not transient
     applied: list[str] = []
 
     def counted(chapter: str, checked: str, current: tuple[str, str], affected: list[Card], text: str) -> None:
@@ -516,6 +541,7 @@ def run(
         except SourceUnavailableError as error:
             print(f"source unavailable: {error}", file=sys.stderr)
             failed.append(url)
+            persistent = persistent or not error.transient
     existing = issues.existing_titles()
     new = [finding for finding in findings if finding.title not in existing]
     for finding in new:
@@ -544,6 +570,10 @@ def run(
                 }
             )
         )
+        return 0
+    if failed and not persistent:
+        # No later run today; the next is tomorrow's 09:00. Only a failure that is not transient alerts (ADR-0062).
+        print(json.dumps({"job": "regulatory-watch", "severity": "WARNING", "deferred": True, "failedSources": failed}))
         return 0
     return 1 if failed else 0
 
