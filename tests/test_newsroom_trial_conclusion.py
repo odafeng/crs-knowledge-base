@@ -400,7 +400,10 @@ def test_a_dropped_trial_comes_back_when_its_results_are_posted(conn: Any) -> No
 
     _insert(conn, NCT_PAGE, "STELLAR-316 in colorectal cancer")
     _run(conn, TrialRecord("NCT07750158", "RECRUITING"))
-    conn.execute("update app.news_source_registry set last_success_at = now() where id = 'clinicaltrials-gov'")
+    # An earlier successful poll, or everything would count as the source's baseline. The table is empty until a sync.
+    pipeline.sync_source_registry(conn)
+    polled = conn.execute("update app.news_source_registry set last_success_at = now() where id = 'clinicaltrials-gov'")
+    assert polled.rowcount == 1
     study = json.loads(_study("NCT07750158", "ACTIVE_NOT_RECRUITING", results=True))
     study["protocolSection"]["statusModule"]["resultsFirstPostDateStruct"] = {"date": "2026-12-21"}
     events = parse_clinicaltrials_v2(json.dumps({"studies": [study]}).encode())
