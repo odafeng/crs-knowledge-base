@@ -2,10 +2,16 @@
 
 import argparse
 import contextlib
+import email.message
+import http.client
 import io
 import json
 import re
+import socket
+import ssl
 import sys
+import urllib.error
+import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, tzinfo
@@ -141,9 +147,10 @@ def test_findings_open_one_issue_each_and_never_twice(capsys: pytest.CaptureFixt
 def test_an_unreachable_source_opens_nothing_for_it_but_the_other_still_runs() -> None:
     issues = FakeIssues(existing=[])
     cards = [row("Panitumumab + FOLFOX", "9.53._20260201.pdf", "衛署菌疫輸字第000941號", checked="2026-02-01")]
-    fetch = fetcher({watch.NHI_LIST: watch.SourceUnavailableError("timed out"), watch.TFDA_LICENCES: TFDA})
-    # Exit status 1 so the job-failure alert fires; the TFDA finding is still opened.
-    assert watch.run(cards, fetch, issues) == 1
+    timed_out = watch.SourceUnavailableError("timed out", transient=True)
+    fetch = fetcher({watch.NHI_LIST: timed_out, watch.TFDA_LICENCES: TFDA})
+    # A timeout is transient: exit 0 with a WARNING line (ADR-0062); the TFDA finding is still opened.
+    assert watch.run(cards, fetch, issues) == 0
     assert issues.created == ["[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 於 2026-03-01 異動"]
 
 
@@ -200,7 +207,7 @@ def test_fetch_gives_up_after_its_attempts_without_really_waiting(monkeypatch: p
     assert sleeps == [30, 60]
 
 
-NHI_DOWN = watch.SourceUnavailableError("Remote end closed connection without response")
+NHI_DOWN = watch.SourceUnavailableError("Remote end closed connection without response", transient=True)
 TFDA_CARD = row("Panitumumab + FOLFOX", "9.53._20260201.pdf", "衛署菌疫輸字第000941號", checked="2026-02-01")
 TFDA_TITLE = "[G5 監測] TFDA 許可證 衛署菌疫輸字第000941號 於 2026-03-01 異動"
 
@@ -225,13 +232,20 @@ def test_the_morning_run_defers_an_unreachable_source_and_succeeds(capsys: pytes
     }
 
 
-def test_the_noon_retry_still_failing_exits_1_for_the_alert(capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_noon_retry_still_failing_transiently_warns_and_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
+    # #602: RemoteDisconnected at noon no longer alerts (ADR-0062); a failure that is not transient still does.
     issues = FakeIssues(existing=[TFDA_TITLE])  # opened by the morning run
     fetch = fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA})
-    assert watch.run([TFDA_CARD], fetch, issues) == 1
+    assert watch.run([TFDA_CARD], fetch, issues) == 0
     assert issues.created == []
-    [summary] = json_lines(capsys.readouterr().out)
+    summary, warning = json_lines(capsys.readouterr().out)
     assert summary["failedSources"] == [watch.NHI_LIST] and "deferred" not in summary
+    assert warning == {
+        "job": "regulatory-watch",
+        "severity": "WARNING",
+        "deferred": True,
+        "failedSources": [watch.NHI_LIST],
+    }
 
 
 class FakeCards:
@@ -308,10 +322,11 @@ def free_run_lock(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     return taken
 
 
-@pytest.mark.parametrize(("flags", "status"), [([], 1), (["--defer-source-failure"], 0)])
-def test_main_defers_only_with_the_flag(
-    flags: list[str], status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("flags", [[], ["--defer-source-failure"]])
+def test_main_names_a_retry_only_with_the_flag(
+    flags: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # NHI_DOWN is transient, so both exit 0 (ADR-0062); only the flagged run has a retry later the same day.
     issues = FakeIssues(existing=[])
     locks = free_run_lock(monkeypatch)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
@@ -319,11 +334,11 @@ def test_main_defers_only_with_the_flag(
     monkeypatch.setattr(watch, "fetch", fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: TFDA}))
     monkeypatch.setattr(watch, "GitHubIssues", lambda repo, dry_run: issues)
     monkeypatch.setattr(watch, "card_updater", lambda args: None)
-    assert watch.main(["--database-url", "postgresql://unused", *flags]) == status
+    assert watch.main(["--database-url", "postgresql://unused", *flags]) == 0
     assert locks == [("postgresql://unused", watch.REGULATORY_WATCH_LOCK)]
     assert issues.created == [TFDA_TITLE]
-    deferred = [line for line in json_lines(capsys.readouterr().out) if line.get("deferred")]
-    assert len(deferred) == (1 if flags else 0)
+    [deferred] = [line for line in json_lines(capsys.readouterr().out) if line.get("deferred")]
+    assert deferred.get("retryAt") == (watch.RETRY_AT if flags else None)
 
 
 NOT_THE_LIST = {
@@ -486,18 +501,19 @@ def test_main_sends_the_user_agent_and_accept_to_the_list_the_export_and_the_rul
         assert request.get_header("Accept") == watch.ACCEPT, request.full_url
 
 
-@pytest.mark.parametrize(("defer", "status"), [(True, 0), (False, 1)])
-def test_both_sources_down(defer: bool, status: int, capsys: pytest.CaptureFixture[str]) -> None:
-    # With the flag the 09:00 run still succeeds and names both sources; the 12:00 run is the one that alerts.
+@pytest.mark.parametrize("defer", [True, False])
+def test_both_sources_down(defer: bool, capsys: pytest.CaptureFixture[str]) -> None:
+    # Both transiently: either run succeeds and names both sources; only the 09:00 one names a retry (ADR-0062).
     issues = FakeIssues(existing=[])
-    tfda_down = watch.SourceUnavailableError("timed out")
+    tfda_down = watch.SourceUnavailableError("timed out", transient=True)
     fetch = fetcher({watch.NHI_LIST: NHI_DOWN, watch.TFDA_LICENCES: tfda_down})
-    assert watch.run([*CARDS, TFDA_CARD], fetch, issues, defer_source_failure=defer) == status
+    assert watch.run([*CARDS, TFDA_CARD], fetch, issues, defer_source_failure=defer) == 0
     assert issues.created == []
     lines = json_lines(capsys.readouterr().out)
     assert lines[0]["failedSources"] == [watch.NHI_LIST, watch.TFDA_LICENCES]
-    deferred = [line for line in lines if line.get("deferred")]
-    assert [line["failedSources"] for line in deferred] == ([[watch.NHI_LIST, watch.TFDA_LICENCES]] if defer else [])
+    [deferred] = [line for line in lines if line.get("deferred")]
+    assert deferred["failedSources"] == [watch.NHI_LIST, watch.TFDA_LICENCES]
+    assert deferred.get("retryAt") == (watch.RETRY_AT if defer else None)
 
 
 def test_the_tfda_export_is_read_from_its_zip(tmp_path: Path) -> None:
@@ -1411,3 +1427,152 @@ def test_a_tfda_note_of_none_is_no_note() -> None:
 
     assert watch.run([noted("topic-x", None)], get, FakeIssues(existing=[])) == 0  # cites a chapter only
     assert fetched == [watch.NHI_LIST, watch.TFDA_LICENCES]
+
+
+# --- transient source failures at noon (#602, ADR-0062) ------------------------------------------------------------
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(watch.NHI_LIST, code, "reason", email.message.Message(), None)
+
+
+# As urlopen raises them: errors while connecting come wrapped in a URLError, errors after it come as they are.
+TRANSIENT: dict[str, OSError] = {
+    "remote disconnected": http.client.RemoteDisconnected("Remote end closed connection without response"),
+    "read timed out": TimeoutError("The read operation timed out"),
+    "connect timed out": urllib.error.URLError(TimeoutError("timed out")),
+    "connection reset": ConnectionResetError(54, "Connection reset by peer"),
+    "connection refused": urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+    "dns failure": urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided, or not known")),
+    "dns failure unwrapped": socket.gaierror(8, "nodename nor servname provided, or not known"),
+    "http 500": http_error(500),
+    "http 503": http_error(503),
+}
+PERSISTENT: dict[str, OSError] = {
+    "http 403": http_error(403),
+    "http 404": http_error(404),
+    "ssl certificate": urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+    "url error text": urllib.error.URLError("no host given"),
+}
+
+
+def serve(monkeypatch: pytest.MonkeyPatch, replies: dict[str, bytes | Exception]) -> list[float]:
+    """urlopen answers from `replies` (any other URL fails the test with KeyError); returns the sleeps, not taken."""
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> FakeResponse:
+        reply = replies[request.full_url]
+        if isinstance(reply, Exception):
+            raise reply
+        return FakeResponse(reply)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch.time, "sleep", sleeps.append)
+    return sleeps
+
+
+@pytest.mark.parametrize(
+    ("error", "transient"),
+    [*((e, True) for e in TRANSIENT.values()), *((e, False) for e in PERSISTENT.values())],
+    ids=[*TRANSIENT, *PERSISTENT],
+)
+def test_fetch_marks_which_failures_are_transient_and_retries_both_the_same(
+    error: OSError, transient: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps = serve(monkeypatch, {watch.NHI_LIST: error})
+    with pytest.raises(watch.SourceUnavailableError) as raised:
+        watch.fetch(watch.NHI_LIST)
+    assert raised.value.transient is transient and raised.value.__cause__ is error
+    assert sleeps == [30, 60]  # ATTEMPTS and the waits are unchanged
+
+
+def test_a_reply_that_cannot_be_read_is_not_transient() -> None:
+    for read in (lambda: watch.rule_versions(NOT_THE_LIST["html"]), lambda: watch.licences(b"[]")):
+        with pytest.raises(watch.SourceUnavailableError) as raised:
+            read()
+        assert raised.value.transient is False
+
+
+@pytest.mark.parametrize("error", TRANSIENT.values(), ids=TRANSIENT.keys())
+def test_a_noon_run_whose_failed_source_is_transient_warns_without_retry_at_and_exits_0(
+    error: OSError, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: error, watch.TFDA_LICENCES: TFDA})
+    issues = FakeIssues(existing=[])
+    assert watch.run([TFDA_CARD], watch.fetch, issues) == 0
+    assert issues.created == [TFDA_TITLE]
+    summary, warning = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST] and summary["opened"] == 1
+    assert warning == {
+        "job": "regulatory-watch",
+        "severity": "WARNING",
+        "deferred": True,
+        "failedSources": [watch.NHI_LIST],
+    }
+
+
+NOT_TRANSIENT: dict[str, bytes | Exception] = {
+    **PERSISTENT,
+    "reply not the list": NOT_THE_LIST["html"],
+    "list links no chapter": NO_CHAPTER["link format changed"],
+}
+
+
+@pytest.mark.parametrize("nhi", NOT_TRANSIENT.values(), ids=NOT_TRANSIENT.keys())
+def test_a_noon_run_whose_failed_source_is_not_transient_exits_1(
+    nhi: bytes | Exception, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: nhi, watch.TFDA_LICENCES: TFDA})
+    issues = FakeIssues(existing=[])
+    assert watch.run([TFDA_CARD], watch.fetch, issues) == 1
+    assert issues.created == [TFDA_TITLE]
+    [summary] = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST]
+
+
+MIXED: dict[str, bytes | Exception] = {
+    "http 403": http_error(403),
+    "http 404": http_error(404),
+    "not the export": NOT_THE_EXPORT["html"],
+    "unreadable 異動日期 on a cited licence": tfda_with(lambda record: record.update({"異動日期": "not a date"})),
+}
+
+
+@pytest.mark.parametrize("tfda", MIXED.values(), ids=MIXED.keys())
+@pytest.mark.parametrize("nhi", [TRANSIENT["remote disconnected"], http_error(503)], ids=["disconnected", "503"])
+def test_a_noon_run_with_a_transient_failure_and_another_exits_1(
+    nhi: OSError, tfda: bytes | Exception, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: nhi, watch.TFDA_LICENCES: tfda})
+    assert watch.run([*CARDS, TFDA_CARD], watch.fetch, FakeIssues(existing=[])) == 1
+    [summary] = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST, watch.TFDA_LICENCES]
+
+
+@pytest.mark.parametrize("nhi", [*TRANSIENT.values(), *NOT_TRANSIENT.values()], ids=[*TRANSIENT, *NOT_TRANSIENT])
+def test_the_morning_run_still_defers_every_failure_with_retry_at(
+    nhi: bytes | Exception, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: nhi, watch.TFDA_LICENCES: TFDA})
+    assert watch.run([TFDA_CARD], watch.fetch, FakeIssues(existing=[]), defer_source_failure=True) == 0
+    summary, warning = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST]
+    assert warning == {
+        "job": "regulatory-watch",
+        "severity": "WARNING",
+        "deferred": True,
+        "failedSources": [watch.NHI_LIST],
+        "retryAt": "12:00 Asia/Taipei",
+    }
+
+
+@pytest.mark.parametrize("nhi", [http_error(403), NOT_THE_LIST["html"]], ids=["http 403", "reply not the list"])
+@pytest.mark.parametrize("tfda", [TRANSIENT["remote disconnected"], http_error(503)], ids=["disconnected", "503"])
+def test_a_noon_run_whose_first_failure_is_not_transient_exits_1_even_if_the_second_is(
+    nhi: bytes | Exception, tfda: OSError, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # NHI is checked before TFDA: a later transient failure must not hide the earlier one that is not.
+    serve(monkeypatch, {watch.NHI_LIST: nhi, watch.TFDA_LICENCES: tfda})
+    assert watch.run([*CARDS, TFDA_CARD], watch.fetch, FakeIssues(existing=[])) == 1
+    [summary] = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == [watch.NHI_LIST, watch.TFDA_LICENCES]
