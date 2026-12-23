@@ -46,5 +46,4 @@ A dropped trial does not block its own results later: `collect_direct` no longer
 - The stop reason is free text. "Business decision, not related to safety" is read as not conclusive, but an unusual wording can be misread either way.
 - `trial_news` is the model's reading and has not been measured on live drafts.
 - Paper Watch news (`scripts/news_writer.py`) is unchanged. Every story there since October 2026 reports results.
-- Events already published or held are not changed by this.
-- No migration.
+- The rule itself changes no stored event. The five published and two held events it would have dropped are hidden and rejected by a separate data migration, `20261223020000_hide_trials_without_conclusion.sql`, on the owner's decision of 2026-12-23.
