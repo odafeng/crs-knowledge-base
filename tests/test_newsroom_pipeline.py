@@ -210,6 +210,7 @@ def test_the_summary_carries_counts_and_source_ids_but_no_title_url_or_reason() 
         "gate_routes": {"editorial_reject": 1, "classification_hold": 0, "gate_hold": 1, "gate_reject": 0},
         "held_duplicate": 0,
         "source_pending": 0,
+        "no_conclusion": 0,
     }  # fmt: skip
     assert summary["auto_publish"] == 1
 
@@ -313,13 +314,14 @@ def test_every_gate_route_is_listed_as_0_without_a_gate_stop(out: dict[str, Any]
 def test_the_gate_route_counts_only_add_a_key_to_the_summary() -> None:
     summary = pipeline.run_summary(_gate_out(), "ok")
     assert set(summary) == SUMMARY_KEYS
-    # gate_routes (#483), held_duplicate (#523) and source_pending (ADR-0059) are the only draft keys added since.
-    assert set(summary["draft"]) == DRAFT_KEYS | {"gate_routes", "held_duplicate", "source_pending"}
+    # gate_routes (#483), held_duplicate (#523), source_pending (ADR-0059) and no_conclusion (ADR-0060) are the only
+    # draft keys added since.
+    assert set(summary["draft"]) == DRAFT_KEYS | {"gate_routes", "held_duplicate", "source_pending", "no_conclusion"}
     assert summary["draft"] == {
         "status": "ok", "candidates": 14, "drafted": 10, "published": 1, "stored_draft": 1, "held": 4, "rejected": 3,
         "budget_stopped": 1, "not_selected": 5, "no_valid_short_title": 1, "budget_cap": "none", "drafts_today": 0,
         "gate_routes": {"editorial_reject": 2, "classification_hold": 1, "gate_hold": 3, "gate_reject": 1},
-        "held_duplicate": 4, "source_pending": 0,
+        "held_duplicate": 4, "source_pending": 0, "no_conclusion": 0,
     }  # fmt: skip
 
 

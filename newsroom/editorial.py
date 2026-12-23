@@ -30,6 +30,15 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from config import CLASSIFY_MODEL, FALLBACK_BETA  # noqa: E402
 from newsroom.abstract_sources import FetchedText, SourcePendingError  # noqa: E402
+from newsroom.trial_conclusion import (  # noqa: E402
+    NO_CONCLUSION,
+    TrialLookup,
+    TrialRecord,
+    announces_ongoing_trial,
+    find_nct,
+    no_conclusion_reason,
+    registry_nct,
+)
 from taxonomy_registry import TaxonomyError, TaxonomyRegistry, load_registry  # noqa: E402
 from usage import PRICES  # noqa: E402
 
@@ -66,6 +75,7 @@ DRAFT_TOOL_SCHEMA: dict[str, Any] = {
             "primary_domain",
             "secondary_domains",
             "classification_confidence",
+            "trial_news",
             "claims",
         ],
         "properties": {
@@ -77,6 +87,16 @@ DRAFT_TOOL_SCHEMA: dict[str, Any] = {
             "primary_domain": {"type": "string"},
             "secondary_domains": {"type": "array", "items": {"type": "string"}},
             "classification_confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+            # Read only for a candidate whose trial the registry did not already settle (ADR-0060).
+            "trial_news": {
+                "type": "string",
+                "enum": ["none", "ongoing", "stopped_without_conclusion"],
+                "description": (
+                    "ongoing：這則消息只是試驗規劃、獲准開始（IND／CTA）、登錄、啟動、收案、首位受試者給藥或收案完成，沒有任何結果。"
+                    "stopped_without_conclusion：這則消息只是試驗提前終止或暫停，沒有結果，原因也不是無效或安全性。"
+                    "none：其他所有情況，包括有任何研究結果，或監管機關對藥物的核准、認定、受理或給付決定。"
+                ),
+            },
             "claims": {
                 "type": "array",
                 "minItems": 1,
@@ -119,10 +139,11 @@ class VerifiedSource:
 class DraftResult:
     ok: bool
     candidate_key: str
-    status: str  # drafted | held_classification | rejected | source_pending | budget_stopped
+    status: str  # drafted | held_classification | rejected | no_conclusion | source_pending | budget_stopped
     draft: dict[str, Any] | None = None
     estimated_cost_usd: float = 0.0
     reason: str | None = None
+    taiwan_trial: TrialRecord | None = None  # an unfinished trial kept because it recruits in Taiwan (ADR-0060)
 
 
 @dataclass
@@ -215,6 +236,49 @@ def verify_candidate_source(
         )
     abstract_only = isinstance(raw, FetchedText) and raw.abstract_only
     return VerifiedSource(ok=True, canonical_url=url, verified_text=plain, abstract_only=abstract_only)
+
+
+@dataclass(frozen=True)
+class TrialScreen:
+    """What ADR-0060 says about a candidate before it is drafted."""
+
+    drop: str | None = None  # the reason, when its trial has no conclusion
+    pending: str | None = None  # the registry did not answer; try again another day
+    trial: TrialRecord | None = None
+    settled: bool = False  # the registry decided, so the draft model's reading is not asked
+
+
+def _ongoing_trial(nct_id: str | None, lookup: TrialLookup) -> TrialScreen:
+    """An announcement that a trial is under way: news only when the registry shows it recruiting in Taiwan."""
+    try:
+        trial = lookup(nct_id) if nct_id else None
+    except Exception as exc:
+        return TrialScreen(pending=f"trial registry: {exc}")
+    if trial is not None and trial.recruits_in_taiwan:
+        return TrialScreen(trial=trial, settled=True)
+    return TrialScreen(drop=f"{NO_CONCLUSION}: {nct_id or 'no NCT number'}, announces an ongoing trial")
+
+
+def screen_trial(candidate: dict[str, Any], *, lookup: TrialLookup, fetcher: Fetcher) -> TrialScreen:
+    """Drop a trial without a conclusion before it costs a draft. The source is fetched here only when a title announces
+    a trial and neither it nor the metadata names the NCT number."""
+    url = str(candidate.get("canonical_url") or "").strip()
+    title = str(candidate.get("title") or "")
+    nct_id = registry_nct(url)
+    if nct_id:
+        try:
+            trial = lookup(nct_id)
+        except Exception as exc:
+            return TrialScreen(pending=f"trial registry: {exc}")
+        if trial is None:
+            return TrialScreen()  # the source check then says what is wrong with the page
+        return TrialScreen(drop=no_conclusion_reason(trial), trial=trial, settled=True)
+    if not announces_ongoing_trial(title, url):
+        return TrialScreen()
+    nct_id = find_nct(title, json.dumps(candidate.get("raw_metadata") or {}, ensure_ascii=False, default=str))
+    if nct_id is None:
+        nct_id = find_nct(verify_candidate_source(candidate, fetcher=fetcher).verified_text)
+    return _ongoing_trial(nct_id, lookup)
 
 
 def score_candidate(
@@ -441,8 +505,10 @@ def run_editorial_batch(
     model_caller: ModelCaller,
     budget: BudgetGuard,
     registry: TaxonomyRegistry | None = None,
+    trial_lookup: TrialLookup | None = None,
 ) -> BatchRunReport:
-    """Verify sources, rank, and draft up to daily/monthly caps with fail-closed classification holds."""
+    """Verify sources, rank, and draft up to daily/monthly caps with fail-closed classification holds.
+    With `trial_lookup`, trials without a conclusion are dropped first (ADR-0060)."""
     reg = registry or load_registry()
 
     verified: list[dict[str, Any]] = []
@@ -450,6 +516,15 @@ def run_editorial_batch(
     for cand in candidates:
         key = str(cand.get("dedup_key") or cand.get("canonical_url") or "")
         hint = cand.get("primary_domain_hint")
+        screen = TrialScreen()
+        if trial_lookup is not None:
+            screen = screen_trial(cand, lookup=trial_lookup, fetcher=fetcher)
+            if screen.drop or screen.pending:
+                status = "no_conclusion" if screen.drop else "source_pending"
+                rejected_results.append(
+                    DraftResult(ok=False, candidate_key=key, status=status, reason=screen.drop or screen.pending)
+                )
+                continue
         # Unknown non-empty domain hints are preserved for audit, never coerced to generic-CRS.
         check = verify_candidate_source(cand, fetcher=fetcher)
         if not check.ok:
@@ -464,6 +539,7 @@ def run_editorial_batch(
                 "verified_source_text": check.verified_text,
                 "primary_domain_hint": hint,
                 "abstract_only": check.abstract_only,
+                "trial_screen": screen,
             }
         )
 
@@ -499,6 +575,27 @@ def run_editorial_batch(
             )
             continue
 
+        screen = cand["trial_screen"]
+        if trial_lookup is not None and not screen.settled:
+            # What the title did not show, the model read in the text. The draft is already paid for.
+            told = draft_payload.get("trial_news")
+            if told == "ongoing":
+                screen = _ongoing_trial(find_nct(cand["verified_source_text"]), trial_lookup)
+            elif told == "stopped_without_conclusion":
+                screen = TrialScreen(drop=f"{NO_CONCLUSION}: a trial stopped, not for futility or safety")
+            if screen.drop or screen.pending:
+                results.append(
+                    DraftResult(
+                        ok=False,
+                        candidate_key=key,
+                        status="rejected" if screen.drop else "source_pending",
+                        draft=draft_payload,
+                        estimated_cost_usd=cost_usd,
+                        reason=screen.drop or screen.pending,
+                    )
+                )
+                continue
+
         # Also hold if the incoming hint was an unknown non-registry slug and model confidence wasn't high.
         incoming_hint = cand.get("primary_domain_hint")
         if incoming_hint and incoming_hint not in reg.active_domain_slugs:
@@ -512,6 +609,7 @@ def run_editorial_batch(
                 draft=draft_payload,
                 estimated_cost_usd=cost_usd,
                 reason="requires manual specialty classification" if needs_manual else None,
+                taiwan_trial=screen.trial if screen.trial is not None and screen.trial.recruits_in_taiwan else None,
             )
         )
 

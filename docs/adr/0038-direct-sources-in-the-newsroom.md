@@ -24,7 +24,7 @@ ADR-0031 set up six direct sources so the Newsroom would not depend on ChatGPT N
 - The Newsroom gets items the inbox never sent, and their volume is bounded by the baseline, the trial filter and the existing caps.
 - The baseline hides anything already listed when a source is first polled, including anything new that morning. Changing a source's URL resets nothing. A source that moves to a new list page will see the old items as new once.
 - Society pages are parsed from their anchors, so menus that change will produce a few junk candidates. The editorial ranking and the event gate are the only filter after that.
-- Trials that open recruitment or complete without results are no longer news from the registry poll. They still come in if the inbox sends them.
+- Trials that open recruitment or complete without results are no longer news from the registry poll. They still come in if the inbox sends them (until ADR-0060, which drops trials without a conclusion from every source).
 - fda.gov refuses many cloud requests (ADR-0036). If its RSS is refused, the FDA source shows as failed in every run summary until it is allowed or replaced.
 - Only coverage changes the watch applies become news. A new colorectal clause in a chapter no card cites is still unseen (ADR-0037).
 - For an NHI chapter, the draft sees the first 12000 characters of the PDF text. For 9.69 the colorectal clause sits near character 6400. A chapter where it sits later would be drafted without it, and the gate would reject the claims.
