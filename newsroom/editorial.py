@@ -243,7 +243,7 @@ class TrialScreen:
     """What ADR-0060 says about a candidate before it is drafted."""
 
     drop: str | None = None  # the reason, when its trial has no conclusion
-    pending: str | None = None  # the registry did not answer; try again another day
+    pending: str | None = None  # the registry or the source is not there yet; try again another day
     trial: TrialRecord | None = None
     settled: bool = False  # the registry decided, so the draft model's reading is not asked
 
@@ -277,7 +277,10 @@ def screen_trial(candidate: dict[str, Any], *, lookup: TrialLookup, fetcher: Fet
         return TrialScreen()
     nct_id = find_nct(title, json.dumps(candidate.get("raw_metadata") or {}, ensure_ascii=False, default=str))
     if nct_id is None:
-        nct_id = find_nct(verify_candidate_source(candidate, fetcher=fetcher).verified_text)
+        source = verify_candidate_source(candidate, fetcher=fetcher)
+        if source.pending:
+            return TrialScreen(pending=source.rejection_reason)
+        nct_id = find_nct(source.verified_text)
     return _ongoing_trial(nct_id, lookup)
 
 

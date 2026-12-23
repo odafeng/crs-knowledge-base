@@ -30,7 +30,7 @@ The owner decided on 2026-12-23 that trials without a conclusion are not posted,
 - **A press release** is recognised by its title (first patient dosed, trial launched, enrolment completed, IND cleared, and the Chinese forms). A title that also reports findings or a regulator's decision is left alone. The trial is then looked up by the NCT number in the title, the metadata or, failing those, the text. Only the Taiwan exception keeps it.
 - **A paper** is recognised only as a study protocol or a trial-in-progress abstract.
 - **What a title hides**, the draft model reports in a new required field, `trial_news`. It is not asked to overrule the registry.
-- **No site found means no exception.** A trial without an NCT number, one the registry does not have, or one with no recruiting site in Taiwan listed is dropped. When the registry does not answer, the candidate waits and is tried again the next day, like a paper without an abstract (ADR-0059).
+- **No site found means no exception.** A trial without an NCT number, one the registry does not have, or one with no recruiting site in Taiwan listed is dropped. When the registry does not answer, or the abstract that would give the number is not out yet, the candidate waits and is tried again the next day, like a paper without an abstract (ADR-0059).
 - **A kept Taiwan trial names its sites.** The sentence is built from the registry's fields and added to the clinical relevance paragraph, and the registry page is added as a source.
 - The enrolment floor of 10 is there because sponsors must post results even when one patient was enrolled: NCT06006923 has a results section and no usable outcome.
 

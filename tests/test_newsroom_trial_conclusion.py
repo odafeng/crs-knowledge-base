@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from newsroom import pipeline
+from newsroom.abstract_sources import SourcePendingError
 from newsroom.editorial import DRAFT_TOOL_SCHEMA, BudgetGuard, run_editorial_batch
 from newsroom.publisher import NewsroomFlags
 from newsroom.sources import FetchResult, UpstreamHTTPError
@@ -239,7 +240,7 @@ def _batch(
     url: str = PRESS_URL,
     *,
     lookup: Any,
-    text: str = PRESS_TEXT,
+    text: str | Exception = PRESS_TEXT,
     draft: dict[str, Any] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, list[str]]]:
@@ -253,6 +254,8 @@ def _batch(
 
     def fetcher(page: str) -> bytes:
         asked["page"].append(page)
+        if isinstance(text, Exception):
+            raise text
         return f"<p>{text}</p>".encode()
 
     def caller(prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], float]:
@@ -302,6 +305,14 @@ def test_a_registry_that_does_not_answer_leaves_the_candidate_for_another_day() 
     for url in (PRESS_URL, NCT_PAGE):
         result, asked = _batch(url=url, lookup=OSError("upstream HTTP 503"))
         assert result.status == "source_pending" and "503" in result.reason and asked["draft"] == []
+
+
+def test_a_protocol_whose_abstract_is_not_out_yet_waits_instead_of_being_dropped() -> None:
+    """Its NCT number, and so a site in Taiwan, can only be read once the abstract is there."""
+    title = "Neoadjuvant porustobart in colon cancer: study protocol for a randomised phase 3 trial"
+    result, asked = _batch(title, "https://doi.org/10.1000/x", lookup=TAIWAN_TRIAL, text=SourcePendingError("HTTP 403"))
+    assert (result.status, result.reason) == ("source_pending", "source pending: HTTP 403")
+    assert asked["trial"] == [] and asked["draft"] == []
 
 
 def test_the_model_catches_a_trial_its_title_hides() -> None:
