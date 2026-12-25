@@ -45,6 +45,11 @@ def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(watch, "datetime", FrozenDatetime)
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail(f"a test opened a connection: {a}"))
+
+
 def on(day: date) -> Callable[[], date]:
     return lambda: day
 
@@ -155,6 +160,8 @@ def test_an_unreachable_source_opens_nothing_for_it_but_the_other_still_runs() -
 
 
 class FakeResponse:
+    length = None  # http.client.HTTPResponse.length: no Content-Length
+
     def __init__(self, body: bytes) -> None:
         self.body = body
 
@@ -164,8 +171,8 @@ class FakeResponse:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self.body
+    def read(self, size: int) -> bytes:
+        return self.body[:size]
 
 
 def test_fetch_sends_the_guthub_user_agent_and_accept_on_every_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,7 +190,7 @@ def test_fetch_sends_the_guthub_user_agent_and_accept_on_every_attempt(monkeypat
         return FakeResponse(reply)
 
     sleeps: list[float] = []
-    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch, "urlopen", urlopen)
     monkeypatch.setattr(watch.time, "sleep", sleeps.append)
     assert watch.fetch(watch.NHI_LIST) == b"csv"
     assert len(sent) == 2 and sleeps == [30]
@@ -200,7 +207,7 @@ def test_fetch_gives_up_after_its_attempts_without_really_waiting(monkeypatch: p
         raise http.client.RemoteDisconnected("Remote end closed connection without response")
 
     sleeps: list[float] = []
-    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch, "urlopen", urlopen)
     monkeypatch.setattr(watch.time, "sleep", sleeps.append)
     with pytest.raises(watch.SourceUnavailableError, match="Remote end closed"):
         watch.fetch(watch.NHI_LIST)
@@ -463,7 +470,7 @@ def test_fetch_raises_a_non_network_error_at_once_without_retrying(
         raise error
 
     sleeps: list[float] = []
-    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch, "urlopen", urlopen)
     monkeypatch.setattr(watch.time, "sleep", sleeps.append)
     with pytest.raises(type(error)) as raised:
         watch.fetch(watch.NHI_LIST)
@@ -484,7 +491,7 @@ def test_main_sends_the_user_agent_and_accept_to_the_list_the_export_and_the_rul
 
     db = FakeCards([*CARDS, TFDA_CARD])
     issues = FakeIssues(existing=[])
-    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch, "urlopen", urlopen)
     monkeypatch.setattr(watch.time, "sleep", lambda seconds: pytest.fail("no request failed, nothing should wait"))
     monkeypatch.setattr(watch.nhi_rules, "pdf_text", lambda pdf: "rule text")
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
@@ -1466,7 +1473,7 @@ def serve(monkeypatch: pytest.MonkeyPatch, replies: dict[str, bytes | Exception]
         return FakeResponse(reply)
 
     sleeps: list[float] = []
-    monkeypatch.setattr(watch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(watch, "urlopen", urlopen)
     monkeypatch.setattr(watch.time, "sleep", sleeps.append)
     return sleeps
 
@@ -1576,3 +1583,287 @@ def test_a_noon_run_whose_first_failure_is_not_transient_exits_1_even_if_the_sec
     assert watch.run([*CARDS, TFDA_CARD], watch.fetch, FakeIssues(existing=[])) == 1
     [summary] = json_lines(capsys.readouterr().out)
     assert summary["failedSources"] == [watch.NHI_LIST, watch.TFDA_LICENCES]
+
+
+# --- what fetch() may request and how much it may read, and rule PDFs that cannot be downloaded (#493, ADR-0063) ---
+
+MB = 1024 * 1024
+EVIL = "https://evil.example/?DurgFileName=9.27._20261101.pdf"
+
+
+def http_reply(status: str, body: bytes = b"", **headers: object) -> bytes:
+    lines = [f"HTTP/1.1 {status}", *(f"{name.replace('_', '-')}: {value}" for name, value in headers.items())]
+    return "\r\n".join([*lines, "", ""]).encode() + body
+
+
+def wire(monkeypatch: pytest.MonkeyPatch, replies: dict[str, bytes]) -> tuple[list[str], list[float]]:
+    """The real opener and http.client over a fake TLS socket that answers with raw HTTP; any other URL fails the test
+    with KeyError. Returns the URLs requested and the sleeps, not taken."""
+    requested: list[str] = []
+
+    class Socket:
+        def __init__(self, host: str) -> None:
+            self.host = host
+
+        def sendall(self, data: bytes) -> None:
+            requested.append(f"https://{self.host}{data.split(b' ')[1].decode()}")
+
+        def makefile(self, mode: str) -> io.BytesIO:
+            return io.BytesIO(replies[requested[-1]])
+
+        def close(self) -> None:
+            return None
+
+    def connect(connection: Any) -> None:
+        connection.sock = Socket(connection.host)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    monkeypatch.setattr(watch.time, "sleep", sleeps.append)
+    return requested, sleeps
+
+
+NOT_ALLOWED = {
+    "http": watch.NHI_LIST.replace("https:", "http:"),
+    "file": "file:///etc/passwd",
+    "file on an allowed host": "file://info.nhi.gov.tw/etc/passwd",
+    "ftp": "ftp://info.nhi.gov.tw/9.27.pdf",
+    "data": "data:text/csv,a",
+    "other host": EVIL,
+    "no scheme": "//evil.example/9.27.pdf",
+    "allowed host as a prefix": "https://info.nhi.gov.tw.evil.example/9.27.pdf",
+    "allowed host as a suffix": "https://evil-info.nhi.gov.tw/9.27.pdf",
+    "parent domain": "https://nhi.gov.tw/9.27.pdf",
+    "allowed host as the user": "https://info.nhi.gov.tw@evil.example/9.27.pdf",
+    "a user on an allowed host": "https://user:secret@info.nhi.gov.tw/9.27.pdf",
+    "encoded dot": "https://info.nhi.gov.tw%2eevil.example/9.27.pdf",
+    "backslash": "https://evil.example\\@info.nhi.gov.tw/9.27.pdf",
+    "broken host": "https://[info.nhi.gov.tw/9.27.pdf",
+}
+
+
+@pytest.mark.parametrize("url", NOT_ALLOWED.values(), ids=NOT_ALLOWED.keys())
+def test_fetch_refuses_a_url_off_the_allowlist_without_a_request(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(watch, "urlopen", lambda *args, **kwargs: pytest.fail("nothing should be requested"))
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: pytest.fail("nothing should be retried"))
+    with pytest.raises(watch.SourceUnavailableError, match="not an https URL on") as raised:
+        watch.fetch(url)
+    assert raised.value.transient is False
+
+
+def test_the_allowed_host_is_compared_in_lower_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    url = "HTTPS://Info.NHI.gov.tw/9.27.pdf"
+    serve(monkeypatch, {url: b"%PDF"})
+    assert watch.fetch(url) == b"%PDF"
+
+
+@pytest.mark.parametrize("status", ["301 Moved", "302 Found", "303 See Other", "307 Temporary", "308 Permanent"])
+@pytest.mark.parametrize("target", NOT_ALLOWED.values(), ids=NOT_ALLOWED.keys())
+def test_a_redirect_off_the_allowlist_is_refused_before_it_is_requested(
+    status: str, target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested, sleeps = wire(monkeypatch, {NEW_PDF: http_reply(status, Location=target)})
+    with pytest.raises(watch.SourceUnavailableError, match="redirect to .* is not allowed") as raised:
+        watch.fetch(NEW_PDF)
+    assert raised.value.transient is False
+    assert requested == [NEW_PDF] and sleeps == []
+
+
+def test_a_second_redirect_off_the_allowlist_is_refused_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    moved = "https://data.fda.gov.tw/moved.pdf"
+    replies = {NEW_PDF: http_reply("302 Found", Location=moved), moved: http_reply("302 Found", Location=EVIL)}
+    requested, sleeps = wire(monkeypatch, replies)
+    with pytest.raises(watch.SourceUnavailableError, match=re.escape(f"{moved}: redirect to {EVIL!r}")):
+        watch.fetch(NEW_PDF)
+    assert requested == [NEW_PDF, moved] and sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("location", "target"),
+    [("/moved.pdf", "https://info.nhi.gov.tw/moved.pdf"), ("https://data.fda.gov.tw/a", "https://data.fda.gov.tw/a")],
+    ids=["relative", "the other allowed host"],
+)
+def test_an_allowed_redirect_is_followed(location: str, target: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = {
+        NEW_PDF: http_reply("302 Found", Location=location),
+        target: http_reply("200 OK", b"%PDF", Content_Length=4),
+    }
+    requested, sleeps = wire(monkeypatch, replies)
+    assert watch.fetch(NEW_PDF) == b"%PDF"
+    assert requested == [NEW_PDF, target] and sleeps == []
+
+
+def test_the_download_limits() -> None:
+    assert (watch.MAX_PDF_BYTES, watch.MAX_EXPORT_BYTES) == (50 * MB, 256 * MB)
+
+
+@pytest.mark.parametrize(
+    ("url", "limit"),
+    [(NEW_PDF, 50 * MB), (watch.NHI_LIST, 256 * MB), (watch.TFDA_LICENCES, 256 * MB)],
+    ids=["pdf", "nhi", "tfda"],
+)
+def test_a_content_length_over_the_limit_is_refused_without_reading(
+    url: str, limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The body is empty: reading it would raise IncompleteRead instead.
+    requested, sleeps = wire(monkeypatch, {url: http_reply("200 OK", Content_Length=limit + 1)})
+    with pytest.raises(watch.SourceUnavailableError, match=f"Content-Length {limit + 1} is over the limit") as raised:
+        watch.fetch(url)
+    assert raised.value.transient is False
+    assert requested == [url] and sleeps == []
+
+
+def chunked(body: bytes) -> bytes:
+    return http_reply("200 OK", b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body), Transfer_Encoding="chunked")
+
+
+@pytest.mark.parametrize("reply", [lambda body: http_reply("200 OK", body), chunked], ids=["no length", "chunked"])
+def test_a_pdf_over_50_mb_without_a_content_length_is_refused(
+    reply: Callable[[bytes], bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested, sleeps = wire(monkeypatch, {NEW_PDF: reply(b"x" * (50 * MB + 1))})
+    with pytest.raises(watch.SourceUnavailableError, match="reply is over the limit") as raised:
+        watch.fetch(NEW_PDF)
+    assert raised.value.transient is False
+    assert requested == [NEW_PDF] and sleeps == []
+
+
+def test_a_pdf_over_50_mb_with_a_content_length_that_is_too_small_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    # http.client itself stops at Content-Length; this response does not, so only the limit on the body is left.
+    sizes: list[int] = []
+
+    class Forged(FakeResponse):
+        length = 10
+
+        def read(self, size: int) -> bytes:
+            sizes.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr(watch, "urlopen", lambda request, timeout: Forged(b"x" * (50 * MB + 100)))
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: pytest.fail("nothing should be retried"))
+    with pytest.raises(watch.SourceUnavailableError, match="reply is over the limit") as raised:
+        watch.fetch(NEW_PDF)
+    assert raised.value.transient is False
+    assert sizes == [50 * MB + 1]  # one read, never more than a byte over the limit
+
+
+@pytest.mark.parametrize("url", [watch.NHI_LIST, watch.TFDA_LICENCES], ids=["nhi", "tfda"])
+def test_a_list_or_export_over_its_own_limit_without_a_content_length_is_refused(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watch, "MAX_EXPORT_BYTES", 1000)  # instead of building 256 MB
+    requested, sleeps = wire(monkeypatch, {url: http_reply("200 OK", b"x" * 1001)})
+    with pytest.raises(watch.SourceUnavailableError, match="reply is over the limit of 1000 bytes") as raised:
+        watch.fetch(url)
+    assert raised.value.transient is False
+    assert requested == [url] and sleeps == []
+
+
+@pytest.mark.parametrize("with_length", [True, False])
+def test_an_nhi_list_over_50_mb_is_still_read(with_length: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    body = NHI + b"\n" * (51 * MB)
+    headers = {"Content_Length": len(body)} if with_length else {}
+    wire(monkeypatch, {watch.NHI_LIST: http_reply("200 OK", body, **headers)})
+    assert len(watch.fetch(watch.NHI_LIST)) == len(body)
+
+
+def test_a_pdf_of_exactly_the_limit_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(watch, "MAX_PDF_BYTES", 1000)
+    wire(monkeypatch, {NEW_PDF: http_reply("200 OK", b"x" * 1000, Content_Length=1000)})
+    assert watch.fetch(NEW_PDF) == b"x" * 1000
+
+
+def test_a_truncated_reply_is_still_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # read(n), unlike read(), returns what there is; half a list would report the missing chapters as gone. ADR-0062
+    # leaves IncompleteRead to crash the run.
+    requested, sleeps = wire(monkeypatch, {watch.NHI_LIST: http_reply("200 OK", NHI[:100], Content_Length=len(NHI))})
+    with pytest.raises(http.client.IncompleteRead):
+        watch.fetch(watch.NHI_LIST)
+    assert requested == [watch.NHI_LIST] and sleeps == []
+
+
+NEW_VERSION_TITLE = "[G5 監測] 健保給付規定 9.27. 有新版 20261101"
+
+
+@pytest.mark.parametrize("defer", [True, False])
+@pytest.mark.parametrize(
+    ("error", "transient"),
+    [*((e, True) for e in TRANSIENT.values()), *((e, False) for e in PERSISTENT.values())],
+    ids=[*TRANSIENT, *PERSISTENT],
+)
+def test_a_rule_pdf_that_cannot_be_downloaded_is_a_failed_source(
+    error: OSError, transient: bool, defer: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: error})
+    issues = FakeIssues(existing=[])
+    status = watch.run([*CARDS, TFDA_CARD], watch.fetch, issues, defer_source_failure=defer)
+    assert status == (0 if defer or transient else 1)
+    assert issues.created == [NEW_VERSION_TITLE, TFDA_TITLE]  # both sources are still handled
+    out = capsys.readouterr()
+    assert out.err.count(f"source unavailable: {NEW_PDF}: ") == 1
+    summary, *warning = json_lines(out.out)
+    assert summary["failedSources"] == [NEW_PDF]
+    deferred = {"job": "regulatory-watch", "severity": "WARNING", "deferred": True, "failedSources": [NEW_PDF]}
+    if defer:
+        assert warning == [{**deferred, "retryAt": "12:00 Asia/Taipei"}]
+    else:
+        assert warning == ([deferred] if transient else [])
+
+
+@pytest.mark.parametrize("defer", [True, False])
+@pytest.mark.parametrize("case", ["other host", "redirect", "too large"])
+def test_a_rule_pdf_that_fetch_refuses_is_a_failed_source_that_is_not_transient(
+    case: str, defer: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    link = EVIL if case == "other host" else NEW_PDF
+    pdf = {
+        "other host": {},  # never requested
+        "redirect": {NEW_PDF: http_reply("302 Found", Location=EVIL)},
+        "too large": {NEW_PDF: http_reply("200 OK", Content_Length=50 * MB + 1)},
+    }[case]
+    replies = {
+        watch.NHI_LIST: http_reply("200 OK", NEWER.replace(NEW_PDF.encode(), link.encode())),
+        watch.TFDA_LICENCES: http_reply("200 OK", TFDA),
+    }
+    requested, sleeps = wire(monkeypatch, {**replies, **pdf})
+    issues = FakeIssues(existing=[])
+    status = watch.run([*CARDS, TFDA_CARD], watch.fetch, issues, defer_source_failure=defer)
+    assert status == (0 if defer else 1)
+    assert issues.created == [NEW_VERSION_TITLE, TFDA_TITLE]
+    assert requested == [watch.NHI_LIST, *pdf, watch.TFDA_LICENCES] and sleeps == []
+    assert json_lines(capsys.readouterr().out)[0]["failedSources"] == [link]
+
+
+def test_a_transient_pdf_failure_does_not_hide_a_tfda_failure_that_is_not(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: http_error(403), NEW_PDF: http_error(503)})
+    assert watch.run(CARDS, watch.fetch, FakeIssues(existing=[])) == 1
+    assert json_lines(capsys.readouterr().out)[0]["failedSources"] == [NEW_PDF, watch.TFDA_LICENCES]
+
+
+def test_a_pdf_read_for_two_old_versions_is_listed_once(capsys: pytest.CaptureFixture[str]) -> None:
+    cards = [*CARDS, row("Encorafenib + cetuximab", "9.27._20260101.pdf", "衛署菌疫輸字第000877號")]
+    down = watch.SourceUnavailableError("timed out", transient=True)
+    fetch = fetcher({watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: down})
+    assert watch.run(cards, fetch, FakeIssues(existing=[])) == 0
+    assert json_lines(capsys.readouterr().out)[0]["failedSources"] == [NEW_PDF]
+
+
+def test_the_finding_still_says_why_the_pdf_could_not_be_read() -> None:
+    def read(link: str) -> str:
+        raise watch.SourceUnavailableError(f"{link}: HTTP Error 404")
+
+    [finding] = watch.nhi_findings(CARDS, watch.rule_versions(NEWER), read)
+    assert f"無法讀取新版 PDF 擷取條次日期（{NEW_PDF}: HTTP Error 404），請人工對照。" in finding.body
+
+
+def test_a_pdf_that_downloads_but_cannot_be_parsed_is_not_a_failed_source(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    serve(monkeypatch, {watch.NHI_LIST: NEWER, watch.TFDA_LICENCES: TFDA, NEW_PDF: b"<html>not a PDF</html>"})
+    issues = FakeIssues(existing=[])
+    assert watch.run(CARDS, watch.fetch, issues) == 0
+    assert issues.created == [NEW_VERSION_TITLE]
+    [summary] = json_lines(capsys.readouterr().out)
+    assert summary["failedSources"] == []
