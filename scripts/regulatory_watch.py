@@ -39,10 +39,14 @@ are deduplicated. Without the flag (manual runs, and until the 12:00 job is depl
 ADR-0062 (#602) amends that: without the flag, a run whose failed sources all failed transiently (connection closed,
 reset or refused, timeout, DNS failure, HTTP 5xx) logs the same WARNING line without retryAt and exits 0; any other
 failed source (HTTP 4xx, a reply that cannot be read) still exits 1.
+ADR-0063 (#493): only https URLs on info.nhi.gov.tw and data.fda.gov.tw are fetched, redirects included, up to 50 MB for
+a rule PDF and 256 MB for the NHI list or the TFDA export. Anything else is refused at once, without a retry, and is not
+transient. A new version's PDF that cannot be downloaded is a failed source too, besides the note in its issue.
 """
 
 import argparse
 import csv
+import http.client
 import io
 import json
 import os
@@ -52,6 +56,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
@@ -68,6 +73,9 @@ from content_store import REGULATORY_WATCH_LOCK, try_run_lock
 
 NHI_LIST = "https://info.nhi.gov.tw/api/iode0000s01/Dataset?rId=A21030000I-E41001-001"
 TFDA_LICENCES = "https://data.fda.gov.tw/data/opendata/export/37/json"
+ALLOWED_HOSTS = frozenset({"info.nhi.gov.tw", "data.fda.gov.tw"})  # fetch() requests no other, redirects included
+MAX_PDF_BYTES = 50 * 1024 * 1024  # a rule PDF; the container has 1 GiB of memory
+MAX_EXPORT_BYTES = 256 * 1024 * 1024  # the NHI list (about 97 MB) and the TFDA export
 TITLE = "[G5 監測]"
 RULE = re.compile(r"DurgFileName=(?P<chapter>\d+(?:\.\d+)*\.)_(?P<version>\d{8})\.pdf")
 # "衛部藥輸字第029167號、第028291號": later numbers share the first one's prefix.
@@ -92,7 +100,7 @@ type Card = tuple[str, dict[str, Any]]  # (topic key, regulatory row)
 
 class SourceUnavailableError(RuntimeError):
     """`transient`: fetch() gave up on an error that may pass by itself (_transient, ADR-0062). False, the default, for
-    HTTP 4xx and for every reply that was fetched but cannot be read."""
+    HTTP 4xx, a URL, redirect or size fetch() refuses, and every reply that was fetched but cannot be read."""
 
     def __init__(self, message: str, transient: bool = False) -> None:
         super().__init__(message)
@@ -121,19 +129,72 @@ class Issues(Protocol):
 # --- sources -------------------------------------------------------------------------------------------------------
 
 
+def _allowed(url: str, base: str = "") -> bool:
+    """Whether `url` (a Location header may be relative to `base`) is https on ALLOWED_HOSTS, with no user:password@."""
+    try:
+        parts = urllib.parse.urlsplit(urllib.parse.urljoin(base, url))
+    except ValueError:  # not a URL, such as an unclosed [ in the host
+        return False
+    return parts.scheme == "https" and parts.hostname in ALLOWED_HOSTS and "@" not in parts.netloc
+
+
+class _AllowlistRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuses a redirect off the allowlist before it is requested; the error is not an OSError, so fetch() does not
+    retry it."""
+
+    def _check(self, req: urllib.request.Request, target: str) -> None:
+        if not _allowed(target, base=req.full_url):
+            raise SourceUnavailableError(f"{req.full_url}: redirect to {target[:200]!r} is not allowed")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # urllib answers a redirect to file:, data: and the like with an HTTPError, which fetch() would retry, and
+        # never gets to redirect_request.
+        if location := headers.get("location"):
+            self._check(req, location)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._check(req, newurl)  # the URL urllib is about to request
+        fp.close()  # urllib would otherwise read the redirect's own body, with no limit
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+urlopen = urllib.request.build_opener(_AllowlistRedirects).open
+
+
 def fetch(url: str) -> bytes:
+    """The body of an https URL on ALLOWED_HOSTS. The NHI list and the TFDA export may have MAX_EXPORT_BYTES, anything
+    else (the rule PDFs) MAX_PDF_BYTES. A URL or redirect off the allowlist, or a larger body, is not retried."""
+    if not _allowed(url):
+        raise SourceUnavailableError(f"{url}: not an https URL on {' or '.join(sorted(ALLOWED_HOSTS))}")
+    max_bytes = MAX_EXPORT_BYTES if url in (NHI_LIST, TFDA_LICENCES) else MAX_PDF_BYTES
     # NHI closed the connection without a response from 2026-12-10 (RemoteDisconnected); urllib's default
     # "Python-urllib/3.x" agent is a suspected cause. Name ourselves and the formats we read (CSV, JSON/zip, PDF).
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": ACCEPT})
     for attempt in range(ATTEMPTS):
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                return response.read()
+            with urlopen(request, timeout=TIMEOUT) as response:
+                return _read(response, url, max_bytes)
         except OSError as error:
             if attempt == ATTEMPTS - 1:
                 raise SourceUnavailableError(f"{url}: {error}", transient=_transient(error)) from error
             time.sleep(30 * (attempt + 1))
     raise AssertionError("unreachable")
+
+
+def _read(response: http.client.HTTPResponse, url: str, max_bytes: int) -> bytes:
+    declared = response.length  # Content-Length; None when it is missing or not a number, or the body is chunked
+    if declared is not None and declared > max_bytes:
+        raise SourceUnavailableError(f"{url}: Content-Length {declared} is over the limit of {max_bytes} bytes")
+    body = response.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise SourceUnavailableError(f"{url}: reply is over the limit of {max_bytes} bytes")
+    if declared is not None and len(body) < declared:
+        # read() raises this for a truncated body, read(n) does not; half an NHI list would report chapters as gone.
+        raise http.client.IncompleteRead(body, declared - len(body))
+    return body
 
 
 def _transient(error: OSError) -> bool:
@@ -473,7 +534,8 @@ def run(
     """Exit status: 1 when a source could not be fetched, unless a retry later the same day will try again
     (`defer_source_failure`), in which case a deferred warning is logged and the run succeeds. Without the flag, a run
     whose failed sources are all transient (SourceUnavailableError.transient) logs the warning without retryAt and
-    succeeds too (ADR-0062).
+    succeeds too (ADR-0062). A rule PDF that could not be downloaded is a failed source as well, listed by its link; one
+    that was downloaded but cannot be parsed is not (ADR-0063).
 
     No cards, or cards of which none cites an NHI chapter or a TFDA licence, is a configuration or data error (an
     empty database, a changed query or row format), not a source failure: the run fetches nothing and exits 1, with or
@@ -529,8 +591,20 @@ def run(
         apply(chapter, checked, current, affected, text)
         applied.append(f"{chapter}{current[0]}")
 
+    def unavailable(url: str, error: SourceUnavailableError) -> None:
+        nonlocal persistent
+        print(f"source unavailable: {error}", file=sys.stderr)
+        if url not in failed:  # cards on two old versions of a chapter read the same new PDF twice
+            failed.append(url)
+        persistent = persistent or not error.transient
+
     def read(link: str) -> str:
-        return nhi_rules.pdf_text(get(link))
+        try:
+            pdf = get(link)
+        except SourceUnavailableError as error:
+            unavailable(link, error)
+            raise  # nhi_findings notes it in the finding
+        return nhi_rules.pdf_text(pdf)
 
     for url, check in (
         (NHI_LIST, lambda data: nhi_findings(cards, rule_versions(data), read, counted if apply else None)),
@@ -539,9 +613,7 @@ def run(
         try:
             findings += check(get(url))
         except SourceUnavailableError as error:
-            print(f"source unavailable: {error}", file=sys.stderr)
-            failed.append(url)
-            persistent = persistent or not error.transient
+            unavailable(url, error)
     existing = issues.existing_titles()
     new = [finding for finding in findings if finding.title not in existing]
     for finding in new:
