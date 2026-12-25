@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 
 from anthropic import Anthropic
@@ -132,6 +132,7 @@ def publish_or_hold(
     *,
     max_repairs: int = MAX_REPAIR_ATTEMPTS,
     backfill: bool = False,
+    on_settled: Callable[[dict], None] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Publish papers that pass the provenance gate, auto-repairing fixable failures up to max_repairs (ADR-0029).
     backfill marks them as filling a thin specialty, not new (K19).
@@ -141,7 +142,10 @@ def publish_or_hold(
 
     Neither is a paper whose repair API call failed for a transient reason (#578): it is marked "repair_retry", left
     untracked so the next run tries it again, and held once that has happened in MAX_REPAIR_OUTAGES runs. A paper whose
-    classification API call failed that way (#581, "classify_outage") goes the same way, with the same count."""
+    classification API call failed that way (#581, "classify_outage") goes the same way, with the same count.
+
+    on_settled is called with each paper once its "publish_status" is set, after its publish has committed, so the
+    caller can save progress (#574). A paper whose publish raises never gets there."""
     published, held = [], []
     writer_ready = False  # checked once, right before the run's first publish (#579)
     client: Anthropic | None = None
@@ -156,8 +160,8 @@ def publish_or_hold(
             reasons = evaluate_paper_gate(paper, AUTO_PUBLISH_TOPICS).reasons
             if not reasons and not dry_run:
                 if not writer_ready:
-                    # A writer in the wrong mode fails the run here, before anything is published or tracked, instead
-                    # of failing every paper with a PublishError that holds it for good (#579).
+                    # A writer in the wrong mode fails the run here, before anything is published, instead of failing
+                    # every paper with a PublishError that holds it for good (#579).
                     require_writer_ready()
                     writer_ready = True
                 try:
@@ -225,6 +229,8 @@ def publish_or_hold(
             paper["gate_reasons"] = reasons
             paper["publish_status"] = "held"
             held.append(paper)
+        if on_settled is not None:
+            on_settled(paper)
     return published, held
 
 
@@ -264,7 +270,45 @@ def publish_or_hold_commentary(
     return held
 
 
+def _is_settled(paper: dict) -> bool:
+    """Whether this run is done with a paper: its publish or hold is decided, or it scored under the threshold."""
+    if paper.get("publish_status"):
+        return paper["publish_status"] != "repair_retry"
+    if paper.get("ai_parse_failed") or paper.get("classify_outage"):
+        return False  # publish_or_hold decides
+    score = paper.get("ai_score")
+    return score is not None and score < RELEVANCE_THRESHOLD
+
+
+def save_progress(
+    papers: list[dict], today: str, triaged: Sequence[tuple[dict, CommentaryProposal | None]] = ()
+) -> None:
+    """Track what the run has finished with so far, so a re-run after an interruption does not classify it again (#574).
+
+    Papers not settled yet are left out: one waiting for its publish must not be tracked before it, and an outage
+    (#578, #581) is counted by update_tracking at the end of the run only. Never called in a dry run.
+
+    A failed write (a lost run lock included) is only a warning: the papers already published still get their summary,
+    news and notification, and update_tracking writes everything again at the end, failing the run if it cannot."""
+    settled = [p for p in papers if _is_settled(p)]
+    accepted = [(c, proposal) for c, proposal in triaged if proposal is not None]
+    if not settled and not accepted:
+        return
+    try:
+        _write_tracking(settled, accepted, today)
+    except Exception as e:  # the type only: a database error can quote the host and user
+        print(f"  [WARN] Progress not saved, the end of the run tries again ({type(e).__name__})", file=sys.stderr)
+
+
 def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryProposal | None]], today: str) -> None:
+    """The run's last tracking write: every processed candidate, whatever save_progress has saved already (#574)."""
+    _write_tracking(research, triaged, today)
+    print("\n[Pipeline] Updated tracking files.")
+
+
+def _write_tracking(
+    research: list[dict], triaged: Sequence[tuple[dict, CommentaryProposal | None]], today: str
+) -> None:
     """Record every processed candidate so it is not fetched and classified again.
 
     Low-score papers are recorded too (with their score); previously only score ≥4
@@ -310,7 +354,6 @@ def update_tracking(research: list[dict], triaged: list[tuple[dict, CommentaryPr
     set_repair_retries(tracked_dois, retries)  # saved with the tracked papers, in the same write (#578)
     save_tracked_dois(tracked_dois)
     save_tracked_abstracts(tracked_abstracts)
-    print("\n[Pipeline] Updated tracking files.")
 
 
 # Every paper _classified_for_review has left without an issue in this run (#581), as {"flag", "id", "topic"}: the
@@ -364,7 +407,8 @@ def review_requested(pmids: list[str], topic: str, dry_run: bool = False, in_dig
         ]
     opened = create_issues(_classified_for_review(papers, "--review", announce=not in_digest), dry_run=dry_run)
     if not dry_run:
-        update_tracking(papers, [], date.today().isoformat())
+        # A paper whose issue did not open keeps its tracking as it was (#574)
+        update_tracking([p for p in papers if not p.get("issue_failed")], [], date.today().isoformat())
     USAGE.report()
     return opened
 
@@ -394,7 +438,8 @@ def review_dois(dois: list[str], topic: str, dry_run: bool = False) -> int:
         ]
     opened = create_issues(_classified_for_review(papers, "--review-doi"), dry_run=dry_run)
     if not dry_run:
-        update_tracking(papers, [], date.today().isoformat())
+        # A paper whose issue did not open keeps its tracking as it was (#574)
+        update_tracking([p for p in papers if not p.get("issue_failed")], [], date.today().isoformat())
     USAGE.report()
     return opened
 
@@ -520,10 +565,13 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
     held_commentary = publish_or_hold_commentary(triaged, today_str, dry_run)
     if held_commentary:
         print(f"[Commentary] Skipped {len(held_commentary)} unverified commentary item(s) (auto-review mode)")
+    if not dry_run:
+        save_progress([], today_str, triaged)
+    on_paper = None if dry_run else lambda paper: save_progress([paper], today_str)
 
     # Layer 2: AI classification with topic-specific sub-agents
     print()
-    classified = classify_all(research, dry_run=dry_run)
+    classified = classify_all(research, dry_run=dry_run, on_result=on_paper)
     print(f"[Pipeline] Papers passing relevance threshold: {len(classified)}")
     near_miss = [p for p in research if p.get("ai_score") == RELEVANCE_THRESHOLD - 1]
     if near_miss:
@@ -532,7 +580,7 @@ def run_pipeline(topic=None, dry_run=False, daily_mode=False, bootstrap=False, r
     if classified:
         # Layer 3: papers passing the provenance gate (including up to 2 AI self-repair
         # passes) publish automatically; anything still unpublishable is logged and skipped (ADR-0029).
-        published, held = publish_or_hold(classified, today_str, dry_run)
+        published, held = publish_or_hold(classified, today_str, dry_run, on_settled=on_paper)
         earlier = sum(p.get("publish_status") == "published_earlier" for p in classified)
         print(
             f"\n[Pipeline] {len(published)} published, {len(held)} skipped after auto-review,"
@@ -584,18 +632,19 @@ def run_backfill(topic: str, add: int, since_year: int, max_candidates: int, dry
     published: list[dict] = []
     earlier = retry = gave_up = 0
     seen: list[dict] = []
+    on_paper = None if dry_run else lambda paper: save_progress([paper], today_str)
     for start in range(0, len(research), BACKFILL_BATCH):
         if len(published) >= add:
             break
         batch = research[start : start + BACKFILL_BATCH]
         seen += batch
-        classified = classify_all(batch, dry_run=dry_run)
+        classified = classify_all(batch, dry_run=dry_run, on_result=on_paper)
         room = add - len(published)
         # A paper the API could not classify (#581) takes no room; it is counted and retried next run
         unclassified = [p for p in classified if p.get("classify_outage")]
         scored = [p for p in classified if not p.get("classify_outage")]
         ranked = sorted(scored, key=lambda p: -(p.get("ai_score") or 0))[:room] + unclassified
-        done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True)
+        done, held = publish_or_hold(ranked, today_str, dry_run, backfill=True, on_settled=on_paper)
         published += done
         earlier += sum(p.get("publish_status") == "published_earlier" for p in ranked)
         retry += _repair_retry_count(ranked)

@@ -66,3 +66,14 @@ B4 的匯入工具已能把 JSON 轉成資料表列，重跑會收斂到相同�
 - 其他 job 仍用 `event_key`：動作、目標，再加上 GitHub Actions 的 workflow run ID（`GITHUB_RUN_ID`），沒有 run ID 時改用 `local-<uuid>`。
 
 連線字串的 port 是 6543（Supabase transaction pooler）時，Paper Watch 不拿整次執行的 advisory lock，只在 stderr 記一行 `[WARN]`：transaction pooler 每個 statement 可能落在不同的後端連線，session-level lock 掛在那條後端連線上，不在這個 job 身上，拿了也擋不住另一次執行。這時防止重複發布只靠上面固定的 `paper-watch` key。其他 port 的鎖連線會開 TCP keepalive，而且寫 tracking 之前先在這條連線上跑 `select 1`：鎖連線整次執行都閒置，若被 NAT 或 pooler 斷掉，伺服器早已放掉鎖，這時寫 tracking 可能蓋掉另一次執行正在處理的狀態，所以寧可讓 job 失敗重跑。
+
+## 補記：逐篇寫入 tracking（#574）
+
+Paper Watch 原本等整次執行結束才寫 tracking，中途中斷的話，重跑會把整批重新分類。現在每篇論文處理完就寫進同一份 `tracked-dois`，每次寫入前一樣先檢查鎖連線：
+
+- 低於門檻的論文在分類後寫入。達到門檻的論文要等發布的交易 commit，或確定 held 之後才寫入。發布途中出錯而中斷的論文不會被記錄，下次重跑會再試。
+- API 暫時失敗的論文（#578、#581）不逐篇寫入，次數仍只在執行結束時記錄。
+- 逐篇寫入失敗只印 `[WARN]`，讓已發布的論文照常產生摘要、消息與通知。執行結束時仍會完整寫一次，那一次失敗 job 就失敗。
+- dry run 不寫入。
+
+代價是每篇論文多一次整份 tracking 的讀寫。另外，掃描會先分類整批再發布，如果在分類階段中斷，已達門檻但還沒發布的論文仍會重新分類。

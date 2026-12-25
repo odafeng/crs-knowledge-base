@@ -71,7 +71,7 @@ class FakeRun:
             run = self.runs
         return [dict(c, _run=run, _topic=topic) for c in self.pools[topic] if not config.is_tracked(c, dois, pmids)]
 
-    def classify(self, research, dry_run=False):
+    def classify(self, research, dry_run=False, **_):
         for c in research:
             n = c["pmid"][-1]
             # Each run's model picks a new id and file name, as a real re-classification may.
@@ -105,6 +105,14 @@ def fail_once(monkeypatch, name: str, exc: BaseException, when=lambda *a, **k: T
 
 class ServiceUnavailableError(Exception):
     """Stands for a 503 from the database pooler or an upstream API mid-run."""
+
+
+def run_with_failing_tracking_writes(monkeypatch) -> None:
+    """A run in which no tracking write gets through, neither the one after each paper (#574) nor the last one."""
+    with monkeypatch.context() as m:
+        m.setattr(main, "save_tracked_dois", MagicMock(side_effect=ServiceUnavailableError("503 Service Unavailable")))
+        with pytest.raises(ServiceUnavailableError):
+            main.run_pipeline()
 
 
 def db():
@@ -150,9 +158,7 @@ def pipeline_db(tmp_path, monkeypatch):
 
 def test_rerun_after_a_503_between_publish_and_tracking_neither_repeats_nor_holds(pipeline_db, monkeypatch):
     fake = FakeRun(monkeypatch, {None: [candidate(1)]})
-    fail_once(monkeypatch, "update_tracking", ServiceUnavailableError("503 Service Unavailable"))
-    with pytest.raises(ServiceUnavailableError):
-        main.run_pipeline()
+    run_with_failing_tracking_writes(monkeypatch)
     assert len(papers_with("10.9999/test-570-1")) == 1
     assert "10.9999/test-570-1" not in config.load_tracked_dois()
     assert fake.notify.call_count == 1
@@ -185,13 +191,14 @@ def test_rerun_after_a_503_before_the_publish_commits_publishes_it_once(pipeline
         main.run_pipeline()
     assert len(papers_with("10.9999/test-570-1")) == 1
     assert papers_with("10.9999/test-570-2") == []
-    assert config.load_tracked_dois().keys().isdisjoint({"10.9999/test-570-1", "10.9999/test-570-2"})
+    tracked = config.load_tracked_dois()
+    assert "10.9999/test-570-1" in tracked and "10.9999/test-570-2" not in tracked  # saved paper by paper (#574)
 
     main.run_pipeline()
 
     assert len(papers_with("10.9999/test-570-1")) == 1
     assert len(papers_with("10.9999/test-570-2")) == 1
-    assert fake.status("10.9999/test-570-1") == ["auto", "published_earlier"]
+    assert fake.status("10.9999/test-570-1") == ["auto"]  # not classified again
     assert fake.status("10.9999/test-570-2") == ["", "auto"]  # interrupted, then published
     tracked = config.load_tracked_dois()
     assert {"10.9999/test-570-1", "10.9999/test-570-2"} <= tracked.keys()
@@ -200,9 +207,7 @@ def test_rerun_after_a_503_before_the_publish_commits_publishes_it_once(pipeline
 
 def test_a_paper_without_doi_is_not_published_twice_under_a_new_id(pipeline_db, monkeypatch):
     fake = FakeRun(monkeypatch, {None: [candidate(3, doi=False)]})
-    fail_once(monkeypatch, "update_tracking", ServiceUnavailableError("503 Service Unavailable"))
-    with pytest.raises(ServiceUnavailableError):
-        main.run_pipeline()
+    run_with_failing_tracking_writes(monkeypatch)
     main.run_pipeline()
     assert [r[0] for r in papers_with(pmid_paper="3")] == ["test-570-3-r1"]
     assert fake.status("pmid:57000003") == ["auto", "published_earlier"]
@@ -540,7 +545,7 @@ def test_a_lock_connection_lost_mid_run_fails_the_job_before_the_tracking_write(
     fake = FakeRun(monkeypatch, {None: [candidate(1)]})
     real_classify = fake.classify
 
-    def classify_then_lose_the_lock(research, dry_run=False):
+    def classify_then_lose_the_lock(research, dry_run=False, **_):
         [pid] = lock_holders()
         with db() as conn:
             conn.execute("select pg_terminate_backend(%s)", (pid,))

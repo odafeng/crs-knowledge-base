@@ -17,13 +17,13 @@ def _candidates(n: int) -> list[dict]:
 def test_backfill_stops_once_enough_are_published_and_never_announces(monkeypatch) -> None:
     classified_batches: list[int] = []
 
-    def classify(batch, dry_run=False):
+    def classify(batch, dry_run=False, **_):
         classified_batches.append(len(batch))
         for p in batch:
             p["ai_score"] = 4
         return batch
 
-    def publish(papers, today, dry_run, *, backfill=False):
+    def publish(papers, today, dry_run, *, backfill=False, **_):
         assert backfill is True
         for p in papers:
             p["kb_id"] = f"id-{p['pmid']}"
@@ -57,8 +57,8 @@ def test_a_dry_run_backfill_writes_nothing() -> None:
     with (
         patch.object(main, "fetch_backfill", return_value=_candidates(3)),
         patch.object(main, "split_commentary", side_effect=lambda c: (c, [])),
-        patch.object(main, "classify_all", side_effect=lambda b, dry_run=False: b),
-        patch.object(main, "publish_or_hold", side_effect=lambda p, t, d, backfill=False: ([], p)),
+        patch.object(main, "classify_all", side_effect=lambda b, dry_run=False, **_: b),
+        patch.object(main, "publish_or_hold", side_effect=lambda p, t, d, backfill=False, **_: ([], p)),
         patch.object(main, "summarize_new") as summarize,
         patch.object(main, "update_tracking") as tracking,
     ):

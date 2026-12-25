@@ -7,6 +7,7 @@ No more fragile regex-based JSON extraction from free-form text.
 
 import json
 import sys
+from collections.abc import Callable
 
 import anthropic
 from anthropic import Anthropic
@@ -466,7 +467,7 @@ def is_transient_api_error(exc: BaseException) -> bool:
 
 #: 4xx answers about one paper's request, not about the key or configuration: that paper becomes a parse failure and the
 #: run goes on (#584). 401 and 403 are left out on purpose: a bad key or a missing permission fails every paper, so it
-#: still ends the run before anything is tracked.
+#: still ends the run (papers the run had already settled stay tracked, #574).
 PAPER_SPECIFIC_STATUS = frozenset({400, 404, 409, 413, 422})
 
 
@@ -512,12 +513,17 @@ def repair_paper(client: Anthropic, paper: dict, reasons: list[str]) -> bool:
     return False
 
 
-def classify_all(candidates: list[dict], dry_run: bool = False) -> list[dict]:
+def classify_all(
+    candidates: list[dict], dry_run: bool = False, *, on_result: Callable[[dict], None] | None = None
+) -> list[dict]:
     """Classify a list of candidate papers using topic-specific agents.
 
     Returns papers that pass the relevance threshold OR had parse failures
     (parse failures go to review, not silently dropped), OR were left unclassified
     because the API was briefly unavailable (marked "classify_outage", #581).
+
+    on_result is called with each paper right after its classification, so the caller can save progress (#574); never
+    in a dry run or without an API key, when nothing is classified.
     """
     if not candidates:
         print("[Classify] No candidates to classify.")
@@ -558,6 +564,8 @@ def classify_all(candidates: list[dict], dry_run: bool = False) -> list[dict]:
             print("  ⚠ Parse failed — will create review issue")
         else:
             print(f"  Score: {paper['ai_score']}/5")
+        if on_result is not None:
+            on_result(paper)
 
     # Keep papers that: pass threshold, OR had parse failures, OR had no API key
     high_relevance = []
