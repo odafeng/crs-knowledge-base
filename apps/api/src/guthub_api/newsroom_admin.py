@@ -105,6 +105,7 @@ class Run:
     budget_cap: str = "none"  # monthly | daily_candidates | daily_drafts | none
     drafts_today: int = 0
     auto_publish: bool = True
+    no_valid_short_title: int = 0  # stored events left without a short title (#451); no alert reads it
 
 
 @dataclass(frozen=True)
@@ -232,7 +233,8 @@ def render_alert(alert: Alert, to: list[str], origin: str) -> dict[str, Any]:
 def _runs(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> list[Run]:
     rows = cur.execute(
         "select started_at, issues_invalid, issues_with_items, items, items_known, candidates_inserted,"
-        " sources_fetched, sources_with_items, draft_status, published, budget_cap, drafts_today, auto_publish"
+        " sources_fetched, sources_with_items, draft_status, published, budget_cap, drafts_today, auto_publish,"
+        " no_valid_short_title"
         " from app.admin_news_run_summaries where started_at > %s order by started_at, id",
         (now - 2 * WINDOW,),
     ).fetchall()
