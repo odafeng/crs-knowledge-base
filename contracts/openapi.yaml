@@ -633,7 +633,7 @@ paths:
   /admin/stats/weekly:
     get:
       operationId: getWeeklyActivity
-      summary: Counts per week for the last 12 weeks; no reader is listed.
+      summary: Counts per week for the last 12 weeks, and of pending surgeon applications; nobody is listed.
       security:
       - BearerAuth: []
       responses:
@@ -647,7 +647,8 @@ paths:
         '422': {$ref: '#/components/responses/InvalidRequest'}
         '503': {$ref: '#/components/responses/Unavailable'}
       description: 'Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate
-        permission. An active reader commented, liked or reported that week; weeks start on Monday, Asia/Taipei.'
+        permission. An active reader commented, liked or reported that week; an active surgeon is an active reader who
+        is a full colorectal surgeon member now. Weeks start on Monday, Asia/Taipei.'
       x-required-permission: comments:moderate
   /admin/content-requests:
     post:
@@ -2707,7 +2708,7 @@ components:
     WeeklyActivity:
       type: object
       additionalProperties: false
-      required: [timezone, weeks]
+      required: [timezone, weeks, pendingSurgeonApplications, oldestPendingSurgeonApplicationDays]
       properties:
         timezone: {type: string, const: Asia/Taipei}
         weeks:
@@ -2718,13 +2719,28 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [week, activeReaders, newAccounts, comments, likes]
+            required: [week, activeReaders, activeSurgeons, newAccounts, comments, likes]
             properties:
               week: {type: string, format: date, description: The Monday the week starts on.}
               activeReaders: {type: integer, minimum: 0}
+              activeSurgeons:
+                type: integer
+                minimum: 0
+                description: Active readers who are full colorectal surgeon members now (not provisional ones). Later
+                  membership changes also change old weeks.
               newAccounts: {type: integer, minimum: 0}
               comments: {type: integer, minimum: 0}
               likes: {type: integer, minimum: 0, description: Likes given that week and still standing.}
+        pendingSurgeonApplications:
+          type: integer
+          minimum: 0
+          description: Applications waiting for a decision now, as in listSurgeonApplications. Provisional members
+            waiting for their spot-check are not counted.
+        oldestPendingSurgeonApplicationDays:
+          type: [integer, 'null']
+          minimum: 0
+          description: Whole 24-hour days the oldest pending application has waited, rounded down, so 0 before the
+            first full day. Null when nothing is pending.
     DailyPick:
       type: object
       additionalProperties: false

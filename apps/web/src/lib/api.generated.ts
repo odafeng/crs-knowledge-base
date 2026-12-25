@@ -490,8 +490,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Counts per week for the last 12 weeks; no reader is listed.
-         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. An active reader commented, liked or reported that week; weeks start on Monday, Asia/Taipei.
+         * Counts per week for the last 12 weeks, and of pending surgeon applications; nobody is listed.
+         * @description Requires a verified session. Set Cache-Control: private, no-store. Requires the comments:moderate permission. An active reader commented, liked or reported that week; an active surgeon is an active reader who is a full colorectal surgeon member now. Weeks start on Monday, Asia/Taipei.
          */
         get: operations["getWeeklyActivity"];
         put?: never;
@@ -1956,11 +1956,17 @@ export interface components {
                  */
                 week: string;
                 activeReaders: number;
+                /** @description Active readers who are full colorectal surgeon members now (not provisional ones). Later membership changes also change old weeks. */
+                activeSurgeons: number;
                 newAccounts: number;
                 comments: number;
                 /** @description Likes given that week and still standing. */
                 likes: number;
             }[];
+            /** @description Applications waiting for a decision now, as in listSurgeonApplications. Provisional members waiting for their spot-check are not counted. */
+            pendingSurgeonApplications: number;
+            /** @description Whole 24-hour days the oldest pending application has waited, rounded down, so 0 before the first full day. Null when nothing is pending. */
+            oldestPendingSurgeonApplicationDays: number | null;
         };
         DailyPick: {
             /** Format: date */
