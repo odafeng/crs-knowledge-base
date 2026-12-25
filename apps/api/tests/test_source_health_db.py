@@ -209,11 +209,13 @@ def test_the_view_reads_counts_safely_and_exposes_no_text_from_the_run_or_regist
         "source_type",
         "raw_items",
         "dropped",
+        "stale_items",
+        "undated_items",
     ]
-    # #551: neither run has raw or dropped counts, which read as NULL, not 0.
+    # #551: neither run has raw or dropped counts, which read as NULL, not 0. #464: missing skip counts read as 0.
     assert [row[2:] for row in rows] == [
-        ("ok", False, NEWS, True, 4, 2, 1, 1, f"Test {NEWS}", "news", None, None),
-        ("ok", False, TRIALS, False, 0, 0, 0, 0, f"Test {TRIALS}", "trial_registry", None, None),
+        ("ok", False, NEWS, True, 4, 2, 1, 1, f"Test {NEWS}", "news", None, None, 0, 0),
+        ("ok", False, TRIALS, False, 0, 0, 0, 0, f"Test {TRIALS}", "trial_registry", None, None, 0, 0),
     ]
     assert "secret" not in repr(rows) and "example.test" not in repr(rows)
 

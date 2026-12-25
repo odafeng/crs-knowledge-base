@@ -60,6 +60,10 @@ def db() -> Iterator[Conn]:
 
 
 def apply(conn: Conn) -> None:
+    # #464 later appended two columns, which create or replace cannot take away. On a database that has them, drop the
+    # view first (rolled back with the rest); the file then creates it and states its grants.
+    if len(columns(conn)) > len(OLD_COLUMNS + NEW_COLUMNS):
+        conn.execute("drop view app.admin_news_source_runs")
     conn.execute(MIGRATION.read_bytes())
 
 

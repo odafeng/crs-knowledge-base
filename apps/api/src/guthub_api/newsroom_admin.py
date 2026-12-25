@@ -106,6 +106,10 @@ class Run:
     drafts_today: int = 0
     auto_publish: bool = True
     no_valid_short_title: int = 0  # stored events left without a short title (#451); no alert reads it
+    # Inbox items the candidate age rules skipped (ADR-0054, #464); no alert reads them.
+    items_stale: int = 0
+    items_undated: int = 0
+    items_future: int = 0
 
 
 @dataclass(frozen=True)
@@ -234,7 +238,7 @@ def _runs(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> list[Run]:
     rows = cur.execute(
         "select started_at, issues_invalid, issues_with_items, items, items_known, candidates_inserted,"
         " sources_fetched, sources_with_items, draft_status, published, budget_cap, drafts_today, auto_publish,"
-        " no_valid_short_title"
+        " no_valid_short_title, items_stale, items_undated, items_future"
         " from app.admin_news_run_summaries where started_at > %s order by started_at, id",
         (now - 2 * WINDOW,),
     ).fetchall()
