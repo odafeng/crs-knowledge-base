@@ -25,6 +25,8 @@ from html import unescape
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from plain_headline import plain_headline
+
 VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
 MODEL = "voyage-4"
 DIMENSIONS = 1024
@@ -76,7 +78,7 @@ def items(
         text = "\n".join([*(s for s in summary if s), plain(p["detail_html"])])[:MAX_CHARS]
         found.append(Item("paper", p["id"], f"/papers/{p['slug']}/", title, unescape(p["bottom_line"]), text))
     for n in news:
-        title = "".join(n["headline"])
+        title = plain_headline(n["headline"])
         body = [section.get("text", "") for section in n["body"]]
         found.append(Item("news", n["id"], f"/news/{n['id']}/", title, n["dek"], "\n".join([title, n["dek"], *body])))
     for ev in news_events:

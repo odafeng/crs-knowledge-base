@@ -388,7 +388,7 @@ def test_search_uses_pg_trgm_indexes(client: TestClient) -> None:
 
 
 def test_search_news_title_keeps_latin_headline_segments_apart(client: TestClient) -> None:
-    """#547: a hit's title puts one space between Latin segments; a Chinese title is unchanged; matching is not."""
+    """#547, #550: a hit's title and its matching put one space between Latin segments; a Chinese title is unchanged."""
     assert DB_URL
     pid, adage, chinese = "plain-headline-547", "plain-headline-547-adage", "plain-headline-547-zh"
     token = "zqplainheadline"
@@ -420,8 +420,9 @@ def test_search_news_title_keeps_latin_headline_segments_apart(client: TestClien
             assert titles[adage] == "ADAGE：年長者輔助化療加 oxaliplatin grade 3-5 毒性 58.4%"
             assert "oxaliplatin grade 3-5" in titles[adage]
             assert titles[chinese] == "".join(segments[chinese])
-            # Matching still reads search_text, which keeps its plain join: only the displayed title changed.
-            assert adage in {h["id"] for h in all_pages(client, "/search", q="oxaliplatingrade 3-5")}
+            # search_text joins the segments by the same rule (#550): the title as shown matches, the run-together one not.
+            assert adage in {h["id"] for h in all_pages(client, "/search", q="oxaliplatin grade 3-5")}
+            assert adage not in {h["id"] for h in all_pages(client, "/search", q="oxaliplatingrade 3-5")}
         finally:
             conn.execute("delete from app.news where paper_id = %s", (pid,))
             conn.execute("delete from app.papers where id = %s", (pid,))
