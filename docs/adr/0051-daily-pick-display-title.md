@@ -179,6 +179,8 @@ Neither path logs the title or the findings for this count. The backfill's `skip
 ### How the daily check reads it
 The daily check is the comment-digest job. `apps/api/src/guthub_api/newsroom_admin.py` reads `app.admin_news_run_summaries`, and that view (migration `20261208030000_newsroom_run_summary_alerts.sql`) names its columns one by one. The new key is in `app.news_runs.summary`, at `summary -> 'draft' ->> 'no_valid_short_title'`, but the view does not expose it yet and no alert uses it. Exposing it means replacing the view in a migration and adding a field to `Run`. That is left to a follow-up. Until then, the number is in the run's log line and can be read from the summary row directly.
 
+Addendum (2026-12-26, #451): migration `20261226020000_admin_news_run_summaries_no_valid_short_title.sql` appends the count to the view as an integer column, and `Run` now has the field; still no alert uses it.
+
 ### Cost
 At most one more call per item, and only when the first candidate is refused. The retry prompt is the first prompt plus a few short rule names. In the Newsroom both calls go through the charged title caller, so both count toward the run's cost and the monthly budget, and neither counts as a draft. `write_display_title` returns the cost of both. In Paper Watch both are recorded by `USAGE`.
 

@@ -26,12 +26,13 @@ from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 from psycopg import errors
 from psycopg.abc import Params
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from guthub_api.auth import TokenVerifier
 from guthub_api.daily import TAIPEI
 from guthub_api.main import API_PREFIX, create_app
-from guthub_api.newsroom_admin import send_newsroom_alerts
+from guthub_api.newsroom_admin import _runs, evaluate, send_newsroom_alerts
 from guthub_api.settings import Settings
 
 SPEC = yaml.safe_load((Path(__file__).resolve().parents[3] / "contracts/openapi.yaml").read_text())
@@ -139,6 +140,8 @@ def add_run(conn: psycopg.Connection[Any], started: datetime, status: str = "ok"
             "published": numbers.pop("published", 0),
             "budget_cap": numbers.pop("budget_cap", "none"),
             "drafts_today": numbers.pop("drafts_today", 0),
+            # Written only when given: rows from before #450 have no such key.
+            **{key: numbers.pop(key) for key in ("no_valid_short_title",) if key in numbers},
         },
     }
     assert not numbers
@@ -505,6 +508,34 @@ def test_a_dry_run_sends_and_records_nothing(accounts: tuple[uuid.UUID, uuid.UUI
     assert requests == []
     with owner() as conn:
         assert conn.execute("select count(*) from app.newsroom_alert_mail").fetchone() == (0,)
+
+
+def test_runs_read_the_short_title_count_and_no_alert_changes(resend: Any) -> None:
+    """#451: a row without the key (written before #450) reads as 0, and the count raises or alters no alert."""
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+
+    def seed(**count: Any) -> None:
+        with owner() as conn:
+            clean(conn)
+            add_run(conn, now - timedelta(hours=5), sources_with_items=0)
+            add_run(conn, now - timedelta(hours=2), sources_with_items=0, **count)
+
+    def read() -> tuple[list[int], Any, Any]:
+        with psycopg.connect(API_DB_URL) as conn:
+            runs = _runs(conn.cursor(row_factory=dict_row), now)
+        alerts = evaluate(runs, events_published=0, held=0, rejected=0, now=now)
+        result = send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now)
+        return [r.no_valid_short_title for r in runs], alerts, result
+
+    seed()
+    before_counts, before_alerts, before_result = read()
+    seed(no_valid_short_title=7)
+    counts, alerts, result = read()
+    assert before_counts == [0, 0] and counts == [0, 7]
+    assert [a.id for a in alerts] == ["no_source_items", "no_events_published"]
+    assert alerts == before_alerts and result == before_result
+    assert result["status"] == "dry-run" and requests == []
 
 
 # --- the gate time (#552) ---------------------------------------------------------------------------------------------
