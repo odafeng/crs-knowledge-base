@@ -28,6 +28,7 @@ from typing import Any, LiteralString
 from config import ANTHROPIC_API_KEY, CLASSIFY_MODEL, FALLBACK_BETA
 from content_store import DATABASE_ENV
 from paper_summary import entry_text, numbers, spelled
+from plain_headline import plain_headline
 from usage import USAGE
 
 MAX_CHARS = 30  # code points, as the column's char_length check counts them
@@ -535,7 +536,7 @@ def original_title(kind: str, row: dict[str, Any]) -> str:
                 return title
         return f"{row.get('regimen')}（{row.get('journal')} {row.get('year')}）"
     headline = row.get("headline")
-    return "".join(headline) if isinstance(headline, list) else str(headline or "")
+    return plain_headline(headline) if isinstance(headline, list) else str(headline or "")
 
 
 def claude(client: Any) -> Caller:
@@ -585,7 +586,7 @@ def _section_texts(body: Any) -> list[str]:
 def news_text(story: dict[str, Any]) -> tuple[str, str]:
     """(item, sources) for a legacy news story: its headline, dek and sections, and its paper's bottom line."""
     headline = story.get("headline")
-    head = "".join(headline) if isinstance(headline, list) else str(headline or "")
+    head = plain_headline(headline) if isinstance(headline, list) else str(headline or "")
     lines = [f"headline: {head}", f"dek: {story.get('dek') or ''}", *_section_texts(story.get("body"))]
     if story.get("bottomLine"):
         lines.append(f"paper bottomLine: {story['bottomLine']}")

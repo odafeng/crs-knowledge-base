@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pywebpush import WebPushException, webpush
+from scripts.plain_headline import plain_headline
 
 from .store import Store, Subscription
 
@@ -30,7 +31,12 @@ class Outcome:
 def payload(story: dict) -> str:
     """What sw.js receives. `url` is relative to the site root, so it works under any base path."""
     return json.dumps(
-        {"title": "".join(story["headline"]), "body": story["dek"], "url": f"news/{story['id']}/", "tag": story["id"]},
+        {
+            "title": plain_headline(story["headline"]),
+            "body": story["dek"],
+            "url": f"news/{story['id']}/",
+            "tag": story["id"],
+        },
         ensure_ascii=False,
     )
 

@@ -1,5 +1,5 @@
 {
-  "description": "How a news headline (an array of phrase segments) becomes plain text (#547). Null and empty segments are skipped; the rest are joined in order with exactly one U+0020 between two segments only when the text so far ends with an ASCII letter or digit [A-Za-z0-9] and the next segment starts with one. Nothing else changes: no trimming, no collapsing, no other separators. Read by apps/web/src/lib/plain-headline.test.ts, apps/api/tests/test_plain_headline.py and apps/api/tests/test_plain_headline_sql.py; all three implementations must give exactly these results.",
+  "description": "How a news headline (an array of phrase segments) becomes plain text (#547). Null and empty segments are skipped; the rest are joined in order with exactly one U+0020 between two segments only when the text so far ends with an ASCII letter or digit [A-Za-z0-9] and the next segment starts with one. Nothing else changes: no trimming, no collapsing, no other separators. Read by apps/web/src/lib/plain-headline.test.ts, apps/api/tests/test_plain_headline.py, apps/api/tests/test_plain_headline_sql.py, apps/api/tests/test_news_search_text_550_db.py and tests/test_plain_headline.py; every implementation must give exactly these results.",
   "cases": [
     {
       "name": "adage",

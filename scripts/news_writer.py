@@ -28,6 +28,7 @@ from anthropic import Anthropic
 
 from config import ANTHROPIC_API_KEY, CLASSIFY_MODEL, FALLBACK_BETA
 from content_store import DATABASE_ENV, content_session
+from plain_headline import needs_space, plain_headline
 from publish import ROOT, publish_news
 from usage import USAGE
 
@@ -254,20 +255,15 @@ def _clean_text(value: str) -> str:
     return MIDDLE_DOT.sub(".", value.strip())
 
 
-def _ascii_alnum(char: str) -> bool:
-    """One ASCII letter or digit, [A-Za-z0-9]; fullwidth, accented and CJK characters do not count."""
-    return "0" <= char <= "9" or "A" <= char <= "Z" or "a" <= char <= "z"
-
-
 def headline_segments(parts: list[str]) -> list[str]:
     """The headline's phrase segments, cleaned. _clean_text strips each segment, which also drops the space the model
-    puts at a segment's end before a Latin word ("一線 EC + mFOLFOX6 ", "mOS ..."); every plain join ("".join in push,
-    search and display_title) then runs the two together: "後線 EC" + "mOS 9.0 個月" read "ECmOS". So one space is put
-    back at the end of a segment that ends with an ASCII letter or digit when the next one starts with one, the same
-    rule as plain_headline (contracts/plain-headline-cases.json). Empty segments are dropped first."""
+    puts at a segment's end before a Latin word ("一線 EC + mFOLFOX6 ", "mOS ..."); a plain join of the stored segments
+    then runs the two together: "後線 EC" + "mOS 9.0 個月" read "ECmOS". So one space is put back at the end of a
+    segment that ends with an ASCII letter or digit when the next one starts with one, the same rule as plain_headline
+    (contracts/plain-headline-cases.json). Empty segments are dropped first."""
     cleaned = [_clean_text(part) for part in parts if part.strip()]
     return [
-        f"{part} " if i + 1 < len(cleaned) and _ascii_alnum(part[-1]) and _ascii_alnum(cleaned[i + 1][0]) else part
+        f"{part} " if i + 1 < len(cleaned) and needs_space(part, cleaned[i + 1]) else part
         for i, part in enumerate(cleaned)
     ]
 
@@ -409,7 +405,7 @@ def validate_story(story: dict[str, Any]) -> list[str]:
     ):
         errors.append("headline must be 2-4 non-empty strings")
     else:
-        combined = "".join(headline).strip()
+        combined = plain_headline(headline).strip()
         if not (4 <= len(combined) <= 60):
             errors.append("headline combined length must be 4-60 characters")
         texts.extend(headline)

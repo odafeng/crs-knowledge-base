@@ -134,6 +134,25 @@ def test_malformed_story_is_refused(change: dict[str, Any], fragment: str) -> No
     assert any(fragment in e for e in errs), errs
 
 
+@pytest.mark.parametrize(
+    ("headline", "accepted"),
+    [
+        (["甲" * 30, "乙" * 30], True),
+        (["甲" * 30, "乙" * 31], False),
+        # The space the page puts between two Latin segments counts (#550): 59 + 1 is 60, 60 + 1 is 61.
+        (["甲" * 29 + "A", "B" + "乙" * 28], True),
+        (["甲" * 29 + "A", "B" + "乙" * 29], False),
+        # A segment that already carries the space, as headline_segments stores it, is counted once.
+        (["甲" * 29 + "A ", "B" + "乙" * 28], True),
+        (["AB", "C"], True),
+        (["甲乙", "丙"], False),
+    ],
+)
+def test_headline_length_is_the_length_of_the_page_title(headline: list[str], accepted: bool) -> None:
+    errs = news_writer.validate_story(_story(headline=headline))
+    assert errs == ([] if accepted else ["headline combined length must be 4-60 characters"])
+
+
 def test_less_than_sign_in_statistics_is_not_html() -> None:
     story = _story(dek="一線治療 mOS 30.3 個月（P<0.49）。")
     assert news_writer.validate_story(story) == []
