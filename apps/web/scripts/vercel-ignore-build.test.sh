@@ -67,6 +67,28 @@ expect_absent() {
   fi
 }
 
+# check <label> <command> [arg ...]: the command must succeed.
+check() {
+  label=$1
+  shift
+  if "$@"; then
+    pass=$((pass + 1))
+    printf 'ok    %s\n' "$label"
+  else
+    fail=$((fail + 1))
+    printf 'FAIL  %s\n' "$label"
+  fi
+}
+
+# out_has <text>: the output of the last expect contains <text>; prints that output if not.
+out_has() {
+  case "$out" in
+    *"$1"*) return 0 ;;
+  esac
+  printf '%s\n' "$out"
+  return 1
+}
+
 # --- Path rule with a known previous deployment -------------------------------
 r=$(new_repo paths)
 base=$(git -C "$r" rev-parse HEAD)
@@ -147,10 +169,11 @@ expect_absent "$tmp/nl-should-not-exist" "previous SHA newline injection created
 # Docs-only since the base commit, so an accepted value skips (exit 0) and a rejected one builds.
 r=$(new_repo refs)
 refbase=$(git -C "$r" rev-parse HEAD)
-# Make sure the base SHA contains a-f, so its uppercase form differs from the lowercase one.
+# Make sure the first 7 characters of the base SHA contain a-f, so the uppercase form differs from
+# the lowercase one in both the 40-character and the 7-character check.
 n=0
 while :; do
-  case "$refbase" in
+  case "$(printf '%.7s' "$refbase")" in
     *[abcdef]*) break ;;
   esac
   n=$((n + 1))
@@ -160,19 +183,21 @@ done
 commit_file "$r" docs/after.md "docs only"
 upper=$(printf '%s' "$refbase" | tr 'abcdef' 'ABCDEF')
 upper7=$(printf '%.7s' "$upper")
-case "$upper7" in
-  *[ABCDEF]*) ;;
-  *)
-    # First 7 chars are digits only; use the full uppercase SHA for the short-form check too.
-    upper7=$upper
-    ;;
-esac
+check "uppercase short SHA under test is 7 characters" [ "${#upper7}" -eq 7 ]
 expect 0 "$r" "previous SHA, uppercase 40 hex chars, docs-only -> skip" VERCEL_GIT_PREVIOUS_SHA="$upper"
-expect 0 "$r" "previous SHA, uppercase short hex, docs-only -> skip" VERCEL_GIT_PREVIOUS_SHA="$upper7"
+expect 0 "$r" "previous SHA, uppercase 7 hex chars, docs-only -> skip" VERCEL_GIT_PREVIOUS_SHA="$upper7"
 git -C "$r" branch -f main HEAD 2>/dev/null || true
 expect 1 "$r" "previous SHA is ref name 'main' -> build" VERCEL_GIT_PREVIOUS_SHA=main
 expect 1 "$r" "previous SHA is ref expression 'HEAD~1' -> build" VERCEL_GIT_PREVIOUS_SHA='HEAD~1'
 expect 1 "$r" "previous SHA is ref name 'origin/main' -> build" VERCEL_GIT_PREVIOUS_SHA=origin/main
+# Branch names of 7-40 characters pass the length check, so only the character check rejects them.
+# They point at HEAD: if that check were bypassed, git diff would find no change and skip (exit 0).
+for name in release release-next; do
+  git -C "$r" branch -f "$name" HEAD
+  expect 1 "$r" "previous SHA is ref name '$name' (${#name} chars) -> build" \
+    VERCEL_GIT_PREVIOUS_SHA="$name"
+  check "ref name '$name' is rejected by the format check" out_has "invalid format"
+done
 
 # --- #509: regression, tab / CR / glob / full-width / rev expressions -> build ---
 tab=$(printf '\t')
@@ -221,6 +246,13 @@ expect 1 "$r" "previous SHA valid, docs-only, git diff fails (exit 128) -> build
   PATH="$shim:$PATH" VERCEL_GIT_PREVIOUS_SHA="$refbase"
 expect 1 "$r" "previous SHA well-formed but nonexistent -> build" \
   VERCEL_GIT_PREVIOUS_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+
+# --- #509: git diff keeps --end-of-options before the base ----------------------
+# --end-of-options (git >= 2.24) is defence in depth: the format check already rejects anything
+# starting with '-', so no input can show that the flag is missing. Assert it on the source instead.
+# [^#]* keeps a commented-out command or a trailing comment from matching.
+check "git diff passes --end-of-options before \$base" \
+  grep -q '^[^#]*git diff [^#]*--end-of-options "\$base"' "$script"
 
 # --- guthub-prod preview rule and project-id fallback ---------------------------
 r=$(new_repo prod)
