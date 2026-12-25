@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
 import jwt
@@ -23,12 +23,17 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
+from psycopg.rows import DictRow, dict_row
 
 from guthub_api.auth import TokenVerifier
+from guthub_api.db import get_conn
 from guthub_api.main import API_PREFIX, create_app
 from guthub_api.phi_filter import MESSAGE
 from guthub_api.settings import Settings
 from test_phi_filter import CASE, LEAKS
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 SPEC = yaml.safe_load((Path(__file__).resolve().parents[3] / "contracts/openapi.yaml").read_text())
 DB_URL = os.environ.get("GUTHUB_TEST_DATABASE_URL")
@@ -754,6 +759,92 @@ def test_weekly_activity_counts_people_not_actions(client: TestClient, world: Wo
     assert all(str(uid) not in text for uid in (world.author, world.other, world.admin))
     assert "Author" not in text and "example.test" not in text
     sql("delete from app.comment_like_events where account_id = any(%s)", ([world.other, world.admin],))
+
+
+APPLY = (
+    "insert into app.surgeon_applications (account_id, real_name, hospital, certificate_digits, provisional,"
+    " submitted_at) values (%s, '王小明', '某醫學中心', '042', %s, now() - %s * interval '1 hour')"
+)
+
+
+def test_weekly_activity_counts_full_surgeon_members_once(client: TestClient, world: World) -> None:
+    surgeon, provisional, reader = world.author, world.other, world.newbie_with_name()
+    sql("update app.accounts set surgeon_since = now() where id = any(%s)", ([surgeon, provisional],))
+    sql(APPLY, (provisional, True, 1))
+    before = weekly(client, world)
+
+    def surgeons() -> list[int]:
+        weeks = zip(weekly(client, world)["weeks"], before["weeks"], strict=True)
+        return [a["activeSurgeons"] - b["activeSurgeons"] for a, b in weeks]
+
+    [(target,)] = sql(
+        "insert into app.comments (paper_id, author_id, body, anonymous) values (%s, %s, 'x', true) returning id",
+        (world.paper, reader),
+    )
+    assert surgeons() == [0] * 12  # an ordinary reader's comment
+
+    # A comment this week, a like last week and a report the week before: each counts by itself.
+    ago = "now() - %s * interval '1 week'"
+    sql("insert into app.comments (paper_id, author_id, body, anonymous) values (%s, %s, 'x', true)",
+        (world.paper, surgeon))  # fmt: skip
+    sql(f"insert into app.comment_like_events (account_id, created_at) values (%s, {ago})", (surgeon, 1))
+    sql(f"insert into app.comment_reports (comment_id, reporter_id, reason, created_at) values (%s, %s, 'r', {ago})",
+        (target, surgeon, 2))  # fmt: skip
+    assert surgeons() == [0] * 9 + [1, 1, 1]
+    # More actions in the same week are still one person.
+    sql("insert into app.comment_like_events (account_id) values (%s), (%s)", (surgeon, surgeon))
+    assert surgeons()[-1] == 1
+
+    # A provisional member is an active reader but not an active surgeon, until the maintainer confirms.
+    readers = weekly(client, world)["weeks"][-1]["activeReaders"]
+    sql("insert into app.comment_like_events (account_id) values (%s)", (provisional,))
+    after = weekly(client, world)
+    assert after["weeks"][-1]["activeReaders"] == readers + 1
+    assert surgeons()[-1] == 1
+    sql("delete from app.surgeon_applications where account_id = %s", (provisional,))
+    assert surgeons()[-1] == 2
+
+    # Membership is today's: revoking also empties the old weeks.
+    sql("update app.accounts set surgeon_since = null where id = %s", (surgeon,))
+    assert surgeons() == [0] * 11 + [1]
+
+    text = json.dumps(after)
+    assert all(str(uid) not in text for uid in (surgeon, provisional, reader, world.admin))
+
+
+def test_weekly_activity_reports_the_pending_surgeon_applications(client: TestClient, world: World) -> None:
+    def pending() -> tuple[int, int | None]:
+        data = weekly(client, world)
+        text = json.dumps(data, ensure_ascii=False)
+        assert all(detail not in text for detail in ("王小明", "某醫學中心", str(world.author), str(world.other)))
+        return data["pendingSurgeonApplications"], data["oldestPendingSurgeonApplicationDays"]
+
+    reader = world.newbie_with_name()
+    # One transaction, always rolled back: the queue can be emptied without touching what other tests left, and now()
+    # stands still, so the waits are exact.
+    with psycopg.Connection[DictRow].connect(API_DB_URL, row_factory=dict_row) as conn:
+        app = cast("FastAPI", client.app)
+        app.dependency_overrides[get_conn] = lambda: conn
+        try:
+            conn.execute("delete from app.surgeon_applications")
+            assert pending() == (0, None)  # nothing waits: null, not 0
+            # A provisional member waits for a spot-check, not for a decision.
+            conn.execute(APPLY, (world.admin, True, 24 * 30))
+            assert pending() == (0, None)
+            conn.execute(APPLY, (world.author, False, 23.9))
+            assert pending() == (1, 0)
+            conn.execute(APPLY, (world.other, False, 24 * 5))
+            assert pending() == (2, 5)
+            conn.execute(APPLY, (reader, False, 24 * 2 + 23))
+            assert pending() == (3, 5)
+            conn.execute("delete from app.surgeon_applications where account_id = %s", (world.other,))
+            assert pending() == (2, 2)
+            # The same rows as the maintainer's queue.
+            queue = client.get(f"{API_PREFIX}/admin/surgeon-applications", headers=world.headers(world.admin))
+            assert len(queue.json()["applications"]) == 2
+        finally:
+            app.dependency_overrides.clear()
+            conn.rollback()
 
 
 def test_weekly_activity_is_for_the_maintainer_only(client: TestClient, world: World) -> None:

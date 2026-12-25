@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { activityRows, activitySummary } from "./stats";
+import { activityRows, activitySummary, pendingSummary } from "./stats";
 
 const week = (date: string, activeReaders: number) => ({
   week: date,
   activeReaders,
+  activeSurgeons: 0,
   newAccounts: 0,
   comments: 0,
   likes: 0,
@@ -31,5 +32,11 @@ describe("weekly activity for the maintainer", () => {
     expect(
       activitySummary([week("2026-11-09", 5), week("2026-11-16", 3)]),
     ).toBe("本週到目前有 3 位讀者留言、按讚或檢舉；上週 5 位。");
+  });
+
+  it("says how long the oldest pending application has waited", () => {
+    expect(pendingSummary(3, 5)).toBe("待審申請 3 件，最舊一件已等 5 天。");
+    expect(pendingSummary(1, 0)).toBe("待審申請 1 件，最舊一件未滿 1 天。");
+    expect(pendingSummary(0, null)).toBe("目前沒有待審申請。");
   });
 });

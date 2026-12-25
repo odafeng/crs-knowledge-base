@@ -7,7 +7,12 @@ import { useEffect, useState } from "react";
 import { useAccount, type Account } from "@/components/account";
 import { apiFetch, authEnabled } from "@/lib/auth";
 import { errorMessage } from "@/lib/comments";
-import { activityRows, activitySummary, type Week } from "@/lib/stats";
+import {
+  activityRows,
+  activitySummary,
+  pendingSummary,
+  type Activity,
+} from "@/lib/stats";
 
 type SignedIn = Extract<Account, { status: "signed-in" }>;
 
@@ -29,7 +34,7 @@ export function ActivityStats() {
 }
 
 function Weeks({ account }: { account: SignedIn }) {
-  const [weeks, setWeeks] = useState<Week[] | null>(null);
+  const [activity, setActivity] = useState<Activity | null>(null);
   const [failed, setFailed] = useState(false);
   const token = account.token;
 
@@ -41,7 +46,7 @@ function Weeks({ account }: { account: SignedIn }) {
         return response.json();
       })
       .then(
-        (data: { weeks: Week[] }) => live && setWeeks(data.weeks),
+        (data: Activity) => live && setActivity(data),
         () => live && setFailed(true),
       );
     return () => {
@@ -52,10 +57,16 @@ function Weeks({ account }: { account: SignedIn }) {
   }, []);
 
   if (failed) return <p role="alert">{errorMessage(null, "load")}</p>;
-  if (weeks === null) return <p aria-live="polite">載入中…</p>;
+  if (activity === null) return <p aria-live="polite">載入中…</p>;
   return (
     <>
-      <p>{activitySummary(weeks)}</p>
+      <p>{activitySummary(activity.weeks)}</p>
+      <p>
+        {pendingSummary(
+          activity.pendingSurgeonApplications,
+          activity.oldestPendingSurgeonApplicationDays,
+        )}
+      </p>
       <div
         className="table-wrap"
         tabIndex={0}
@@ -68,13 +79,14 @@ function Weeks({ account }: { account: SignedIn }) {
             <tr>
               <th scope="col">週</th>
               <th scope="col">活躍讀者</th>
+              <th scope="col">有動作的認證醫師</th>
               <th scope="col">新帳號</th>
               <th scope="col">留言</th>
               <th scope="col">讚</th>
             </tr>
           </thead>
           <tbody>
-            {activityRows(weeks).map((row) => (
+            {activityRows(activity.weeks).map((row) => (
               <tr
                 key={row.week}
                 aria-current={row.current ? "date" : undefined}
@@ -88,6 +100,7 @@ function Weeks({ account }: { account: SignedIn }) {
                     aria-hidden="true"
                   />
                 </td>
+                <td>{row.activeSurgeons}</td>
                 <td>{row.newAccounts}</td>
                 <td>{row.comments}</td>
                 <td>{row.likes}</td>
