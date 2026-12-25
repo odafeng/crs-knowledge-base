@@ -127,6 +127,8 @@ def resend() -> Iterator[tuple[str, list[dict[str, Any]], list[int]]]:
 def add_run(conn: psycopg.Connection[Any], started: datetime, status: str = "ok", **numbers: Any) -> None:
     intake = {k: numbers.pop(k, 0) for k in ("issues_with_items", "issues_invalid", "items", "items_known")}
     intake["candidates_inserted"] = numbers.pop("candidates_inserted", 0)
+    # Written only when given: rows from before #462 have no such keys.
+    intake |= {k: numbers.pop(k) for k in ("items_stale", "items_undated", "items_future") if k in numbers}
     summary = {
         "job": "newsroom-pipeline",
         "event": "run_summary",
@@ -534,6 +536,34 @@ def test_runs_read_the_short_title_count_and_no_alert_changes(resend: Any) -> No
     counts, alerts, result = read()
     assert before_counts == [0, 0] and counts == [0, 7]
     assert [a.id for a in alerts] == ["no_source_items", "no_events_published"]
+    assert alerts == before_alerts and result == before_result
+    assert result["status"] == "dry-run" and requests == []
+
+
+def test_runs_read_the_inbox_skip_counts_and_no_alert_changes(resend: Any) -> None:
+    """#464: a row without the keys (written before #462) reads as 0, and the counts raise or alter no alert."""
+    base, requests, _ = resend
+    now = datetime.now(UTC)
+
+    def seed(**counts: Any) -> None:
+        with owner() as conn:
+            clean(conn)
+            add_run(conn, now - timedelta(hours=5), sources_with_items=0)
+            add_run(conn, now - timedelta(hours=2), sources_with_items=0, issues_with_items=1, items=9, **counts)
+
+    def read() -> tuple[list[tuple[int, int, int]], Any, Any]:
+        with psycopg.connect(API_DB_URL) as conn:
+            runs = _runs(conn.cursor(row_factory=dict_row), now)
+        alerts = evaluate(runs, events_published=0, held=0, rejected=0, now=now)
+        result = send_newsroom_alerts(API_DB_URL, ORIGIN, None, base, now=now)
+        return [(r.items_stale, r.items_undated, r.items_future) for r in runs], alerts, result
+
+    seed()
+    before_counts, before_alerts, before_result = read()
+    seed(items_stale=4, items_undated=3, items_future=2)
+    counts, alerts, result = read()
+    assert before_counts == [(0, 0, 0), (0, 0, 0)] and counts == [(0, 0, 0), (4, 3, 2)]
+    assert [a.id for a in alerts] == ["inbox_unprocessed", "no_source_items", "no_events_published"]
     assert alerts == before_alerts and result == before_result
     assert result["status"] == "dry-run" and requests == []
 

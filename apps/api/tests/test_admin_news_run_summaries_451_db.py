@@ -29,6 +29,7 @@ MIGRATION = (
     Path(__file__).resolve().parents[3]
     / "supabase/migrations/20261226020000_admin_news_run_summaries_no_valid_short_title.sql"
 )
+MIGRATION_464 = MIGRATION.with_name("20261226030000_admin_news_stale_undated_counts.sql")
 VIEW = "app.admin_news_run_summaries"
 OLD_COLUMNS = [
     ("id", "uuid"),
@@ -102,6 +103,10 @@ def db() -> Iterator[Conn]:
 
 
 def apply(conn: Conn) -> None:
+    # #464 later appended three columns, which create or replace cannot take away. On a database that has them, drop the
+    # view first (rolled back with the rest); the file then creates it and states its grants.
+    if len(columns(conn)) > len(OLD_COLUMNS + NEW_COLUMNS):
+        conn.execute("drop view app.admin_news_run_summaries")
     conn.execute(MIGRATION.read_bytes())
 
 
@@ -224,6 +229,7 @@ def test_guthub_api_can_select_the_new_column(db: Conn) -> None:
 def test_the_admin_read_returns_the_count_as_guthub_api(db: Conn) -> None:
     """newsroom_admin._runs(), the daily check's read: 0 for a row without the key, the count for one with it."""
     apply(db)
+    db.execute(MIGRATION_464.read_bytes())  # _runs() also reads the columns #464 appended
     add_run(db, SUMMARY)
     add_run(db, with_draft(no_valid_short_title=3))
     db.execute("set local role guthub_api")
