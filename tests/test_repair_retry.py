@@ -386,7 +386,7 @@ def test_offline_the_backfill_summary_counts_retries_and_papers_held_after_outag
     monkeypatch.setattr(main, "Anthropic", lambda **_: RepairApi([timeout_error(), status_error(529)]))
     monkeypatch.setattr(main, "fetch_backfill", lambda *a_, **k: [a, b])
     monkeypatch.setattr(main, "split_commentary", lambda c: (c, []))
-    monkeypatch.setattr(main, "classify_all", lambda batch, dry_run=False: batch)
+    monkeypatch.setattr(main, "classify_all", lambda batch, dry_run=False, **_: batch)
     monkeypatch.setattr(main, "check_run_lock", lambda: None)
     assert main.run_backfill("mCRC-MSI-H", 5, 2020, 10) == 0
     out = capsys.readouterr().out
@@ -500,7 +500,7 @@ class FakeRun:
         self.runs += 1
         return [dict(c, _run=self.runs) for c in self.pool if not config.is_tracked(c, dois, pmids)]
 
-    def classify(self, research, dry_run=False):
+    def classify(self, research, dry_run=False, **_):
         for c in research:
             n = c["pmid"][-1]
             paper = _paper(id=f"test-578-{n}-r{c['_run']}", relations=[], n=51)
@@ -600,18 +600,10 @@ def test_t1_a_retried_paper_whose_tracking_write_fails_is_not_announced_twice(pi
     fake = FakeRun(monkeypatch, [candidate(1)], [timeout_error(), repaired, repaired])
     main.run_pipeline()
 
-    real = main.update_tracking
-    failed = {"done": False}
-
-    def fail_once(*args):
-        if not failed["done"]:
-            failed["done"] = True
-            raise RuntimeError("503 Service Unavailable")
-        real(*args)
-
-    monkeypatch.setattr(main, "update_tracking", fail_once)
-    with pytest.raises(RuntimeError):
-        main.run_pipeline()
+    with monkeypatch.context() as m:  # every tracking write of this run fails, the per-paper one (#574) included
+        m.setattr(main, "save_tracked_dois", MagicMock(side_effect=RuntimeError("503 Service Unavailable")))
+        with pytest.raises(RuntimeError):
+            main.run_pipeline()
     assert papers_with(doi) == [("test-578-1",)]
     assert repair_retries(stored()) == {doi: 1}  # the failed write changed nothing
 

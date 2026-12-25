@@ -142,7 +142,9 @@ def format_issue_body(paper: dict) -> str:
 
 
 def create_issues(papers: list[dict], dry_run: bool = False) -> int:
-    """Create GitHub Issues for classified papers. Returns how many were created."""
+    """Create GitHub Issues for classified papers. Returns how many were created.
+
+    A paper whose issue could not be opened is marked "issue_failed", so the caller does not track it (#574)."""
     if not papers:
         print("[Issues] No papers to create issues for.")
         return 0
@@ -199,6 +201,7 @@ def create_issues(papers: list[dict], dry_run: bool = False) -> int:
             created += 1
         else:
             print(f"  [ERROR] Failed to create issue for: {title_short}", file=sys.stderr)
+            paper["issue_failed"] = True
 
     print(f"\n[Issues] Created {created}/{len(papers)} issues.")
     return created

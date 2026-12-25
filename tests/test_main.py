@@ -311,7 +311,7 @@ def test_pipeline_opens_no_issues_for_score_three_or_unpublishable_papers():
         {"pmid": "3", "title": "unpublishable score 4", "topic": "generic-CRS", "abstract": ""},
     ]
 
-    def classify(papers, dry_run=False):
+    def classify(papers, dry_run=False, **_):
         scores = (3, 2, 4)
         for p, score in zip(papers, scores, strict=True):
             p.update(ai_score=score, ai_parse_failed=False, ai_suggested_js={}, ai_evidence=[])
@@ -323,6 +323,7 @@ def test_pipeline_opens_no_issues_for_score_three_or_unpublishable_papers():
         patch("main.classify_all", side_effect=classify),
         patch("main.create_issues") as issues,
         patch("main.notify_papers") as notify,
+        patch("main.save_progress"),
         patch("main.update_tracking") as tracking,
         patch("main.USAGE"),
     ):

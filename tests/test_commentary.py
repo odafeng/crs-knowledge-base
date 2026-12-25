@@ -302,7 +302,7 @@ class TestPipelineRouting:
         assert PAPERS_JSON.read_text() == before
 
     def test_low_score_research_is_tracked(self, sample_candidate):
-        def classify(research, dry_run=False):
+        def classify(research, dry_run=False, **_):
             research[0]["ai_score"] = 2
             research[0]["ai_parse_failed"] = False
             return []

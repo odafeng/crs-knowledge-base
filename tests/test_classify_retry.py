@@ -561,7 +561,7 @@ def scan(monkeypatch):
     monkeypatch.setattr(main, "update_tracking", MagicMock())
     monkeypatch.setattr(main, "USAGE", MagicMock())
     monkeypatch.setattr(main, "notify_papers", MagicMock())
-    monkeypatch.setattr(main, "publish_or_hold", lambda classified, today, dry_run: ([], list(classified)))
+    monkeypatch.setattr(main, "publish_or_hold", lambda classified, today, dry_run, **_: ([], list(classified)))
     monkeypatch.setattr(main, "check_run_lock", lambda: None)
 
 
@@ -583,7 +583,7 @@ def reparsed(out: str) -> list[tuple]:
 @pytest.mark.parametrize("skipped", [SKIPPED, []], ids=["skips", "none"])
 def test_the_run_summary_lists_the_digest_skips_right_after_its_counts(skipped, monkeypatch, scan, capsys):
     monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [paper(1)])
-    monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False: list(research))
+    monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False, **_: list(research))
     main.run_pipeline(dry_run=True, review_outages=skipped)
     out = capsys.readouterr().out
     lines = out.splitlines()
@@ -601,7 +601,7 @@ def test_the_run_summary_lists_the_digest_skips_right_after_its_counts(skipped, 
 @pytest.mark.parametrize("skipped", [SKIPPED[:2], []], ids=["skips", "none"])
 def test_a_run_without_the_summary_still_lists_the_digest_skips(ending, skipped, monkeypatch, scan, capsys):
     monkeypatch.setattr(main, "fetch_pubmed", lambda **_: [] if ending == "no candidates" else [paper(1)])
-    monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False: [])
+    monkeypatch.setattr(main, "classify_all", lambda research, dry_run=False, **_: [])
     monkeypatch.setattr(main, "is_conference_season", lambda: (ending != "out of conference season", "ASCO"))
     main.run_pipeline(dry_run=True, daily_mode=True, review_outages=skipped)
     out = capsys.readouterr().out
@@ -660,8 +660,8 @@ class FakeRun:
         dois, pmids = config.tracked_ids(config.load_tracked_dois())
         return [dict(c) for c in self.pool if not config.is_tracked(c, dois, pmids)]
 
-    def classify(self, research, dry_run=False):
-        result = classify_all(research, dry_run=dry_run)
+    def classify(self, research, dry_run=False, on_result=None):
+        result = classify_all(research, dry_run=dry_run, on_result=on_result)
         self.runs.append(result)
         return result
 
