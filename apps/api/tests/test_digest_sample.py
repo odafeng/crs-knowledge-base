@@ -1,4 +1,4 @@
-"""The comment digest's test mail (G8 #119), against a mock Resend; no database, no real email."""
+"""The comment digest's test mail (G8 #119) and a day with nothing to send; no database, no real email."""
 
 import json
 import threading
@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -65,3 +66,22 @@ def test_the_sample_needs_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GUTHUB_DATABASE_URL", "postgresql://unused")
     monkeypatch.delenv("GUTHUB_RESEND_API_KEY", raising=False)
     assert maintenance.main(["comment-digest", "--sample-to", TO]) == 1
+
+
+def test_a_day_without_comments_or_feedback_sends_nothing_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Exit 0 is what keeps the 26-hour liveness alert quiet on such a day (#482).
+    monkeypatch.setenv("GUTHUB_DATABASE_URL", "postgresql://unused")
+    monkeypatch.setenv("GUTHUB_RESEND_API_KEY", "re_test")
+    connect, urlopen = MagicMock(), MagicMock()
+    cursor = connect.return_value.__enter__.return_value.cursor.return_value
+    cursor.execute.return_value.fetchall.return_value = []
+    monkeypatch.setattr("psycopg.connect", connect)
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    for other in ("send_newsroom_alerts", "send_reviewer_alerts", "send_source_health_alerts"):
+        monkeypatch.setattr(maintenance, other, lambda *a: {"status": "nothing"})
+    assert maintenance.main(["comment-digest", "--date", "2026-12-07"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["sent"] == 0 and result["feedback"] == {"status": "nothing", "messages": 0}
+    urlopen.assert_not_called()

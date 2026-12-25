@@ -276,6 +276,15 @@ done
 
 2026-11-21 起 staging 與 prod 的兩條告警都掛上維護者的 email 管道（prod 在這天才第一次建立 uptime check 與告警）。沒帶 `--email` 也沒給管道時，事件只會出現在 Cloud Console 的 Monitoring → Incidents。換維護者時，用新信箱再跑一次 `--email`，再到 Monitoring → Alerting → Edit notification channels 移除舊的。預算告警會寄給帳單管理員，不需要另外設定。
 
+`comment-digest` 另有一條「超過 26 小時沒有成功執行」的告警（#482）。沒有新意見時不寄摘要信，所以光看信箱分不出是沒有意見還是 job 沒跑。定義在 `tools/comment-digest-alert.json`，合併後對每個有部署這個 job 的專案套用一次，重跑不會重複建立：
+
+```sh
+python3 tools/setup_comment_digest_alert.py --project $P --use-existing-channels --dry-run  # 只印出內容
+python3 tools/setup_comment_digest_alert.py --project $P --use-existing-channels && python3 tools/setup_comment_digest_alert.py --project $P --verify
+```
+
+查詢是 `absent(sum(increase(…[26h])) > 0)`：26 小時內沒有任何序列，或加總為 0，都會告警；有一次成功就不會，那天有沒有意見或 feedback 都一樣。沒部署 `comment-digest` 的專案（`COMMENT_DIGEST_ENABLED` 不是 `true`）不要套用，否則會一直告警。手動用 `--dry-run` 或 `--sample-to` 執行這個 job 也算一次成功，會讓告警最多晚 26 小時。
+
 2026-11-17 在 staging 驗證：用不存在的子指令讓 `purge-deleted-authors` 執行失敗一次，幾分鐘後 `run.googleapis.com/job/completed_execution_count`（`result=failed`）記到 1，這正是 job 告警的條件。2026-11-21 掛上 email 管道後，用同樣方式（`--args=-m,guthub_api.maintenance,no-such-command`）再讓它失敗一次，測試通知是否寄達。
 
 同一天也在 staging 實際打開與關閉暫停開關：暫停時寫入回 503 加 `retry-after: 600`，CORS 標頭照常並公開 `Retry-After`，讀取維持 200；恢復後寫入回到正常的 401（未登入）。
