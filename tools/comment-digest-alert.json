@@ -1,0 +1,19 @@
+{
+  "displayName": "GutHub comment-digest has not succeeded in 26 hours",
+  "combiner": "OR",
+  "enabled": true,
+  "conditions": [
+    {
+      "displayName": "no successful comment-digest execution in the past 26 hours",
+      "conditionPrometheusQueryLanguage": {
+        "query": "absent(sum(increase(run_googleapis_com:job_completed_execution_count{job_name=\"comment-digest\",result=\"succeeded\"}[26h])) > 0)",
+        "duration": "0s",
+        "evaluationInterval": "300s"
+      }
+    }
+  ],
+  "documentation": {
+    "mimeType": "text/markdown",
+    "content": "Cloud Run job `comment-digest`（每天 07:30，台北時間）在過去 26 小時內沒有任何一次成功執行。可能是排程沒觸發、執行失敗，或 job 不見了。\n\n沒有新意見或 feedback 的日子本來就不寄摘要信，但 job 仍算執行成功，不會觸發這個警示。\n\n**怎麼查**\n\n1. 執行紀錄：`gcloud run jobs executions list --job comment-digest --region asia-northeast1 --project <專案 ID>`\n2. 有執行但失敗，看日誌：`gcloud logging read 'resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"comment-digest\"' --freshness 2d --limit 50 --project <專案 ID>`\n3. 完全沒有執行，看排程：`gcloud scheduler jobs describe comment-digest-0730 --location asia-northeast1 --project <專案 ID>`\n\n**恢復**\n\n排除原因後手動跑一次：`gcloud run jobs execute comment-digest --region asia-northeast1 --project <專案 ID>`。這會真的寄出前一天的摘要；同一位讀者同一天不會收到第二封。執行成功後警示會自行解除。"
+  }
+}
