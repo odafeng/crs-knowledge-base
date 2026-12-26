@@ -140,6 +140,11 @@ def db() -> Iterator[Conn]:
 
 
 def apply(conn: Conn) -> None:
+    # #618 later appended future_items to app.admin_news_source_runs, which create or replace cannot take away. On a
+    # database that has it, drop that view first (rolled back with the rest); the file then creates it and states its
+    # grants.
+    if len(columns(conn, SOURCE_RUNS)) > len(OLD_COLUMNS[SOURCE_RUNS] + NEW_COLUMNS[SOURCE_RUNS]):
+        conn.execute("drop view app.admin_news_source_runs")
     conn.execute(MIGRATION.read_bytes())
 
 

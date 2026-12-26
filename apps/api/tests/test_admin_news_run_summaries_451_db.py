@@ -229,6 +229,9 @@ def test_guthub_api_can_select_the_new_column(db: Conn) -> None:
 def test_the_admin_read_returns_the_count_as_guthub_api(db: Conn) -> None:
     """newsroom_admin._runs(), the daily check's read: 0 for a row without the key, the count for one with it."""
     apply(db)
+    # #618 later appended future_items to app.admin_news_source_runs, which the #464 file's create or replace cannot
+    # take away. Drop that view first (rolled back with the rest); the #464 file creates it again with its grants.
+    db.execute("drop view if exists app.admin_news_source_runs")
     db.execute(MIGRATION_464.read_bytes())  # _runs() also reads the columns #464 appended
     add_run(db, SUMMARY)
     add_run(db, with_draft(no_valid_short_title=3))

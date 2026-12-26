@@ -35,6 +35,30 @@ stored in app.newsroom_alert_mail (alert id source_health) before it is sent, an
 with the same per-day Idempotency-Key. Only today's stored mail is retried: tomorrow's evaluation supersedes it. A mail
 carries source ids, Taipei dates and numbers only; a failed send is logged by HTTP status or exception type only, and
 nothing here raises into the caller.
+
+A third check, date_blocked (#618), flags a direct source, or the inbox, whose whole batch the candidate date rules
+(stale, undated, future; ADR-0052, ADR-0054) blocked in its last DATE_BLOCK_STREAK listings in a row, so a source whose
+timestamps broke or a feed that silently stopped updating is not silent. The date thresholds themselves are not changed.
+
+- Direct source, one listing (a summary run that lists the source): fetched, at least one item skipped by a date rule
+  (stale_items + undated_items + future_items > 0), and no item got past the date rules (new_items + baseline_items +
+  known_items = 0). future counts: a date too far ahead is a date rule like the other two, and it is the one a broken
+  clock or a feed stamping "tomorrow" produces. Not blocked: a failed fetch (fetched = 0, the liveness check's
+  business), an empty response, a response whose items the content filters all dropped (parsed 0, no date count), a
+  batch where any item passed the date rules even if it was baseline or already known, and a row written before the
+  skip counts existed (they read as 0).
+- Inbox, one listing (every summary run): the run's intake kept no item past the date rules (items = 0, the count of
+  items after the date rules and merging) and at least one inbox item was skipped by a date rule (items_stale +
+  items_undated + items_future > 0). A run with no new inbox batch, an empty batch, or a batch whose items all passed
+  (even if already known) has no skip count and is not blocked. A failed run whose intake never finished reads as 0
+  everywhere and is not blocked.
+- Consecutive: only listings count, as for liveness. A run that does not list the source (collection off, direct setup
+  failed, a run that failed before collecting) neither extends nor breaks the streak. Any listing that is not blocked
+  breaks it, a failed fetch included. The check holds when the trailing streak of blocked listings is at least
+  DATE_BLOCK_STREAK. Direct sources are checked only if the latest run that listed any source polled them, like the
+  other checks; the inbox is checked on every evaluation.
+- The finding goes in the same once-a-day source_health mail, with the same stored payload and retry, as a line with
+  the source id (or "inbox"), the streak length, its first run's Taipei time and the latest listing's skip counts.
 """
 
 import html
@@ -87,6 +111,8 @@ FILTERED_INFO_SOURCES = frozenset({"onclive", "targetedonc", "prnewswire-health"
 # The drop reasons (newsroom.sources.DROP_REASONS) that are the parser's content filters. `invalid` (no title, no https
 # link, no body) is not one: items arriving broken is a fault, so it never turns a finding into info.
 CONTENT_RULES = frozenset({"not_crc", "not_research", "no_abstract"})
+DATE_BLOCK_STREAK = 2  # #618: listings in a row whose whole batch the date rules blocked
+INBOX = "inbox"  # the line label of the inbox (ChatGPT News Radar), which is not a direct source
 
 
 @dataclass(frozen=True)
@@ -102,6 +128,24 @@ class SourceRun:
     parsed: int = 0
     raw: int | None = None
     dropped: dict[str, int] | None = None
+    # #464/#618: items the date rules skipped. 0 where the row has no such count (rows from before #463).
+    stale_items: int = 0
+    undated_items: int = 0
+    future_items: int = 0
+    baseline_items: int = 0
+    known_items: int = 0
+
+
+@dataclass(frozen=True)
+class InboxRun:
+    """The inbox's intake counts of one summary run (#618). items counts the items that got past the date rules."""
+
+    run_id: str
+    started_at: datetime
+    items: int = 0
+    items_stale: int = 0
+    items_undated: int = 0
+    items_future: int = 0
 
 
 @dataclass(frozen=True)
@@ -117,13 +161,17 @@ class Source:
 @dataclass(frozen=True)
 class Finding:
     source_id: str
-    kind: str  # "stale" | "failing" | "filtered" (info: a stale finding whose last listings were all filtered)
+    # "stale" | "failing" | "filtered" (info: a stale finding whose last listings were all filtered)
+    # | "date_blocked" (#618)
+    kind: str
     since: datetime  # stale: the latest run with new data, or first_seen_at; failing: the streak's first failed run
     days: int = 0  # stale: Taipei days since `since`
     expected_days: int = 0
     never_new: bool = False
     failures: int = 0  # failing: runs in the streak
     new: bool = True  # the same check did not hold a day earlier
+    blocked: int = 0  # date_blocked: listings in the trailing streak
+    skipped: tuple[int, int, int] = (0, 0, 0)  # date_blocked: the latest listing's stale, undated and future counts
 
 
 def expected_days(source_id: str, source_type: str | None) -> int:
@@ -187,6 +235,58 @@ def _failing(source_id: str, own: list[SourceRun], at: datetime) -> Finding | No
     return Finding(source_id, "failing", streak[-1].started_at, failures=len(streak))
 
 
+def source_date_blocked(run: SourceRun) -> bool:
+    """The listing fetched the source, a date rule skipped at least one of its items, and no item got past the date
+    rules (none became new, baseline or known) (#618)."""
+    skipped = run.stale_items + run.undated_items + run.future_items
+    advanced = run.new_items + run.baseline_items + run.known_items
+    return run.fetched and skipped > 0 and advanced == 0
+
+
+def inbox_date_blocked(run: InboxRun) -> bool:
+    """The run's inbox intake kept no item past the date rules and a date rule skipped at least one (#618)."""
+    return run.items == 0 and run.items_stale + run.items_undated + run.items_future > 0
+
+
+def _trailing(flags: list[bool]) -> int:
+    n = 0
+    for flag in reversed(flags):
+        if not flag:
+            break
+        n += 1
+    return n
+
+
+def _date_blocked_source(source_id: str, own: list[SourceRun], at: datetime) -> Finding | None:
+    listed = [r for r in own if r.started_at <= at]
+    streak = _trailing([source_date_blocked(r) for r in listed])
+    if streak < DATE_BLOCK_STREAK:
+        return None
+    last = listed[-1]
+    return Finding(
+        source_id,
+        "date_blocked",
+        listed[-streak].started_at,
+        blocked=streak,
+        skipped=(last.stale_items, last.undated_items, last.future_items),
+    )
+
+
+def _date_blocked_inbox(inbox: list[InboxRun], at: datetime) -> Finding | None:
+    listed = sorted((r for r in inbox if r.started_at <= at), key=lambda r: (r.started_at, r.run_id))
+    streak = _trailing([inbox_date_blocked(r) for r in listed])
+    if streak < DATE_BLOCK_STREAK:
+        return None
+    last = listed[-1]
+    return Finding(
+        INBOX,
+        "date_blocked",
+        listed[-streak].started_at,
+        blocked=streak,
+        skipped=(last.items_stale, last.items_undated, last.items_future),
+    )
+
+
 def polled(runs: list[SourceRun], now: datetime) -> set[str]:
     """The sources the latest run up to `now` that listed any source polled: the ones evaluated."""
     listed = [r for r in runs if r.started_at <= now]
@@ -196,9 +296,12 @@ def polled(runs: list[SourceRun], now: datetime) -> set[str]:
     return {r.source_id for r in listed if r.run_id == latest}
 
 
-def evaluate(sources: list[Source], runs: list[SourceRun], now: datetime) -> list[Finding]:
-    """The checks that hold at `now`, by source id, freshness before liveness. `runs` are the loaded window's entries
-    in any order; `sources` carry the history before it. Only the sources in polled() are evaluated."""
+def evaluate(
+    sources: list[Source], runs: list[SourceRun], now: datetime, inbox: list[InboxRun] | None = None
+) -> list[Finding]:
+    """The checks that hold at `now`, by source id, freshness before liveness, then date_blocked (#618). `runs` are the
+    loaded window's entries in any order; `sources` carry the history before it. Only the sources in polled() are
+    evaluated. `inbox` holds the summary runs' inbox counts; the inbox is checked after the sources."""
     evaluated = polled(runs, now)
     runs = sorted(runs, key=lambda r: (r.started_at, r.run_id))
     day_before = now - timedelta(days=1)
@@ -210,11 +313,16 @@ def evaluate(sources: list[Source], runs: list[SourceRun], now: datetime) -> lis
         checks = (
             (_freshness(source, own, now), _freshness(source, own, day_before)),
             (_failing(source.id, own, now), _failing(source.id, own, day_before)),
+            (_date_blocked_source(source.id, own, now), _date_blocked_source(source.id, own, day_before)),
         )
         for finding, before in checks:
             if finding is not None:
                 # A stale alert that was only info a day earlier was not mailed then, so it is new.
                 findings.append(replace(finding, new=before is None or before.kind != finding.kind))
+    if inbox:
+        finding = _date_blocked_inbox(inbox, now)
+        if finding is not None:
+            findings.append(replace(finding, new=_date_blocked_inbox(inbox, day_before) is None))
     return findings
 
 
@@ -226,6 +334,12 @@ def line(finding: Finding) -> str:
     mark = "【新】" if finding.new else "【續】"
     if finding.kind == "failing":
         return f"{mark}{finding.source_id}: 連續 {finding.failures} 次抓取失敗，自 {_at(finding.since)} 起"
+    if finding.kind == "date_blocked":
+        stale, undated, future = finding.skipped
+        return (
+            f"{mark}{finding.source_id}: 連續 {finding.blocked} 次整批被日期規則擋下，自 {_at(finding.since)} 起"
+            f"（最近一次 stale {stale}、undated {undated}、future {future}）"
+        )
     since = _taipei_date(finding.since).isoformat()
     span = f"（{finding.days} 天，預期 {finding.expected_days} 天內）"
     if finding.never_new:
@@ -256,7 +370,7 @@ def render(findings: list[Finding], evaluated: int, now: datetime, to: list[str]
     }
 
 
-def _load(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> tuple[list[Source], list[SourceRun]]:
+def _load(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> tuple[list[Source], list[SourceRun], list[InboxRun]]:
     start = now - LOOKBACK
     sources = [
         Source(r["source_id"], r["source_type"], r["first_seen_at"], r["last_new_before"])
@@ -277,14 +391,28 @@ def _load(cur: psycopg.Cursor[dict[str, Any]], now: datetime) -> tuple[list[Sour
             r["parsed_items"],
             r["raw_items"],
             r["dropped"],
+            r["stale_items"],
+            r["undated_items"],
+            r["future_items"],
+            r["baseline_items"],
+            r["known_items"],
         )
         for r in cur.execute(
-            "select run_id, source_id, started_at, fetched, new_items, parsed_items, raw_items, dropped"
+            "select run_id, source_id, started_at, fetched, new_items, parsed_items, raw_items, dropped,"
+            " baseline_items, known_items, stale_items, undated_items, future_items"
             " from app.admin_news_source_runs where started_at > %s and started_at <= %s",
             (start, now),
         ).fetchall()
     ]
-    return sources, runs
+    inbox = [
+        InboxRun(str(r["id"]), r["started_at"], r["items"], r["items_stale"], r["items_undated"], r["items_future"])
+        for r in cur.execute(
+            "select id, started_at, items, items_stale, items_undated, items_future"
+            " from app.admin_news_run_summaries where started_at > %s and started_at <= %s",
+            (start, now),
+        ).fetchall()
+    ]
+    return sources, runs, inbox
 
 
 def send_source_health_alerts(
@@ -305,8 +433,8 @@ def send_source_health_alerts(
                 return {"status": "not-running"}
             if latest["status"] == "disabled":
                 return {"status": "disabled"}
-            sources, runs = _load(cur, now)
-            evaluated = evaluate(sources, runs, now)
+            sources, runs, inbox = _load(cur, now)
+            evaluated = evaluate(sources, runs, now, inbox)
             # Info findings are only logged: never mailed, stored or counted as flagged (#551).
             for f in evaluated:
                 if f.kind == "filtered":
