@@ -1371,6 +1371,13 @@ def test_display_width_counts_each_character_as_written() -> None:
     assert width("❤️") == 1 and width("❤") == 0.5  # U+2764 U+FE0F, an emoji presentation sequence, is 1 in all
     assert width("肝❤️轉") == 3
     assert width("™") == 1 and width("㈱") == 2  # the NFKC expansion when it is wider: TM, (株)
+    # Keycap sequences ([0-9#*] + optional U+FE0F + U+20E3) and Regional Indicator flag pairs count as one glyph (1).
+    assert width("1\ufe0f\u20e3") == 1 and width("1\u20e3") == 1
+    assert width("#\ufe0f\u20e3") == 1 and width("*\ufe0f\u20e3") == 1
+    assert width("肝1\ufe0f\u20e3轉") == 3
+    assert width("🇯🇵") == 1 and width("🇯🇵🇹🇼") == 2 and width("肝🇯🇵轉") == 3
+    assert width("🇯🇵\ufe0f") == 1
+    assert width("🇯") == 0.5 and width("🇯🇵🇯") == 1.5
 
 
 def test_a_title_narrow_only_after_nfkc_is_refused() -> None:

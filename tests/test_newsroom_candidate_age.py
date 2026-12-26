@@ -116,6 +116,16 @@ def test_an_allowed_html_source_keeps_its_undated_items(source_id: str) -> None:
     conn, out = _run([_ev(None, source_id=source_id, url=f"https://example.org/{source_id}/guideline")])
     assert conn.statuses() == ["new"]
     assert out["sources"][source_id]["undated"] == 0
+    assert out["sources"][source_id]["undated_allowed"] == 1
+    summary = pipeline.run_summary({"direct": out}, "ok")
+    assert summary["sources"][source_id]["undated_allowed"] == 1
+
+
+@pytest.mark.parametrize("source_id", sorted(UNDATED_ALLOWED_SOURCES))
+def test_an_allowed_html_source_dated_item_does_not_increment_undated_allowed(source_id: str) -> None:
+    conn, out = _run([_ev(_days_ago(1), source_id=source_id, url=f"https://example.org/{source_id}/fresh")])
+    assert conn.statuses() == ["new"]
+    assert out["sources"][source_id]["undated_allowed"] == 0
 
 
 @pytest.mark.parametrize("source_id", sorted(UNDATED_ALLOWED_SOURCES))
@@ -236,7 +246,8 @@ def test_baseline_and_fresh_on_first_poll_still_apply_to_recent_items() -> None:
         "https://www.onclive.com/view/older": "rejected",
     }
     assert out["sources"]["onclive"] == {
-        "ok": True, "items": 3, "raw": 3, "new": 1, "baseline": 1, "known": 0, "stale": 1, "undated": 0, "future": 0,
+        "ok": True, "items": 3, "raw": 3, "new": 1, "baseline": 1, "known": 0,
+        "stale": 1, "undated": 0, "undated_allowed": 0, "future": 0,
     }  # fmt: skip
 
 
@@ -250,7 +261,8 @@ def test_the_run_summary_reports_stale_and_undated_per_source() -> None:
     )
     summary = pipeline.run_summary({"direct": direct}, "ok")
     assert summary["sources"]["onclive"] == {
-        "fetched": 1, "raw": 3, "parsed": 3, "new": 1, "baseline": 0, "known": 0, "stale": 1, "undated": 1, "future": 0,
+        "fetched": 1, "raw": 3, "parsed": 3, "new": 1, "baseline": 0, "known": 0,
+        "stale": 1, "undated": 1, "undated_allowed": 0, "future": 0,
     }  # fmt: skip
 
 
@@ -260,12 +272,13 @@ def test_the_run_summary_reports_stale_and_undated_per_source() -> None:
 @pytest.mark.parametrize(
     ("published", "kept"),
     [
+        (_days_ago(-1), True),
         (_days_ago(-CANDIDATE_MAX_FUTURE_DAYS), True),
         (_days_ago(-CANDIDATE_MAX_FUTURE_DAYS - 1), False),
         ("2099-01-01", False),
         ("9999-12-31", False),
     ],
-    ids=["2-days-ahead", "3-days-ahead", "2099", "9999"],
+    ids=["1-day-ahead", "2-days-ahead", "3-days-ahead", "2099", "9999"],
 )
 def test_an_item_dated_more_than_two_days_ahead_is_skipped_as_future(published: str, kept: bool) -> None:
     conn, out = _run([_ev(published)])

@@ -198,13 +198,17 @@ def drop_old_candidates(
     The log line names only the source and the age, never a title or URL."""
     kept: list[CandidateEvent] = []
     skipped: dict[str, dict[str, int]] = {}
+    counter_keys = (*SKIP_REASONS, "undated_allowed")
     for ev in events:
         reason = skip_reason(ev, now, allow_effective_date_exception=True)
         if reason is None:
             kept.append(ev)
+            if ev.source_id in UNDATED_ALLOWED_SOURCES and candidate_age_days(ev, now) is None:
+                counts = skipped.setdefault(ev.source_id, dict.fromkeys(counter_keys, 0))
+                counts["undated_allowed"] += 1
             continue
         log_skip(ev.source_id, reason, ev, now)
-        counts = skipped.setdefault(ev.source_id, dict.fromkeys(SKIP_REASONS, 0))
+        counts = skipped.setdefault(ev.source_id, dict.fromkeys(counter_keys, 0))
         counts[reason] += 1
     return kept, skipped
 
@@ -217,7 +221,7 @@ def _source_stats(
     items each filter dropped, by reason (#551), only for a parser that counts them."""
     stats: dict[str, Any] = {
         "ok": ok, "items": items, "raw": max(raw, items),
-        "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "future": 0,
+        "new": 0, "baseline": 0, "known": 0, "stale": 0, "undated": 0, "undated_allowed": 0, "future": 0,
     }  # fmt: skip
     if dropped is not None:
         stats["dropped"] = dict(dropped)
@@ -877,6 +881,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "known": _count(s.get("known")),
             "stale": _count(s.get("stale")),
             "undated": _count(s.get("undated")),
+            "undated_allowed": _count(s.get("undated_allowed")),
             "future": _count(s.get("future")),
             **_dropped(s.get("dropped")),
         }
