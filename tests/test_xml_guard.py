@@ -270,7 +270,11 @@ BOM_COMMENT_RSS = b"\xef\xbb\xbf" + _rss("<!-- generated, see <!DOCTYPE rss> not
 @pytest.mark.parametrize("parser", ["fda", "news"])
 def test_ordinary_feeds_still_parse(parser: str, body: bytes) -> None:
     host = NEWSROOM_HOST[parser]
-    [event] = NEWSROOM_PARSERS[parser](body.replace(b"www.onclive.com", host.encode()))
+    if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+        payload = body.decode("utf-16").replace("www.onclive.com", host).encode("utf-16")
+    else:
+        payload = body.replace(b"www.onclive.com", host.encode())
+    [event] = NEWSROOM_PARSERS[parser](payload)
     assert event.title.endswith(CRC_TITLE)
 
 

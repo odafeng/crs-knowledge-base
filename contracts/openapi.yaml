@@ -2759,6 +2759,10 @@ components:
               conclusion: {type: string, description: An entry's existing bottom line.}
               url:
                 type: string
+                # Uses lookahead; if ever reused in pydantic, set ConfigDict(regex_engine='python-re')
+                # because the default Rust regex engine does not support look-around (#440 / #443).
+                # Dot-segments (/./ and /../) are accepted by this pattern; browsers normalize them on the
+                # same origin (not an open redirect), so no fix is needed.
                 pattern: '^(?!.*//)(?!.*\n)/[A-Za-z0-9._~/-]*$'
                 description: Path on the site; the web client's SITE_PATH check (apps/web/src/lib/safe-href.ts) uses the same pattern.
               date: {type: string, format: date}

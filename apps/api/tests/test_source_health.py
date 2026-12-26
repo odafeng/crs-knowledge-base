@@ -376,7 +376,7 @@ def test_the_mail_lists_one_line_per_flagged_check_with_ids_dates_and_numbers_on
             "evaluated_at: 2026-12-09 07:30 (Asia/Taipei)",
             "sources_evaluated: 10",
             "sources_flagged: 2",
-            "rule: 超過預期天數沒有新資料，或連續 3 次以上抓取失敗。【新】昨天同一時間還沒有這項警示",
+            "rule: 超過預期天數沒有新資料，或連續 3 次以上抓取失敗、或連續 2 次整批被日期規則擋下。【新】昨天同一時間還沒有這項警示",
             "",
             "【續】cancernetwork: 仍無新資料，自 2026-12-01 起（8 天，預期 3 天內）",
             "【新】fda-oncology: 連續 4 次抓取失敗，自 2026-12-07 12:30 起",
