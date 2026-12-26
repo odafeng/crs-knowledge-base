@@ -7,7 +7,9 @@
   font-weight: 600;
 }
 .form textarea,
-.form input[type="email"] {
+.form input[type="email"],
+.form input[type="text"],
+.form select {
   width: 100%;
   padding: var(--space-2) var(--space-3);
   background: var(--surface);
@@ -22,7 +24,8 @@
   resize: vertical;
 }
 .form textarea:user-invalid,
-.form input[type="email"]:user-invalid {
+.form input[type="email"]:user-invalid,
+.form input[type="text"]:user-invalid {
   border-color: var(--bad);
   background: var(--bad-bg);
 }
@@ -64,6 +67,50 @@
 }
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
   margin-block-start: var(--space-3);
+}
+.section {
+  margin-block-start: var(--space-8);
+  padding-block-start: var(--space-6);
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: var(--space-4);
+}
+.sectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.sectionHead h2 {
+  margin: 0;
+}
+.fieldRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-3);
+}
+.field {
+  display: grid;
+  gap: var(--space-1);
+}
+.hint {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.linkedFeedback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  font-size: var(--text-sm);
 }
