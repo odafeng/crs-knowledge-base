@@ -337,7 +337,7 @@ def test_a_not_modified_answer_is_fetched_with_raw_0(sid: str) -> None:
 
 # --- collect_direct and the run summary -------------------------------------------------------------------------------
 
-OLD_SOURCE_KEYS = {"fetched", "parsed", "new", "baseline", "known", "stale", "undated", "future"}
+OLD_SOURCE_KEYS = {"fetched", "parsed", "new", "baseline", "known", "stale", "undated", "undated_allowed", "future"}
 
 
 @pytest.fixture
@@ -362,7 +362,8 @@ def test_raw_travels_from_the_collector_through_collect_direct_into_the_run_summ
     summary = pipeline.run_summary({"direct": direct}, "partial")
     assert summary["sources"]["onclive"] == {
         "fetched": 1, "raw": 20, "parsed": 1, "new": 1, "baseline": 0, "known": 0, "stale": 0, "undated": 0,
-        "future": 0, "dropped": {"invalid": 0, "not_crc": 19, "not_research": 0, "no_abstract": 0},
+        "undated_allowed": 0, "future": 0,
+        "dropped": {"invalid": 0, "not_crc": 19, "not_research": 0, "no_abstract": 0},
     }  # fmt: skip
     assert summary["sources"]["clinicaltrials-gov"]["raw"] == 5
     assert summary["sources"]["clinicaltrials-gov"]["parsed"] == 2

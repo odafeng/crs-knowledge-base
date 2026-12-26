@@ -344,17 +344,45 @@ def _east_asian(c: str) -> float:
     return 1 if unicodedata.east_asian_width(c) in ("W", "F") else 0.5
 
 
+_KEYCAP_BASE = frozenset("0123456789#*")
+
+
+def _is_regional_indicator(c: str) -> bool:
+    return "\U0001f1e6" <= c <= "\U0001f1ff"
+
+
 def width(text: str) -> float:
     """Display width on the page, as the length limit counts it, per original character without hidden and blank
     characters: _east_asian() of the character, or of its NFKC expansion if that is wider ("™" is "TM", 1; "㈱" is
-    "(株)", 2). A full-width colon or letter is 1. An emoji presentation sequence, a character followed by U+FE0F,
-    is 1 in all: "❤" alone is 0.5, "❤️" is 1."""
+    "(株)", 2). A full-width colon or letter is 1. An emoji presentation sequence (character + U+FE0F), a keycap
+    sequence ([0-9#*] + optional U+FE0F + U+20E3, e.g. "1️⃣"), and a flag pair of Regional Indicator Symbols (e.g.
+    "🇯🇵") each count as one emoji glyph of width 1."""
     total = 0.0
-    for i, c in enumerate(text):
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
         if unicodedata.category(c) in _HIDDEN or c in _HIDDEN_CHARS or c in _BLANK:
+            i += 1
+            continue
+        if c in _KEYCAP_BASE:
+            if text.startswith("\ufe0f\u20e3", i + 1):
+                total += 1
+                i += 3
+                continue
+            if text.startswith("\u20e3", i + 1):
+                total += 1
+                i += 2
+                continue
+        if _is_regional_indicator(c) and i + 1 < n and _is_regional_indicator(text[i + 1]):
+            total += 1
+            i += 2
+            if i < n and text[i] == "\ufe0f":
+                i += 1
             continue
         wide = max(_east_asian(c), sum(_east_asian(x) for x in unicodedata.normalize("NFKC", c)))
-        total += max(wide, 1) if wide and text.startswith("️", i + 1) else wide
+        total += max(wide, 1) if wide and text.startswith("\ufe0f", i + 1) else wide
+        i += 1
     return total
 
 
