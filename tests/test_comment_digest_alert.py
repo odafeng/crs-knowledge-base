@@ -126,6 +126,22 @@ def test_dry_run_only_reads_the_existing_email_channels(
     assert api.calls == ["GET"]
 
 
+def test_disabled_email_channels_are_skipped(api: FakeMonitoring, capsys: pytest.CaptureFixture[str]) -> None:
+    disabled = f"{CHANNELS}/disabled"
+    api.channels = [
+        {"name": OLD, "type": "email", "enabled": True},
+        {"name": NEW, "type": "email"},
+        {"name": disabled, "type": "email", "enabled": False},
+        {"name": f"{CHANNELS}/hook", "type": "webhook_tokenauth", "enabled": True},
+    ]
+    assert run("--dry-run", "--use-existing-channels") == 0
+    assert json.loads(capsys.readouterr().out)["notificationChannels"] == [OLD, NEW]
+
+    api.channels = [{"name": disabled, "type": "email", "enabled": False}]
+    assert run("--dry-run", "--use-existing-channels") == 1
+    assert "no email notification channel" in capsys.readouterr().err
+
+
 def test_the_region_changes_the_documentation_only(capsys: pytest.CaptureFixture[str]) -> None:
     assert run("--dry-run") == 0
     default = json.loads(capsys.readouterr().out)

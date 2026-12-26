@@ -37,7 +37,11 @@ def render(region: str, channels: list[str]) -> dict:
 def email_channels(project: str) -> list[str]:
     url = f"{setup_monitoring.API}/projects/{project}/notificationChannels?pageSize=500"
     channels = setup_monitoring.call("GET", url).get("notificationChannels", [])
-    return [channel["name"] for channel in channels if channel["type"] == "email"]
+    return [
+        channel["name"]
+        for channel in channels
+        if channel.get("type") == "email" and channel.get("enabled") is not False
+    ]
 
 
 def differences(policy: dict, wanted: dict) -> list[str]:
