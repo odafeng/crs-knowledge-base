@@ -173,6 +173,7 @@ describe("createThrottle", () => {
       advance(Math.floor(Math.random() * 120_000));
     }
     for (const d of ["img-src", "script-src", "form-action"]) shouldRecord(d);
-    expect(shouldRecord.size()).toBeLessThanOrEqual(16);
+    // 14 allowlisted directives + "other" = 15 keys max (#459 / #443).
+    expect(shouldRecord.size()).toBeLessThanOrEqual(15);
   });
 });

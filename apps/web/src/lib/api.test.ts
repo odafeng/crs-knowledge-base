@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, getPaper, type Paper } from "./api";
 
+const BASE_URL = "https://api.example.test/api/v1";
+
 const paper: Paper = {
   id: "beacon-2019",
   slug: "beacon-2019",
@@ -23,24 +25,34 @@ describe("content API client", () => {
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValue(Response.json(paper));
-    await expect(getPaper(paper.id, { fetcher })).resolves.toEqual(paper);
-    expect(fetcher).toHaveBeenCalledWith("/api/v1/papers/beacon-2019", {
+    await expect(
+      getPaper(paper.id, { baseUrl: BASE_URL, fetcher }),
+    ).resolves.toEqual(paper);
+    expect(fetcher).toHaveBeenCalledWith(`${BASE_URL}/papers/beacon-2019`, {
       cache: "no-store",
       headers: { accept: "application/json" },
     });
   });
 
-  it("encodes IDs and supports an explicitly configured API origin", async () => {
+  it("encodes IDs and strips a trailing slash on baseUrl", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValue(Response.json(paper));
     await getPaper("id/with?query", {
       fetcher,
-      baseUrl: "https://api.example.test/api/v1/",
+      baseUrl: `${BASE_URL}/`,
     });
     expect(fetcher.mock.calls[0][0]).toBe(
-      "https://api.example.test/api/v1/papers/id%2Fwith%3Fquery",
+      `${BASE_URL}/papers/id%2Fwith%3Fquery`,
     );
+  });
+
+  it("rejects an empty or whitespace baseUrl without calling fetch (#443)", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    await expect(
+      getPaper(paper.id, { baseUrl: "   ", fetcher }),
+    ).rejects.toThrow("getPaper requires a non-empty baseUrl");
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("preserves a structured API failure for the UI", async () => {
@@ -56,7 +68,9 @@ describe("content API client", () => {
         { status: 404 },
       ),
     );
-    await expect(getPaper("missing", { fetcher })).rejects.toMatchObject({
+    await expect(
+      getPaper("missing", { baseUrl: BASE_URL, fetcher }),
+    ).rejects.toMatchObject({
       name: "ApiError",
       status: 404,
       code: "not_found",
@@ -70,7 +84,7 @@ describe("content API client", () => {
       .mockResolvedValue(
         new Response("<h1>proxy unavailable</h1>", { status: 503 }),
       );
-    const failure = getPaper("id", { fetcher });
+    const failure = getPaper("id", { baseUrl: BASE_URL, fetcher });
     await expect(failure).rejects.toBeInstanceOf(ApiError);
     await expect(failure).rejects.toMatchObject({
       status: 503,
@@ -81,6 +95,8 @@ describe("content API client", () => {
   it("lets the caller recover from a network failure", async () => {
     const failure = new TypeError("network unavailable");
     const fetcher = vi.fn<typeof fetch>().mockRejectedValue(failure);
-    await expect(getPaper("id", { fetcher })).rejects.toBe(failure);
+    await expect(getPaper("id", { baseUrl: BASE_URL, fetcher })).rejects.toBe(
+      failure,
+    );
   });
 });
