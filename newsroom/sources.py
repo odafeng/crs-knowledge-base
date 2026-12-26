@@ -33,7 +33,7 @@ import urllib.parse
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from html import escape, unescape
 from typing import Any
@@ -547,27 +547,51 @@ def _strip_html(raw: str) -> str:
     return re.sub(r"\s+", " ", unescape(_TAG_RE.sub(" ", raw))).strip()
 
 
+_MIN_PARSED_YEAR = 1990
+_RFC822_YEAR_RE = re.compile(
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{1,4})\b",
+    re.IGNORECASE,
+)
+
+
+def _valid_calendar_date(value: str) -> str | None:
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.isoformat() if parsed.year >= _MIN_PARSED_YEAR else None
+
+
 def _parse_iso_date(raw: str | None, source_id: str | None = None) -> str | None:
     """Return the YYYY-MM-DD calendar date written in ``raw``, or None.
 
     RFC 822 dates (RSS pubDate, e.g. ``Mon, 19 Oct 2026 12:19:38 EDT``) keep the day in their own offset: no
     conversion to UTC, Asia/Taipei or the machine's zone (#455). A naive parse (unknown zone, ``-0000``) is not
-    trusted. When ``source_id`` is given, an unparseable date is logged with only the id and the string's length.
+    trusted. Years before ``_MIN_PARSED_YEAR`` (including ``0000``, which ``parsedate_to_datetime`` otherwise maps to
+    2000) and non-4-digit RFC 822 years are rejected (#457 / #443). When ``source_id`` is given, an unparseable date is
+    logged with only the id and the string's length.
     """
     if not raw or not raw.strip():
         return None
-    m = re.search(r"(\d{4}-\d{2}-\d{2})", raw)
+    text = raw.strip()
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", text)
     if m:
-        return m.group(1)
-    try:
-        parsed = parsedate_to_datetime(raw.strip())
-        if parsed.tzinfo is not None:
-            return parsed.date().isoformat()
-    except (TypeError, ValueError):
-        pass
+        valid = _valid_calendar_date(m.group(1))
+        if valid is not None:
+            return valid
+    year_m = _RFC822_YEAR_RE.search(text)
+    if year_m and len(year_m.group(1)) == 4 and int(year_m.group(1)) >= _MIN_PARSED_YEAR:
+        try:
+            parsed = parsedate_to_datetime(text)
+            if parsed.tzinfo is not None and parsed.year >= _MIN_PARSED_YEAR:
+                return parsed.date().isoformat()
+        except (TypeError, ValueError, IndexError, OverflowError):
+            pass
     for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%Y/%m/%d"):
         try:
-            return datetime.strptime(raw.strip(), fmt).date().isoformat()
+            parsed_date = datetime.strptime(text, fmt).date()
+            if parsed_date.year >= _MIN_PARSED_YEAR:
+                return parsed_date.isoformat()
         except ValueError:
             continue
     if source_id is not None:
@@ -623,22 +647,23 @@ _FDA_HOST = "www.fda.gov"
 def _https_fda_link(link: str) -> str | None:
     """Return an https link for an FDA feed item, or None to drop the item.
 
-    Both FDA feeds list every item as http://www.fda.gov/... (#452), so plain http is upgraded, but only for exactly
-    that host with no userinfo and the default port. Any other http link is dropped; https links pass unchanged.
+    Both FDA feeds list every item as http://www.fda.gov/... (#452), so plain http is upgraded, and https links are
+    normalized, only for ``www.fda.gov`` with no userinfo and the scheme's default port (80 for http, 443 for https;
+    #454 / #443). Any other scheme, host, port, or link with userinfo is dropped.
     """
-    if link.startswith("https://"):
-        return link
     try:
         parts = urllib.parse.urlsplit(link)
         port = parts.port
     except ValueError:
         return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    allowed_ports = (None, 80) if parts.scheme == "http" else (None, 443)
     if (
-        parts.scheme != "http"
-        or parts.hostname != _FDA_HOST
+        parts.hostname != _FDA_HOST
         or parts.username is not None
         or parts.password is not None
-        or port not in (None, 80)
+        or port not in allowed_ports
     ):
         return None
     return urllib.parse.urlunsplit(("https", _FDA_HOST, parts.path, parts.query, ""))
@@ -706,8 +731,12 @@ def parse_clinicaltrials_v2(
         title = str(ident.get("briefTitle") or ident.get("officialTitle") or "").strip()
         overall_status = str(status_mod.get("overallStatus") or "").strip().upper()
         has_results = bool(study.get("hasResults"))
-        last_update = _parse_iso_date((status_mod.get("lastUpdatePostDateStruct") or {}).get("date"))
-        results_posted = _parse_iso_date((status_mod.get("resultsFirstPostDateStruct") or {}).get("date"))
+        last_update = _parse_iso_date(
+            (status_mod.get("lastUpdatePostDateStruct") or {}).get("date"), source_id="clinicaltrials-gov"
+        )
+        results_posted = _parse_iso_date(
+            (status_mod.get("resultsFirstPostDateStruct") or {}).get("date"), source_id="clinicaltrials-gov"
+        )
 
         if not nct_id or not title:
             continue
@@ -880,7 +909,8 @@ def parse_society_rss_or_html(
             pub = _parse_iso_date(
                 item.findtext("pubDate")
                 or item.findtext("{http://www.w3.org/2005/Atom}updated")
-                or item.findtext("{http://www.w3.org/2005/Atom}published")
+                or item.findtext("{http://www.w3.org/2005/Atom}published"),
+                source_id=source_id,
             )
             if not title or not link:
                 continue
@@ -982,7 +1012,7 @@ def parse_tscrs_news(
         if not _TSCRS_RELEVANT_RE.search(title):
             continue
         canon = canonicalize_url(urllib.parse.urljoin(base_url, path))
-        date = _parse_iso_date(str(item.get("public_date") or item.get("date") or ""))
+        date = _parse_iso_date(str(item.get("public_date") or item.get("date") or ""), source_id="tw-crs-society")
         ev_type = "guideline" if re.search(r"指引|共識|guideline|consensus", title, re.IGNORECASE) else "society"
         events.append(
             CandidateEvent(
@@ -1084,7 +1114,9 @@ def parse_oncology_news_feed(
             # only the reason differs. One with a colorectal title and no description is still kept.
             _drop(tally, "not_crc" if summary else "invalid")
             continue
-        pub = _parse_iso_date(item.findtext("pubDate") or item.findtext("{http://purl.org/dc/elements/1.1/}date"))
+        pub = _parse_iso_date(
+            item.findtext("pubDate") or item.findtext("{http://purl.org/dc/elements/1.1/}date"), source_id=source_id
+        )
         canon = canonicalize_url(link)
         ev_type = _news_event_type(title)
         doi, nct = _extract_identifiers(f"{title} {summary}")
@@ -1190,7 +1222,7 @@ def parse_crossref_works(
         if not abstract and not _RESEARCH_TITLE_RE.search(title):
             _drop(tally, "no_abstract")
             continue
-        created = _parse_iso_date(str((work.get("created") or {}).get("date-time") or ""))
+        created = _parse_iso_date(str((work.get("created") or {}).get("date-time") or ""), source_id=source_id)
         canon = f"https://doi.org/{doi}"
         ev_type = "trial" if re.search(r"\b(trial|phase|randomi[sz]ed)\b", title, re.IGNORECASE) else "clinical"
         events.append(

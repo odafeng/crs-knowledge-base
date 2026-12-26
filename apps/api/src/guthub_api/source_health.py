@@ -356,7 +356,7 @@ def render(findings: list[Finding], evaluated: int, now: datetime, to: list[str]
         f"evaluated_at: {_at(now)} (Asia/Taipei)",
         f"sources_evaluated: {evaluated}",
         f"sources_flagged: {flagged}",
-        f"rule: 超過預期天數沒有新資料，或連續 {FAILURE_STREAK} 次以上抓取失敗。【新】昨天同一時間還沒有這項警示",
+        f"rule: 超過預期天數沒有新資料，或連續 {FAILURE_STREAK} 次以上抓取失敗、或連續 {DATE_BLOCK_STREAK} 次整批被日期規則擋下。【新】昨天同一時間還沒有這項警示",
         "",
         *(line(f) for f in findings),
     ]

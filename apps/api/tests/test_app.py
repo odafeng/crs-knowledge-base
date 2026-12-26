@@ -243,6 +243,8 @@ def test_daily_pick_url_accepts_the_site_paths_daily_builds(url: str) -> None:
         "https://evil.example/",
         " /news/x/",
         "/news/x/\n",
+        "/a\nb",
+        "\n/news/x/",
         "",
     ],
 )

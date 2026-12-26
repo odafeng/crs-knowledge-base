@@ -22,9 +22,12 @@ from newsroom.sources import (
     deduplicate_events,
     make_dedup_key,
     parse_clinicaltrials_v2,
+    parse_crossref_works,
     parse_fda_oncology_feed,
+    parse_oncology_news_feed,
     parse_regulatory_watch_findings,
     parse_society_rss_or_html,
+    parse_tscrs_news,
     safe_fetch,
     validate_safe_url,
 )
@@ -210,6 +213,9 @@ def _crc_fda_item(link: str) -> bytes:
         ("http://www.fda.gov:80/x", "https://www.fda.gov/x"),  # upgraded: default port dropped
         ("http://www.fda.gov/x?b=2&a=1", "https://www.fda.gov/x?b=2&a=1"),  # upgraded, query kept
         ("http://www.fda.gov.evil.com/x", None),  # dropped: hostname is www.fda.gov.evil.com
+        ("http://fda.gov.evil.com/x", None),  # dropped: hostname is fda.gov.evil.com
+        ("http://evilfda.gov/x", None),  # dropped: suffix match is not www.fda.gov
+        ("http://www.fda.gov@evil.com/x", None),  # dropped: userinfo + host is evil.com
         ("http://fda.gov@evil.com/x", None),  # dropped: hostname is evil.com, and it has userinfo
         ("http://www.fda.gov:8080/x", None),  # dropped: non-default port
         ("http://www.fda.gov:abc/x", None),  # dropped: unparseable port
@@ -217,10 +223,20 @@ def _crc_fda_item(link: str) -> bytes:
         ("http://user:pw@www.fda.gov/x", None),  # dropped: userinfo with password
         ("http://example.com/x", None),  # dropped: other host
         ("http://fda.gov/x", None),  # dropped: bare fda.gov is not www.fda.gov
-        ("ftp://www.fda.gov/x", None),  # dropped: not http
+        ("ftp://www.fda.gov/x", None),  # dropped: not http/https
+        ("javascript:alert(1)", None),  # dropped: non-http scheme
+        ("data:text/html,x", None),  # dropped: non-http scheme
+        ("//www.fda.gov/x", None),  # dropped: scheme-relative URL
         ("www.fda.gov/x", None),  # dropped: no scheme
-        ("https://www.fda.gov/drugs/x?utm_source=rss", "https://www.fda.gov/drugs/x?utm_source=rss"),  # https unchanged
-        ("https://example.com/x", "https://example.com/x"),  # https unchanged, whatever the host (as before)
+        ("https://www.fda.gov/drugs/x?utm_source=rss", "https://www.fda.gov/drugs/x?utm_source=rss"),  # https kept
+        ("HTTPS://www.fda.gov/drugs/x?utm_source=rss", "https://www.fda.gov/drugs/x?utm_source=rss"),  # uppercase HTTPS
+        ("HTTPS://www.FDA.gov:443/x", "https://www.fda.gov/x"),  # uppercase HTTPS + default port
+        ("https://www.fda.gov:8443/x", None),  # dropped: non-default https port
+        ("https://www.fda.gov:80/x", None),  # dropped: http port on https
+        ("https://example.com/x", None),  # dropped: https now checks host (#454 / #443)
+        ("https://www.fda.gov@evil.com/x", None),  # dropped: https userinfo + wrong host
+        ("https://user@www.fda.gov/x", None),  # dropped: https userinfo
+        ("https://user:pw@www.fda.gov/x", None),  # dropped: https userinfo with password
     ],
 )
 def test_fda_feed_links_upgrade_only_plain_http_www_fda_gov(link: str, expected: str | None) -> None:
@@ -296,10 +312,101 @@ def test_previously_parseable_dates_are_unchanged(raw: str, expected: str) -> No
     assert _parse_iso_date(raw) == expected
 
 
-@pytest.mark.parametrize("raw", ["Thu, 26 Nov 2026 00:00:00 XYZ", "not a date", "20261120"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Thu, 26 Nov 2026 00:00:00 XYZ",
+        "not a date",
+        "20261120",
+        "Mon, 19 Oct 0000 12:19:38 EDT",
+        "Mon, 19 Oct 26 12:19:38 EDT",
+        "0000-10-19",
+        "0000/10/19",
+    ],
+)
 def test_unparseable_or_naive_dates_return_none(raw: str) -> None:
-    # An unknown zone makes parsedate return a naive datetime; it must not be completed with the local zone.
+    # An unknown zone makes parsedate return a naive datetime; year 0000 / 2-digit years must not map to 2000.
     assert _parse_iso_date(raw) is None
+
+
+@pytest.mark.parametrize("exc_type", [IndexError, OverflowError])
+def test_parse_iso_date_catches_index_and_overflow_errors(
+    monkeypatch: pytest.MonkeyPatch, exc_type: type[Exception]
+) -> None:
+    def boom(_raw: str) -> object:
+        raise exc_type("bad date")
+
+    monkeypatch.setattr("newsroom.sources.parsedate_to_datetime", boom)
+    assert _parse_iso_date("Mon, 19 Oct 2026 12:19:38 EDT") is None
+
+
+def test_non_fda_parsers_log_unparseable_dates_with_source_id(caplog: pytest.LogCaptureFixture) -> None:
+    raw_bad = "sometime next quarter"
+    ct_payload = json.dumps(
+        {
+            "studies": [
+                {
+                    "hasResults": False,
+                    "protocolSection": {
+                        "identificationModule": {"nctId": "NCT99990001", "briefTitle": "CRC Trial"},
+                        "statusModule": {
+                            "overallStatus": "RECRUITING",
+                            "lastUpdatePostDateStruct": {"date": raw_bad},
+                        },
+                    },
+                }
+            ]
+        }
+    ).encode()
+    society_xml = f"""<?xml version="1.0"?><rss version="2.0"><channel><item>
+<title>ASCRS colorectal guideline</title><link>https://fascrs.org/news/1</link><pubDate>{raw_bad}</pubDate>
+</item></channel></rss>""".encode()
+    oncology_xml = f"""<?xml version="1.0"?><rss version="2.0"><channel><item>
+<title>Colorectal cancer trial update</title><link>https://www.onclive.com/view/1</link>
+<description>mCRC study readout.</description><pubDate>{raw_bad}</pubDate>
+</item></channel></rss>""".encode()
+    crossref_payload = json.dumps(
+        {
+            "message": {
+                "items": [
+                    {
+                        "DOI": "10.1056/NEJMoa9999999",
+                        "title": ["Phase 3 trial in metastatic colorectal cancer"],
+                        "abstract": "<p>Randomized trial in mCRC.</p>",
+                        "container-title": ["New England Journal of Medicine"],
+                        "created": {"date-time": raw_bad},
+                    }
+                ]
+            }
+        }
+    ).encode()
+    tscrs_list = b'<html><base href="/zh-tw/"><script src="../data/compress/page-a.js"></script></html>'
+    tscrs_items = [{"name": "大腸直腸癌指引更新", "thisUrl": "/news/1", "cat_id": 1, "public_date": raw_bad}]
+
+    def fetch_tscrs(url: str) -> FetchResult:
+        body = f"const App={{setup(){{const listArr=reactive({json.dumps(tscrs_items)});"
+        return FetchResult(url=url, status=200, body=body.encode())
+
+    with caplog.at_level(logging.WARNING, logger="newsroom.sources"):
+        parse_clinicaltrials_v2(ct_payload)
+        parse_society_rss_or_html(
+            society_xml,
+            source_id="ascrs-escp",
+            base_url="https://fascrs.org/",
+            default_domain="colorectal-oncology",
+            geography="global",
+        )
+        parse_tscrs_news(tscrs_list, base_url="https://www.crs.org.tw/zh-tw/news/list", fetch=fetch_tscrs)
+        parse_oncology_news_feed(oncology_xml, source_id="onclive", evidence_status="press_release")
+        parse_crossref_works(crossref_payload, source_id="journals-online-first")
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    for expected_source in ("clinicaltrials-gov", "ascrs-escp", "tw-crs-society", "onclive", "journals-online-first"):
+        assert any(expected_source in m and str(len(raw_bad)) in m for m in messages), (
+            f"missing warning for {expected_source}: {messages}"
+        )
+    for m in messages:
+        assert raw_bad not in m
 
 
 def test_result_does_not_depend_on_the_machine_time_zone(monkeypatch: pytest.MonkeyPatch) -> None:
