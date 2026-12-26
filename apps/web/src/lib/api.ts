@@ -13,14 +13,23 @@ export class ApiError extends Error {
   }
 }
 
-type RequestOptions = { baseUrl?: string; fetcher?: typeof fetch };
+type RequestOptions = { baseUrl: string; fetcher?: typeof fetch };
 
+/**
+ * Fetches one paper by ID from an explicitly provided API base URL (#443).
+ * No relative "/api/v1" default: guthub.tw does not proxy /api/v1, and with trailingSlash
+ * a relative path would 308 and then 404.
+ */
 export async function getPaper(
   paperId: string,
-  { baseUrl = "/api/v1", fetcher = fetch }: RequestOptions = {},
+  { baseUrl, fetcher = fetch }: RequestOptions,
 ): Promise<Paper> {
+  const trimmedBase = baseUrl.trim().replace(/\/$/, "");
+  if (!trimmedBase) {
+    throw new Error("getPaper requires a non-empty baseUrl");
+  }
   const response = await fetcher(
-    `${baseUrl.replace(/\/$/, "")}/papers/${encodeURIComponent(paperId)}`,
+    `${trimmedBase}/papers/${encodeURIComponent(paperId)}`,
     {
       cache: "no-store",
       headers: { accept: "application/json" },
