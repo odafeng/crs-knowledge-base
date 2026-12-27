@@ -19,6 +19,7 @@ from newsroom.sources import (
     Tally,
     UpstreamHTTPError,
     collect_sources,
+    error_kind,
     parse_clinicaltrials_v2,
     parse_crossref_works,
     parse_fda_oncology_feed,
@@ -367,12 +368,14 @@ def test_raw_travels_from_the_collector_through_collect_direct_into_the_run_summ
     }  # fmt: skip
     assert summary["sources"]["clinicaltrials-gov"]["raw"] == 5
     assert summary["sources"]["clinicaltrials-gov"]["parsed"] == 2
-    assert summary["sources"]["fda-oncology"] == dict.fromkeys(
-        ["fetched", "raw", *sorted(OLD_SOURCE_KEYS - {"fetched"})], 0
-    )
+    assert summary["sources"]["fda-oncology"] == {
+        **dict.fromkeys(["fetched", "raw", *sorted(OLD_SOURCE_KEYS - {"fetched"})], 0),
+        "error_kind": "RuntimeError",  # #632: both FDA feeds failed; the kind of failure, never its text
+    }
     for sid, counts in summary["sources"].items():
         # #551: only onclive's parser counts its drops; the others have no dropped key.
-        assert set(counts) == OLD_SOURCE_KEYS | {"raw"} | ({"dropped"} if sid == "onclive" else set())
+        extra = {"dropped"} if sid == "onclive" else {"error_kind"} if sid == "fda-oncology" else set()
+        assert set(counts) == OLD_SOURCE_KEYS | {"raw"} | extra
         assert counts["raw"] >= counts["parsed"]
     assert summary["sources_fetched"] == 2 and summary["sources_with_items"] == 2
     text = json.dumps(summary, ensure_ascii=False)
@@ -469,3 +472,45 @@ def test_the_adr_notes_the_html_raw_count_and_the_missing_raw_key_of_older_rows(
     assert "cannot be compared across sources and must not be used on its own as an alert threshold" in text
     assert "Summary rows written before #452 have no `raw` key, which reads as 0 today" in text
     assert "must return NULL when the key is missing, kept apart from 0" in text
+
+
+# --- error_kind (#632) ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("exc", "kind"),
+    [
+        (UpstreamHTTPError(403, "https://leak.example/a"), "status_403"),
+        (OSError("upstream HTTP 503 from https://leak.example/a"), "status_503"),
+        (TimeoutError("timed out"), "TimeoutError"),
+        (ConnectionResetError(54, "reset by peer"), "ConnectionResetError"),
+        (ValueError("TSCRS news data not found in the list page scripts"), "ValueError"),
+    ],
+)
+def test_error_kind_names_the_failure_without_its_text(exc: BaseException, kind: str) -> None:
+    assert error_kind(exc) == kind
+
+
+def test_a_failing_tscrs_list_page_reports_its_kind_in_the_summary_and_no_text() -> None:
+    def fetch(url: str) -> FetchResult:
+        raise TimeoutError(f"timed out reading {url} {SECRET}")
+
+    h = _only("tw-crs-society", fetch)
+    assert (h.ok, h.error_kind) == (False, "TimeoutError")
+    direct = {"sources": {"tw-crs-society": {"ok": False, "items": 0, "raw": 0, "error": h.last_error,
+                                             "error_kind": h.error_kind}}}  # fmt: skip
+    summary = pipeline.run_summary({"direct": direct}, "partial")
+    assert summary["sources"]["tw-crs-society"]["error_kind"] == "TimeoutError"
+    text = json.dumps(summary, ensure_ascii=False)
+    assert "leak.example" not in text and "timed out" not in text
+
+
+@pytest.mark.parametrize("kind", ["timed out at https://x", "", None, 7, "a" * 65])
+def test_the_summary_drops_an_error_kind_that_is_not_a_bare_name(kind: Any) -> None:
+    direct = {"sources": {"tw-crs-society": {"ok": False, "error_kind": kind}}}
+    assert "error_kind" not in pipeline.run_summary({"direct": direct}, "partial")["sources"]["tw-crs-society"]
+
+
+def test_a_fetched_source_never_carries_an_error_kind() -> None:
+    direct = {"sources": {"onclive": {"ok": True, "items": 1, "raw": 1, "error_kind": "TimeoutError"}}}
+    assert "error_kind" not in pipeline.run_summary({"direct": direct}, "ok")["sources"]["onclive"]
