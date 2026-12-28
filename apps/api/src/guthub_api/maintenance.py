@@ -17,9 +17,8 @@ guthub_api through GUTHUB_DATABASE_URL, like the API. line-daily broadcasts the 
 (guthub_api.line, G3 #114) with GUTHUB_LINE_CHANNEL_ACCESS_TOKEN; --dry-run prints it without sending. It runs at 07:00
 and sends what went public in the 24 hours before it (Paper Watch publishes at 16:00, the Newsroom at 07:30, 12:30
 and 18:30), leaving out anything an earlier morning already sent (app.line_broadcast_items). It reads the monthly quota first and
-skips rather than exceeding it. line-weekly runs Mondays at 08:00 and pushes follower, broadcast and quota counts to
-the maintainer. Both alerts use GUTHUB_MAINTAINER_LINE_TOKEN and GUTHUB_MAINTAINER_LINE_USER_ID (the Paper Watch LINE
-account); they never push with the reader account token. comment-digest emails each follower
+skips rather than exceeding it. line-weekly runs Mondays at 08:00 and emails follower, broadcast and quota counts to
+the admin accounts. Both jobs mail with GUTHUB_RESEND_API_KEY (ADR-0065). comment-digest emails each follower
 how many comments others published the day before on the papers they follow (guthub_api.digest, G8 #119) with
 GUTHUB_RESEND_API_KEY; --dry-run counts and previews without sending, --sample-to mails one made-up digest to the
 given address instead (to check the key) and touches no reader's data. The same run mails new home-page feedback to
@@ -42,7 +41,7 @@ from guthub_api.announce import announce_news, web_push
 from guthub_api.daily import TAIPEI
 from guthub_api.digest import send_digests, send_sample
 from guthub_api.feedback import send_feedback_digest
-from guthub_api.line import Maintainer, broadcast_daily, deliver_weekly, line_day
+from guthub_api.line import broadcast_daily, deliver_weekly, line_day
 from guthub_api.newsroom_admin import send_newsroom_alerts
 from guthub_api.reviewer_alerts import send_reviewer_alerts
 from guthub_api.settings import Settings
@@ -53,18 +52,11 @@ logger = logging.getLogger("guthub_api.maintenance")
 DUE = "deleted_at < now() - interval '90 days'"
 
 
-def _maintainer(settings: Settings) -> Maintainer | None:
-    token, user = settings.maintainer_line_token, settings.maintainer_line_user_id
-    if token is None or user is None:
-        return None
-    return Maintainer(token.get_secret_value(), user.get_secret_value())
-
-
 def _failed(result: dict[str, Any]) -> bool:
     status = result.get("status")
     if status == "failed" or status == "alert-failed":
         return True
-    # A skipped broadcast with no maintainer push must still fail the job, so the job-failure email fires.
+    # A skipped broadcast with no maintainer mail must still fail the job, so the job-failure email fires.
     return status == "quota-short" and result.get("alert") != "sent"
 
 
@@ -130,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         print("GUTHUB_DATABASE_URL is required", file=sys.stderr)
         return 1
     url = settings.database_url.get_secret_value()
+    mail_key = settings.resend_api_key.get_secret_value() if settings.resend_api_key else None
     if args.job == "line-daily":
         token = settings.line_channel_access_token
         if token is None and not args.dry_run:
@@ -140,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
             args.date,  # None: the past 24 hours, minus what earlier mornings already sent
             settings.site_origin,
             None if args.dry_run or token is None else token.get_secret_value(),
-            maintainer=None if args.dry_run else _maintainer(settings),
+            mail_key=None if args.dry_run else mail_key,
         )
     elif args.job == "line-weekly":
         token = settings.line_channel_access_token
@@ -150,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         result = deliver_weekly(
             url,
             token.get_secret_value(),
-            None if args.dry_run else _maintainer(settings),
+            None if args.dry_run else mail_key,
             dry_run=args.dry_run,
         )
     elif args.job == "comment-digest":

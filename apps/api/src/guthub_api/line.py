@@ -12,8 +12,8 @@ time, with no add-on. Going over makes LINE answer 429. Before a send the job re
 and skips (status quota-short) when the remainder cannot cover this broadcast. The audience is the larger of the
 friends recorded in app.line_followers and yesterday's insight (cumulative adds minus current blocks, and targeted
 reaches when that is larger). Fewer than three further days of quota, and only when those days are still inside this
-Japan-time month, still sends and tells the maintainer the quota is running low. Maintainer alerts use the Paper Watch
-LINE account, never this reader account's token.
+Japan-time month, still sends and tells the maintainer the quota is running low. Maintainer alerts are emails to the
+admin accounts (alert_maintainer, ADR-0065), never a message from this reader account.
 
 During a conference (G9 #120: the windows Paper Watch scans daily) the one message lists the day's additions instead of
 picking one, up to ROUNDUP of them in the pick's order with a link to the rest; outside those windows it goes back to
@@ -23,13 +23,15 @@ Every site link in these messages carries ?src= (PUSH_SOURCE in the morning broa
 page-view count can tell the daily report how many views came from LINE (ADR-0056). The paths recorded as sent stay
 plain.
 
-Mondays at 08:00 Taiwan time, line-weekly sends the maintainer follower counts, the past seven broadcasts and this
-month's quota. The same numbers are on /admin/line-followers. It goes out once per Taipei week (#569): the job claims
-the week in app.line_weekly_sends with a retry key and the rendered text, and every retry pushes that stored text with
-that key, so a retry after a partial send does not deliver the report twice.
+Mondays at 08:00 Taiwan time, line-weekly emails the admin accounts follower counts, the past seven broadcasts and
+this month's quota (ADR-0065). The same numbers are on /admin/line-followers. It goes out once per Taipei week (#569):
+the job claims the week in app.line_weekly_sends with a key and the rendered text, and every retry mails that stored
+text with that key as Resend's Idempotency-Key, so a retry after a partial send does not deliver the report twice.
 """
 
 import calendar
+import hashlib
+import html
 import json
 import logging
 import urllib.error
@@ -46,6 +48,7 @@ from psycopg.rows import dict_row
 
 from guthub_api.conference import season_on
 from guthub_api.daily import TAIPEI, Candidate, collect, collect_window, item_text, pick_text, ranked, site_link
+from guthub_api.digest import RESEND_API, SENDER, _send
 from guthub_api.headline import plain_headline
 from guthub_api.story import collapse_same_story
 
@@ -191,14 +194,6 @@ def reply_text(conn: Any, origin: str, now: datetime) -> str:
 
 
 @dataclass(frozen=True)
-class Maintainer:
-    """The Paper Watch LINE account that receives maintainer alerts. Not the GutHub reader official account."""
-
-    token: str
-    user_id: str
-
-
-@dataclass(frozen=True)
 class Quota:
     limited: bool
     limit: int | None
@@ -245,16 +240,12 @@ def _post(
     payload: dict[str, Any],
     *,
     timeout: float = TIMEOUT,
-    retry_key: str | None = None,
 ) -> int:
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    if retry_key is not None:
-        headers["X-Line-Retry-Key"] = retry_key
     request = urllib.request.Request(
         _url(base, path),
         data=json.dumps(payload).encode(),
         method="POST",
-        headers=headers,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -378,18 +369,39 @@ def plan_broadcast(conn: Any, base: str, token: str, today_jst: date) -> Plan:
     return Plan(quota_plan(quota, need, today_jst), need, quota.remaining, quota.limit, quota.used)
 
 
-def alert_maintainer(base: str, maintainer: Maintainer | None, text: str) -> str:
-    """Push to the maintainer. Returns sent, unconfigured or failed. Refuses to use the reader account token:
-    callers pass a Maintainer, and this function has no other credential."""
-    if maintainer is None or not maintainer.token or not maintainer.user_id:
+def mail_maintainer(conn: Any, api_key: str | None, key: str, text: str, base: str = RESEND_API) -> str:
+    """Email `text` to the admin accounts; its first line is the subject. Returns sent, unconfigured, no-recipients or
+    failed. `key` is Resend's Idempotency-Key: the same mail under the same key is delivered once. The recipients are
+    sorted so that a retry carries the same mail. A failure is logged by HTTP status or exception type only."""
+    if not api_key:
         return "unconfigured"
-    status = _post(
-        base,
-        maintainer.token,
-        "/v2/bot/message/push",
-        {"to": maintainer.user_id, "messages": [{"type": "text", "text": text}]},
-    )
-    return "sent" if status == 200 else "failed"
+    rows = conn.cursor(row_factory=dict_row).execute("select email from app.feedback_recipients()").fetchall()
+    recipients = sorted(row["email"] for row in rows)
+    if not recipients:
+        return "no-recipients"
+    payload = {
+        "from": SENDER,
+        "to": recipients,
+        "subject": text.partition("\n")[0],
+        "text": text,
+        "html": f"<p>{html.escape(text).replace(chr(10), '<br>')}</p>",
+    }
+    try:
+        status = _send(base, api_key, key, payload)
+    except Exception as error:
+        logger.warning("LINE maintainer mail failed error=%s", type(error).__name__)
+        return "failed"
+    if status != 200:
+        logger.warning("LINE maintainer mail not sent status=%d", status)
+        return "failed"
+    return "sent"
+
+
+def alert_maintainer(conn: Any, api_key: str | None, day: date, text: str, base: str = RESEND_API) -> str:
+    """Mail a quota warning. The key covers the day and the text, so a rerun that finds the same numbers does not mail
+    twice, and one that finds other numbers is not refused for reusing a key."""
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    return mail_maintainer(conn, api_key, f"line-quota/{day}/{digest}", text, base)
 
 
 def quota_short_message(plan: Plan) -> str:
@@ -605,18 +617,19 @@ def weekly_text(stats: dict[str, Any]) -> str:
 def deliver_weekly(
     url: str,
     token: str,
-    maintainer: Maintainer | None,
+    mail_key: str | None,
     *,
     base: str = LINE_API,
+    mail_base: str = RESEND_API,
     now: datetime | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Build the Monday report and push it to the maintainer, once per Taipei week (#569).
+    """Build the Monday report and email it to the admin accounts, once per Taipei week (#569, ADR-0065).
 
-    Dry-run reads LINE, sends nothing and records nothing. Without a maintainer nothing is claimed either, so the
-    week can still be sent once one is set. Otherwise the week is claimed with the text and a retry key; a week
-    already sent (a rerun, also later that week) is already-sent. A failed push leaves sent_at null, and the retry
-    pushes the stored text with the stored key, so LINE answers 409 if an earlier attempt did go out."""
+    Dry-run reads LINE, sends nothing and records nothing. Without a Resend key nothing is claimed either, so the week
+    can still be sent once one is set. Otherwise the week is claimed with the text and a key; a week already sent (a
+    rerun, also later that week) is already-sent. A failed send leaves sent_at null, and the retry mails the stored
+    text with the stored key, so Resend answers for the first mail if an earlier attempt did go out."""
     moment = now if now is not None else datetime.now(TAIPEI)
     week = line_week(moment)
     with psycopg.connect(url, autocommit=True) as conn:
@@ -624,7 +637,7 @@ def deliver_weekly(
         text = stats["summary"]
         if dry_run:
             return {"status": "dry-run", "text": text}
-        if maintainer is None or not maintainer.token or not maintainer.user_id:
+        if not mail_key:
             return {"status": "alert-failed", "alert": "unconfigured", "text": text}
         cur = conn.cursor(row_factory=dict_row)
         cur.execute(
@@ -637,16 +650,9 @@ def deliver_weekly(
         body = claim["body"]
         if claim["sent_at"] is not None:
             return {"status": "already-sent", "week": week.isoformat()}
-        status = _post(
-            base,
-            maintainer.token,
-            "/v2/bot/message/push",
-            {"to": maintainer.user_id, "messages": [{"type": "text", "text": body}]},
-            retry_key=str(claim["retry_key"]),
-        )
-        # 409: LINE already accepted this retry key, i.e. an earlier attempt went out.
-        if status not in (200, 409):
-            return {"status": "alert-failed", "alert": "failed", "text": body}
+        alert = mail_maintainer(conn, mail_key, f"line-weekly/{claim['retry_key']}", body, mail_base)
+        if alert != "sent":
+            return {"status": "alert-failed", "alert": alert, "text": body}
         cur.execute("update app.line_weekly_sends set sent_at = now() where week = %s", (week,))
     return {"status": "sent", "text": body}
 
@@ -658,7 +664,8 @@ def broadcast_daily(
     token: str | None,
     base: str = LINE_API,
     *,
-    maintainer: Maintainer | None = None,
+    mail_key: str | None = None,
+    mail_base: str = RESEND_API,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Send the morning pick. Without a token it is a dry run: it shows the text and records nothing.
@@ -668,7 +675,8 @@ def broadcast_daily(
     Every path a send carried goes into app.line_broadcast_items so the next window does not repeat it.
 
     A live send checks the quota first. quota-short skips without claiming the day, so a later run can still send.
-    The alert goes to `maintainer` (the Paper Watch account). The reader token is only used to read quota and to broadcast.
+    The alert is an email to the admin accounts, sent with `mail_key` (the Resend key). The reader token is only used to
+    read quota and to broadcast.
     """
     moment = now if now is not None else datetime.now(TAIPEI)
     today_jst = moment.astimezone(TOKYO).date()
@@ -685,7 +693,7 @@ def broadcast_daily(
             return {"status": "dry-run", "text": made.text, "url": made.path, "paths": list(made.paths)}
         plan = plan_broadcast(conn, base, token, today_jst)
         if plan.action == "short":
-            alert = alert_maintainer(base, maintainer, quota_short_message(plan))
+            alert = alert_maintainer(conn, mail_key, today_jst, quota_short_message(plan), mail_base)
             return {"status": "quota-short", "need": plan.need, "remaining": plan.remaining, "alert": alert}
         cur.execute(
             "insert into app.line_broadcasts (day, retry_key, url) values (%s, %s, %s) on conflict (day) do nothing",
@@ -708,5 +716,5 @@ def broadcast_daily(
         result: dict[str, Any] = {"status": "sent", "url": made.path}
         if plan.action == "low":
             result["quota"] = "running-low"
-            result["alert"] = alert_maintainer(base, maintainer, quota_low_message(plan))
+            result["alert"] = alert_maintainer(conn, mail_key, today_jst, quota_low_message(plan), mail_base)
         return result

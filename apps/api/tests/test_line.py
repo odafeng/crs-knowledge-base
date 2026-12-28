@@ -20,7 +20,6 @@ from guthub_api import maintenance
 from guthub_api.line import (
     NOTHING_NEW,
     PUSH_WINDOW,
-    Maintainer,
     broadcast_daily,
     compose,
     compose_window,
@@ -39,8 +38,7 @@ if not DB_URL:
 API_DB_URL = f"{DB_URL}{'&' if '?' in DB_URL else '?'}options={quote('-c role=guthub_api')}"
 ORIGIN = "https://guthub.tw"
 TOKEN = "test-channel-token"
-MAINTAINER = "maintainer-line-token"
-MAINTAINER_USER = "U" + "ab" * 16
+RESEND_KEY = "re_test_key"
 TOKYO = ZoneInfo("Asia/Tokyo")
 TAIPEI = ZoneInfo("Asia/Taipei")
 
@@ -53,7 +51,7 @@ def sql(statement: Any, params: Any = None) -> list[Any]:
 
 
 class MockLine:
-    """Answers like the Messaging API: broadcast, quota, insight and the maintainer push.
+    """Answers like the Messaging API: broadcast, quota and insight.
 
     Posts are kept in `requests` (the broadcast tests count those). Reads are kept in `reads`.
     Quota defaults to unlimited so a test that only broadcasts does not trip the guard.
@@ -63,7 +61,6 @@ class MockLine:
         self.requests: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []
         self.statuses: list[int] = []
-        self.push_statuses: list[int] = []
         self.accepted: set[str] = set()
         self.quota: dict[str, Any] = {"type": "none"}
         self.quota_status: int | None = None
@@ -110,17 +107,9 @@ class MockLine:
                 key = self.headers.get("X-Line-Retry-Key", "")
                 record = {"path": self.path, "auth": self.headers.get("Authorization"), "key": key, "body": body}
                 line.requests.append(record)
-                if self.path == "/v2/bot/message/push":
-                    # A push without a retry key (the maintainer alerts) is always taken; one with a key is refused
-                    # with 409 once LINE has accepted that key, like a broadcast.
-                    refused = key and key in line.accepted
-                    status = line.push_statuses.pop(0) if line.push_statuses else (409 if refused else 200)
-                    if status == 200 and key:
-                        line.accepted.add(key)
-                else:
-                    status = line.statuses.pop(0) if line.statuses else (409 if key in line.accepted else 200)
-                    if status == 200:
-                        line.accepted.add(key)
+                status = line.statuses.pop(0) if line.statuses else (409 if key in line.accepted else 200)
+                if status == 200:
+                    line.accepted.add(key)
                 record["status"] = status
                 self.send_response(status)
                 self.send_header("content-length", "2")
@@ -137,6 +126,60 @@ def line() -> Iterator[tuple[str, MockLine]]:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}", mock
     server.shutdown()
+
+
+class MockResend:
+    """Answers like Resend's POST /emails. A key it accepted answers 200 again for the same mail without delivering
+    it twice, and 409 for a different one. `statuses` scripts the next answers instead."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.statuses: list[int] = []
+        self.delivered: dict[str, dict[str, Any]] = {}
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        resend = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                key = self.headers["Idempotency-Key"]
+                if resend.statuses:
+                    status = resend.statuses.pop(0)
+                else:
+                    status = 200 if resend.delivered.setdefault(key, body) == body else 409
+                auth = self.headers.get("Authorization")
+                resend.requests.append({"path": self.path, "auth": auth, "key": key, "body": body, "status": status})
+                self.send_response(status)
+                self.send_header("content-length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        return Handler
+
+
+@pytest.fixture
+def mail() -> Iterator[tuple[str, MockResend]]:
+    """A local stand-in for Resend, and an admin account to mail."""
+    admin = uuid.uuid4()
+    sql("insert into auth.users (id, email) values (%s, %s)", (admin, f"admin-{admin}@example.test"))
+    sql("insert into app.accounts (id, display_name, is_admin) values (%s, 'Maintainer', true)", (admin,))
+    mock = MockResend()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mock.handler())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", mock
+    finally:
+        server.shutdown()
+        sql("delete from app.accounts where id = %s", (admin,))
+        sql("delete from auth.users where id = %s", (admin,))
+
+
+def _admins() -> list[str]:
+    return sorted(row[0] for row in sql("select email from app.feedback_recipients()"))
 
 
 @pytest.fixture
@@ -380,25 +423,62 @@ def test_reply_text_is_the_morning_roundup_or_a_pointer_to_the_site(day: date) -
         assert reply_text(conn, ORIGIN, datetime(2001, 1, 2, 7, tzinfo=TAIPEI)) == NOTHING_NEW
 
 
-def test_quota_short_skips_and_alerts_the_maintainer(day: date, line: tuple[str, MockLine]) -> None:
+def test_quota_short_skips_and_mails_the_maintainer(
+    day: date, line: tuple[str, MockLine], mail: tuple[str, MockResend]
+) -> None:
     # 00:30 Japan time is still the previous Taipei date, so the insight date proves the billing zone.
     now = datetime(2026, 12, 10, 0, 30, tzinfo=TOKYO)
     recorded = _recorded()
     need = recorded + 40
     base, mock = line
     _limited(mock, remaining=need - 1, insight_date="20261209", followers=need + 5, blocks=5, reaches=1)
-    maintainer = Maintainer(MAINTAINER, MAINTAINER_USER)
-    result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=maintainer, now=now)
+    mail_base, resend = mail
+
+    def run() -> dict[str, Any]:
+        return broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, mail_key=RESEND_KEY, mail_base=mail_base, now=now)
+
+    result = run()
     assert result["status"] == "quota-short"
     assert result["need"] == need and result["remaining"] == need - 1 and result["alert"] == "sent"
-    assert [request["path"] for request in mock.requests] == ["/v2/bot/message/push"]
-    push = mock.requests[0]
-    assert push["auth"] == f"Bearer {MAINTAINER}" and TOKEN not in push["auth"]
-    assert push["body"]["to"] == MAINTAINER_USER and "未發送" in push["body"]["messages"][0]["text"]
+    assert mock.requests == []  # nothing is sent through LINE
+    [sent] = resend.requests
+    assert sent["path"] == "/emails" and sent["auth"] == f"Bearer {RESEND_KEY}"
+    assert sent["body"]["from"] == "GutHub <no-reply@guthub.tw>" and sent["body"]["to"] == _admins()
+    assert sent["body"]["subject"] == "GutHub｜LINE 配額不足，今日晨間摘要未發送"
+    assert "沒有發送" in sent["body"]["text"] and "沒有發送" in sent["body"]["html"]
     assert any("date=20261209" in read["path"] for read in mock.reads)
     assert not any("date=20261208" in read["path"] for read in mock.reads)
     assert sql("select 1 from app.line_broadcasts where day = %s", (day,)) == []
-    assert TOKEN not in push["body"]["messages"][0]["text"] and MAINTAINER not in push["body"]["messages"][0]["text"]
+    assert TOKEN not in json.dumps(sent["body"]) and RESEND_KEY not in json.dumps(sent["body"])
+    # A rerun with the same numbers is the same mail; with other numbers it is a new one, never a 409.
+    assert run()["alert"] == "sent" and len(resend.delivered) == 1
+    mock.consumption = {"totalUsage": mock.consumption["totalUsage"] + 1}
+    assert run()["alert"] == "sent" and len(resend.delivered) == 2
+
+
+@pytest.mark.parametrize("failure", ["refused", "unreachable", "no-recipients"])
+def test_a_quota_alert_that_cannot_be_mailed_says_so(
+    day: date, line: tuple[str, MockLine], mail: tuple[str, MockResend], failure: str
+) -> None:
+    base, mock = line
+    mock.quota = {"type": "limited", "value": 0}
+    mail_base, resend = mail
+    resend.statuses = [500]
+    admins = [row[0] for row in sql("select id from app.accounts where is_admin and deleted_at is null")]
+    if failure == "no-recipients":
+        sql("update app.accounts set is_admin = false where id = any(%s)", (admins,))
+    elif failure == "unreachable":
+        mail_base = "http://127.0.0.1:1"
+    ids = _friends(1)
+    try:
+        result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, mail_key=RESEND_KEY, mail_base=mail_base)
+    finally:
+        _drop_friends(ids)
+        sql("update app.accounts set is_admin = true where id = any(%s)", (admins,))
+    assert result["status"] == "quota-short"
+    assert result["alert"] == ("no-recipients" if failure == "no-recipients" else "failed")
+    assert mock.requests == [] and len(resend.requests) == (1 if failure == "refused" else 0)
+    assert maintenance._failed(result)  # so the job-failure email still fires
 
 
 def test_the_webhook_list_wins_when_it_is_larger_than_insight(day: date, line: tuple[str, MockLine]) -> None:
@@ -407,11 +487,9 @@ def test_the_webhook_list_wins_when_it_is_larger_than_insight(day: date, line: t
         now = datetime(2026, 12, 10, 12, tzinfo=TOKYO)
         base, mock = line
         _limited(mock, remaining=10, insight_date="20261209", followers=2, blocks=0, reaches=1)
-        result = broadcast_daily(
-            API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
-        )
+        result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, now=now)
         assert result["status"] == "quota-short" and result["need"] >= 15
-        assert [request["path"] for request in mock.requests] == ["/v2/bot/message/push"]
+        assert mock.requests == []
     finally:
         _drop_friends(ids)
 
@@ -428,14 +506,12 @@ def test_insight_wins_when_the_webhook_has_not_seen_everyone(day: date, line: tu
         blocks=0,
         reaches=recorded + 30,
     )
-    result = broadcast_daily(
-        API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
-    )
+    result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, now=now)
     assert result == {
         "status": "quota-short",
         "need": recorded + 30,
         "remaining": recorded + 29,
-        "alert": "sent",
+        "alert": "unconfigured",
     }
 
 
@@ -453,34 +529,35 @@ def test_an_unready_insight_falls_back_to_the_webhook_list(day: date, line: tupl
         _drop_friends(ids)
 
 
-def test_low_quota_still_sends_and_warns(day: date, line: tuple[str, MockLine]) -> None:
+def test_low_quota_still_sends_and_warns(day: date, line: tuple[str, MockLine], mail: tuple[str, MockResend]) -> None:
     now = datetime(2026, 12, 10, 12, tzinfo=TOKYO)
     recorded = _recorded()
     need = recorded + 80
     base, mock = line
     _limited(mock, remaining=need * 3, insight_date="20261209", followers=need, blocks=0, reaches=0)
-    result = broadcast_daily(
-        API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
-    )
+    mail_base, resend = mail
+    result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, mail_key=RESEND_KEY, mail_base=mail_base, now=now)
     assert result["status"] == "sent" and result["quota"] == "running-low" and result["alert"] == "sent"
-    assert [request["path"] for request in mock.requests] == ["/v2/bot/message/broadcast", "/v2/bot/message/push"]
+    assert [request["path"] for request in mock.requests] == ["/v2/bot/message/broadcast"]
     assert mock.requests[0]["auth"] == f"Bearer {TOKEN}"
-    assert mock.requests[1]["auth"] == f"Bearer {MAINTAINER}"
-    assert "已發送" in mock.requests[1]["body"]["messages"][0]["text"]
-    assert "還能再發 2 天" in mock.requests[1]["body"]["messages"][0]["text"]
+    [warning] = resend.requests
+    assert warning["body"]["subject"] == "GutHub｜LINE 配額偏低，今日晨間摘要已發送"
+    assert "還能再發 2 天" in warning["body"]["text"]
 
 
-def test_the_last_day_of_the_japan_month_does_not_warn_when_today_fits(day: date, line: tuple[str, MockLine]) -> None:
+def test_the_last_day_of_the_japan_month_does_not_warn_when_today_fits(
+    day: date, line: tuple[str, MockLine], mail: tuple[str, MockResend]
+) -> None:
     now = datetime(2026, 12, 31, 12, tzinfo=TOKYO)
     recorded = _recorded()
     need = recorded + 10
     base, mock = line
     _limited(mock, remaining=need + 5, insight_date="20261230", followers=need, blocks=0, reaches=0)
-    result = broadcast_daily(
-        API_DB_URL, day, ORIGIN, TOKEN, base, maintainer=Maintainer(MAINTAINER, MAINTAINER_USER), now=now
-    )
+    mail_base, resend = mail
+    result = broadcast_daily(API_DB_URL, day, ORIGIN, TOKEN, base, mail_key=RESEND_KEY, mail_base=mail_base, now=now)
     assert result["status"] == "sent" and "quota" not in result
     assert [request["path"] for request in mock.requests] == ["/v2/bot/message/broadcast"]
+    assert resend.requests == []
 
 
 def test_a_quota_outage_does_not_broadcast(day: date, line: tuple[str, MockLine]) -> None:
@@ -501,11 +578,14 @@ def weekly_sends() -> Iterator[None]:
     sql("delete from app.line_weekly_sends")
 
 
-def test_weekly_report_uses_the_maintainer_account(line: tuple[str, MockLine], weekly_sends: None) -> None:
+def test_weekly_report_is_mailed_to_the_admins(
+    line: tuple[str, MockLine], mail: tuple[str, MockResend], weekly_sends: None
+) -> None:
     # 15:30 UTC is 00:30 the next day in Japan and 23:30 the same day in Taipei, so the two calendars differ.
     now = datetime(2026, 12, 1, 15, 30, tzinfo=UTC)
     sent_day = date(2026, 11, 24)  # inside the Taipei week, outside a week that ended on the Japan date
     base, mock = line
+    mail_base, resend = mail
     mock.quota = {"type": "limited", "value": 3000}
     mock.consumption = {"totalUsage": 600}
     mock.insight["20261201"] = {"status": "ready", "followers": 120, "targetedReaches": 100, "blocks": 5}
@@ -516,26 +596,26 @@ def test_weekly_report_uses_the_maintainer_account(line: tuple[str, MockLine], w
         (sent_day, uuid.uuid4()),
     )
     try:
-        dry = deliver_weekly(
-            API_DB_URL, TOKEN, Maintainer(MAINTAINER, MAINTAINER_USER), base=base, now=now, dry_run=True
-        )
-        assert dry["status"] == "dry-run" and mock.requests == []
+        dry = _weekly(base, mail_base, now, dry_run=True)
+        assert dry["status"] == "dry-run" and resend.requests == []
         assert "12 月 1 日" in dry["text"] and "+10" in dry["text"]
         assert "11 月 24 日 已發送，API 群發 98" in dry["text"]
         assert str(project_month_end(600, date(2026, 12, 2))) in dry["text"]
         assert "預估會超過上限" in dry["text"]
-        result = deliver_weekly(API_DB_URL, TOKEN, Maintainer(MAINTAINER, MAINTAINER_USER), base=base, now=now)
+        result = _weekly(base, mail_base, now)
         assert result["status"] == "sent"
-        [push] = [request for request in mock.requests if request["path"] == "/v2/bot/message/push"]
-        assert push["auth"] == f"Bearer {MAINTAINER}" and push["body"]["to"] == MAINTAINER_USER
-        # Claimed on the Monday of the Taipei week (Tuesday 1 December, 23:30), with the key the push carried.
-        assert sql("select week, retry_key::text from app.line_weekly_sends where sent_at is not null") == [
-            (date(2026, 11, 30), push["key"])
-        ]
-        assert all(request["auth"] != f"Bearer {TOKEN}" for request in mock.requests)
+        [sent] = resend.requests
+        assert sent["path"] == "/emails" and sent["auth"] == f"Bearer {RESEND_KEY}"
+        assert sent["body"]["from"] == "GutHub <no-reply@guthub.tw>" and sent["body"]["to"] == _admins()
+        assert sent["body"]["subject"] == "GutHub｜LINE 每週統計"
+        assert sent["body"]["text"] == result["text"] == dry["text"]
+        assert "已發送，API 群發 98<br>" in sent["body"]["html"]
+        # Claimed on the Monday of the Taipei week (Tuesday 1 December, 23:30), with the key the mail carried.
+        [(week, key)] = sql("select week, retry_key::text from app.line_weekly_sends where sent_at is not null")
+        assert week == date(2026, 11, 30) and sent["key"] == f"line-weekly/{key}"
+        # LINE is only read, never written to: no reader and no quota is touched.
+        assert mock.requests == []
         assert any(read["auth"] == f"Bearer {TOKEN}" and "date=20261201" in read["path"] for read in mock.reads)
-        missed = deliver_weekly(API_DB_URL, TOKEN, None, base=base, now=now)
-        assert missed["status"] == "alert-failed" and missed["alert"] == "unconfigured"
     finally:
         sql("delete from app.line_broadcasts where day = %s", (sent_day,))
 
@@ -550,13 +630,8 @@ def test_the_weekly_job_needs_the_reader_token(monkeypatch: pytest.MonkeyPatch) 
 MONDAY = datetime(2026, 12, 21, 8, tzinfo=TAIPEI)
 
 
-def _weekly(base: str, now: datetime, maintainer: Maintainer | None = None, **kwargs: Any) -> dict[str, Any]:
-    chosen = maintainer if maintainer is not None else Maintainer(MAINTAINER, MAINTAINER_USER)
-    return deliver_weekly(API_DB_URL, TOKEN, chosen, base=base, now=now, **kwargs)
-
-
-def _pushes(mock: MockLine) -> list[dict[str, Any]]:
-    return [request for request in mock.requests if request["path"] == "/v2/bot/message/push"]
+def _weekly(base: str, mail_base: str, now: datetime, **kwargs: Any) -> dict[str, Any]:
+    return deliver_weekly(API_DB_URL, TOKEN, RESEND_KEY, base=base, mail_base=mail_base, now=now, **kwargs)
 
 
 def _weekly_rows() -> list[Any]:
@@ -572,98 +647,107 @@ def test_the_weekly_week_is_the_taipei_monday() -> None:
 
 
 def test_a_weekly_run_late_on_utc_sunday_claims_the_taipei_monday(
-    line: tuple[str, MockLine], weekly_sends: None
+    line: tuple[str, MockLine], mail: tuple[str, MockResend], weekly_sends: None
 ) -> None:
-    base, _ = line
-    assert _weekly(base, datetime(2026, 12, 20, 16, 30, tzinfo=UTC))["status"] == "sent"
+    assert _weekly(line[0], mail[0], datetime(2026, 12, 20, 16, 30, tzinfo=UTC))["status"] == "sent"
     assert [row[0] for row in _weekly_rows()] == [date(2026, 12, 21)]
 
 
-@pytest.mark.parametrize("failure", [500, 400])
-def test_a_failed_weekly_push_is_retried_with_the_stored_key_and_text(
-    line: tuple[str, MockLine], weekly_sends: None, failure: int
+# 409 is Resend refusing a used key with another mail (say, an admin was added in between): not a delivery.
+@pytest.mark.parametrize("failure", [500, 422, 409])
+def test_a_failed_weekly_mail_is_retried_with_the_stored_key_and_text(
+    line: tuple[str, MockLine], mail: tuple[str, MockResend], weekly_sends: None, failure: int
 ) -> None:
     base, mock = line
+    mail_base, resend = mail
     mock.consumption = {"totalUsage": 600}
-    mock.push_statuses = [failure]
-    first = _weekly(base, MONDAY)
-    assert first["status"] == "alert-failed" and first["alert"] == "failed"
+    resend.statuses = [failure]
+    first = _weekly(base, mail_base, MONDAY)
+    assert first["status"] == "alert-failed" and first["alert"] == "failed" and maintenance._failed(first)
     [(week, key, body, sent_at)] = _weekly_rows()
     assert week == date(2026, 12, 21) and sent_at is None and "已用 600 則" in body
     # The numbers move before the retry; the retry still sends what was claimed.
     mock.consumption = {"totalUsage": 700}
-    retry = _weekly(base, MONDAY + timedelta(minutes=5))
-    assert retry == {"status": "sent", "text": body}
-    pushes = _pushes(mock)
-    assert [push["status"] for push in pushes] == [failure, 200]
-    assert [push["key"] for push in pushes] == [str(key), str(key)]
-    assert [push["body"]["messages"][0]["text"] for push in pushes] == [body, body]
-    assert all(push["auth"] == f"Bearer {MAINTAINER}" and push["body"]["to"] == MAINTAINER_USER for push in pushes)
+    assert _weekly(base, mail_base, MONDAY + timedelta(minutes=5)) == {"status": "sent", "text": body}
+    assert [sent["status"] for sent in resend.requests] == [failure, 200]
+    assert {sent["key"] for sent in resend.requests} == {f"line-weekly/{key}"}
+    assert resend.requests[0]["body"] == resend.requests[1]["body"] and resend.requests[0]["body"]["text"] == body
     [(_, _, _, sent_at)] = _weekly_rows()
     assert sent_at is not None
 
 
-def test_a_second_weekly_run_in_the_same_taipei_week_sends_nothing(
-    line: tuple[str, MockLine], weekly_sends: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_a_weekly_mail_resend_already_took_is_not_delivered_twice(
+    line: tuple[str, MockLine], mail: tuple[str, MockResend], weekly_sends: None
 ) -> None:
-    base, mock = line
-    assert _weekly(base, MONDAY)["status"] == "sent"
-    assert _weekly(base, MONDAY + timedelta(hours=1)) == {"status": "already-sent", "week": "2026-12-21"}
-    wednesday = MONDAY + timedelta(days=2)
-    assert _weekly(base, wednesday) == {"status": "already-sent", "week": "2026-12-21"}
-    assert len(_pushes(mock)) == 1
-    # The scheduled job exits 0 on a week already sent (only LINE's address and the clock are swapped in).
+    # Resend took the mail but the job died before recording it: the retry repeats the same mail under the same key.
+    base, _ = line
+    mail_base, resend = mail
+    assert _weekly(base, mail_base, MONDAY)["status"] == "sent"
+    sql("update app.line_weekly_sends set sent_at = null")
+    assert _weekly(base, mail_base, MONDAY + timedelta(minutes=5))["status"] == "sent"
+    assert [sent["status"] for sent in resend.requests] == [200, 200] and len(resend.delivered) == 1
+    [(_, _, _, sent_at)] = _weekly_rows()
+    assert sent_at is not None
+
+
+def test_an_unreachable_mail_service_fails_the_weekly_job(
+    line: tuple[str, MockLine], mail: tuple[str, MockResend], weekly_sends: None
+) -> None:
+    result = _weekly(line[0], "http://127.0.0.1:1", MONDAY)
+    assert result["status"] == "alert-failed" and result["alert"] == "failed" and maintenance._failed(result)
+    [(_, _, _, sent_at)] = _weekly_rows()
+    assert sent_at is None
+
+
+def test_the_scheduled_weekly_job_mails_once_a_week_with_the_resend_key(
+    line: tuple[str, MockLine],
+    mail: tuple[str, MockResend],
+    weekly_sends: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The job as Cloud Run starts it (only the two addresses and the clock are swapped in). #638: it needs nothing but
+    the reader token, for the figures, and the Resend key the comment digest already uses."""
+    mail_base, resend = mail
     monkeypatch.setenv("GUTHUB_DATABASE_URL", API_DB_URL)
     monkeypatch.setenv("GUTHUB_LINE_CHANNEL_ACCESS_TOKEN", TOKEN)
-    monkeypatch.setenv("GUTHUB_MAINTAINER_LINE_TOKEN", MAINTAINER)
-    monkeypatch.setenv("GUTHUB_MAINTAINER_LINE_USER_ID", MAINTAINER_USER)
-    monkeypatch.setattr(maintenance, "deliver_weekly", functools.partial(deliver_weekly, base=base, now=wednesday))
-    capsys.readouterr()
-    assert maintenance.main(["line-weekly"]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "already-sent"
-    assert len(_pushes(mock)) == 1 and len(_weekly_rows()) == 1
+
+    def run(now: datetime, *args: str) -> tuple[int, dict[str, Any]]:
+        job = functools.partial(deliver_weekly, base=line[0], mail_base=mail_base, now=now)
+        monkeypatch.setattr(maintenance, "deliver_weekly", job)
+        capsys.readouterr()
+        code = maintenance.main(["line-weekly", *args])
+        return code, json.loads(capsys.readouterr().out)
+
+    # Without the key the job fails, so the job-failure email fires, and the week stays free.
+    monkeypatch.delenv("GUTHUB_RESEND_API_KEY", raising=False)
+    code, result = run(MONDAY)
+    assert code == 1 and result["alert"] == "unconfigured" and _weekly_rows() == []
+
+    monkeypatch.setenv("GUTHUB_RESEND_API_KEY", RESEND_KEY)
+    code, result = run(MONDAY, "--dry-run")
+    assert code == 0 and result["status"] == "dry-run" and _weekly_rows() == [] and resend.requests == []
+
+    code, result = run(MONDAY)
+    assert code == 0 and result["status"] == "sent" and len(resend.requests) == 1
+    # The log line carries counts, never an address.
+    assert "@example.test" not in json.dumps(result)
+    for later in (MONDAY + timedelta(hours=1), MONDAY + timedelta(days=2)):
+        assert run(later) == (0, {"job": "line-weekly", "status": "already-sent", "week": "2026-12-21"})
+    assert len(resend.requests) == 1 and len(_weekly_rows()) == 1
 
 
-def test_a_weekly_key_line_already_took_counts_as_sent(line: tuple[str, MockLine], weekly_sends: None) -> None:
-    # LINE accepted the push but the job died before recording it: the retry gets 409 for the same key.
-    base, mock = line
-    key = uuid.uuid4()
-    sql(
-        "insert into app.line_weekly_sends (week, retry_key, body) values (%s, %s, 'stored report')",
-        (date(2026, 12, 21), key),
-    )
-    mock.accepted.add(str(key))
-    assert _weekly(base, MONDAY) == {"status": "sent", "text": "stored report"}
-    [push] = _pushes(mock)
-    assert push["status"] == 409 and push["key"] == str(key)
-    assert push["body"]["messages"][0]["text"] == "stored report"
-    [(_, _, _, sent_at)] = _weekly_rows()
-    assert sent_at is not None
-
-
-@pytest.mark.parametrize(
-    "maintainer", [None, Maintainer("", MAINTAINER_USER), Maintainer(MAINTAINER, "")], ids=["none", "token", "user"]
-)
-def test_a_weekly_dry_run_or_missing_maintainer_claims_nothing(
-    line: tuple[str, MockLine], weekly_sends: None, maintainer: Maintainer | None
+def test_the_next_monday_is_a_new_weekly_send(
+    line: tuple[str, MockLine], mail: tuple[str, MockResend], weekly_sends: None
 ) -> None:
-    base, mock = line
-    assert _weekly(base, MONDAY, dry_run=True)["status"] == "dry-run"
-    missed = deliver_weekly(API_DB_URL, TOKEN, maintainer, base=base, now=MONDAY)
-    assert missed["status"] == "alert-failed" and missed["alert"] == "unconfigured"
-    assert _pushes(mock) == [] and _weekly_rows() == []
-    # Once the maintainer is set, the same week still goes out.
-    assert _weekly(base, MONDAY + timedelta(hours=1))["status"] == "sent"
-
-
-def test_the_next_monday_is_a_new_weekly_send(line: tuple[str, MockLine], weekly_sends: None) -> None:
-    base, mock = line
-    assert _weekly(base, MONDAY)["status"] == "sent"
-    assert _weekly(base, MONDAY + timedelta(days=7))["status"] == "sent"
+    base, _ = line
+    mail_base, resend = mail
+    assert _weekly(base, mail_base, MONDAY)["status"] == "sent"
+    assert _weekly(base, mail_base, MONDAY + timedelta(days=7))["status"] == "sent"
     rows = _weekly_rows()
     assert [row[0] for row in rows] == [date(2026, 12, 21), date(2026, 12, 28)]
     assert rows[0][1] != rows[1][1] and all(row[3] is not None for row in rows)
-    assert [push["key"] for push in _pushes(mock)] == [str(rows[0][1]), str(rows[1][1])]
+    assert [sent["key"] for sent in resend.requests] == [f"line-weekly/{row[1]}" for row in rows]
 
 
 def test_an_item_a_busier_morning_left_unsent_goes_out_on_a_later_morning(line: tuple[str, MockLine]) -> None:
