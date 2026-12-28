@@ -273,6 +273,21 @@ class SourceHealth:
     last_success_at: str | None = None
     last_error: str | None = None
     last_error_at: str | None = None
+    # What kind of failure, never its text (#632): `status_<code>` or the exception's class name. Safe for the run
+    # summary log, which carries no error text or URL.
+    error_kind: str | None = None
+
+
+_UPSTREAM_STATUS_RE = re.compile(r"^upstream HTTP (\d{3}) ")
+
+
+def error_kind(exc: BaseException) -> str:
+    """`status_<code>` for an HTTP answer that failed the fetch, else the exception's class name (e.g. TimeoutError,
+    ValueError for a page whose structure changed). No message text, so no URL or upstream content leaks."""
+    if isinstance(exc, UpstreamHTTPError):
+        return f"status_{exc.status}"
+    status = _UPSTREAM_STATUS_RE.match(str(exc)) if isinstance(exc, OSError) else None
+    return f"status_{status.group(1)}" if status else type(exc).__name__
 
 
 @dataclass(frozen=True)
@@ -1380,6 +1395,7 @@ def collect_sources(
                     items_raw=0,
                     last_error=str(exc)[:500],
                     last_error_at=now_iso,
+                    error_kind=error_kind(exc),
                 )
             )
 

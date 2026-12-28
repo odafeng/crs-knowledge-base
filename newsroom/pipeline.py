@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import urllib.parse
 from collections.abc import Callable
@@ -273,6 +274,8 @@ def collect_direct(
     for h in health:
         if h.last_error:
             per_source[h.source_id]["error"] = h.last_error
+        if h.error_kind:
+            per_source[h.source_id]["error_kind"] = h.error_kind
         conn.execute(
             "update app.news_source_registry set last_success_at = coalesce(%s, last_success_at), last_error = %s,"
             " last_error_at = coalesce(%s, last_error_at), updated_at = now() where id = %s",
@@ -859,6 +862,17 @@ def _dropped(value: Any) -> dict[str, dict[str, int]]:
     return {"dropped": {r: value[r] for r in DROP_REASONS if r in value and _is_count(value[r])}}
 
 
+_ERROR_KIND_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _error_kind(s: dict[str, Any]) -> dict[str, str]:
+    """A failed source's `error_kind` (#632): a class name or `status_<code>`, kept only when it looks like one."""
+    kind = s.get("error_kind")
+    if s.get("ok") or not isinstance(kind, str) or not _ERROR_KIND_RE.match(kind):
+        return {}
+    return {"error_kind": kind}
+
+
 def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
     """The run's one log line and its app.news_runs 'summary' row (ADR-0048).
 
@@ -867,7 +881,8 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
 
     Per source, `raw` is the items the fetched response held before any keyword, stage or host filter and `parsed` the
     ones the parser kept (#452): raw > 0 with parsed 0 means everything was filtered out, raw 0 an empty response.
-    `dropped` (#551) is present only for a source whose parser counts its drops: {reason: count} over DROP_REASONS."""
+    `dropped` (#551) is present only for a source whose parser counts its drops: {reason: count} over DROP_REASONS.
+    `error_kind` (#632) is present only for a source that failed: its exception class or `status_<code>`, no text."""
     intake_out = _dict(out.get("intake"))
     direct = _dict(out.get("direct"))
     draft = _dict(out.get("draft"))
@@ -884,6 +899,7 @@ def run_summary(out: dict[str, Any], status: str) -> dict[str, Any]:
             "undated_allowed": _count(s.get("undated_allowed")),
             "future": _count(s.get("future")),
             **_dropped(s.get("dropped")),
+            **_error_kind(s),
         }
         for sid, s in sorted(_dict(direct.get("sources")).items())
     }

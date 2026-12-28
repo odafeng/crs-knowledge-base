@@ -221,6 +221,9 @@ def test_dropped_travels_from_the_parsers_into_the_summary_and_a_source_without_
         assert leaked not in text
     for counts in summary["sources"].values():
         for key, value in counts.items():
+            if key == "error_kind":  # #632: a failed source's bare class name or status_<code>
+                assert value.isidentifier(), value
+                continue
             values = value.values() if key == "dropped" else [value]
             assert all(type(v) is int and v >= 0 for v in values), (key, value)
 
