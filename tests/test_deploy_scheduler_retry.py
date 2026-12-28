@@ -39,7 +39,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / ".github/workflows/deploy.yml"
 
-BASELINE_SHA256 = "10e247f75aea1cc5106aab618035866f546677e91b362c266ef559b6a2548fbe"
+BASELINE_SHA256 = "075d2a7cd7fdc326a486b8c806cfbb1562c1be4261c70d58e6af0cc7cc287307"
 
 R1_LINE = "--max-retry-attempts=3 --min-backoff=30s --max-backoff=300s --max-retry-duration=900s --attempt-deadline=60s"
 R1_FLAGS = sorted(R1_LINE.split())

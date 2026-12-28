@@ -230,16 +230,16 @@ jobs:
       # LINE daily broadcast (G3 #114, ADR-0022): 07:00 Taiwan time, only on days with something new, at most once.
       # It reaches every follower of the account behind the token, so enable it only in the environment whose site
       # readers use (LINE_ENABLED=true there) and point LINE_SITE_ORIGIN at the site those readers should open.
-      # Quota alerts use the Paper Watch maintainer account when PAPER_WATCH_LINE_NOTIFY=true (api-runtime must be
-      # allowed to read those two secrets). They are never sent with the reader official-account token.
+      # Quota alerts are emailed to the admins (ADR-0065) with the comment digest's Resend key; COMMENT_DIGEST_ENABLED
+      # says api-runtime can read it.
       - name: Deploy the LINE daily job
         if: vars.LINE_ENABLED == 'true'
         env:
           SITE_ORIGIN: ${{ vars.LINE_SITE_ORIGIN || 'https://guthub.tw' }}
-          LINE_NOTIFY: ${{ vars.PAPER_WATCH_LINE_NOTIFY }}
+          DIGEST: ${{ vars.COMMENT_DIGEST_ENABLED }}
         run: |
           SECRETS=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest
-          [ "$LINE_NOTIFY" = true ] && SECRETS="$SECRETS,GUTHUB_MAINTAINER_LINE_TOKEN=paper-watch-line-token:latest,GUTHUB_MAINTAINER_LINE_USER_ID=paper-watch-line-user-id:latest"
+          [ "$DIGEST" = true ] && SECRETS="$SECRETS,GUTHUB_RESEND_API_KEY=resend-api-key:latest"
           gcloud run jobs deploy line-daily --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --command=python --args=-m,guthub_api.maintenance,line-daily \
@@ -258,14 +258,14 @@ jobs:
           fi
 
       # Monday LINE stats (ADR-0044): 08:00 Taiwan time, after that morning's broadcast, same gate as line-daily.
-      # The report is pushed with the Paper Watch maintainer account, never the reader official-account token.
+      # The report is emailed to the admins (ADR-0065) with the same Resend key and switch as the quota alerts.
       - name: Deploy the LINE weekly job
         if: vars.LINE_ENABLED == 'true'
         env:
-          LINE_NOTIFY: ${{ vars.PAPER_WATCH_LINE_NOTIFY }}
+          DIGEST: ${{ vars.COMMENT_DIGEST_ENABLED }}
         run: |
           SECRETS=GUTHUB_DATABASE_URL=guthub-api-database-url:latest,GUTHUB_LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest
-          [ "$LINE_NOTIFY" = true ] && SECRETS="$SECRETS,GUTHUB_MAINTAINER_LINE_TOKEN=paper-watch-line-token:latest,GUTHUB_MAINTAINER_LINE_USER_ID=paper-watch-line-user-id:latest"
+          [ "$DIGEST" = true ] && SECRETS="$SECRETS,GUTHUB_RESEND_API_KEY=resend-api-key:latest"
           gcloud run jobs deploy line-weekly --project="$PROJECT" --region="$REGION" \
             --image="$IMAGES/api:$GITHUB_SHA" --service-account="$API_RUNTIME" \
             --command=python --args=-m,guthub_api.maintenance,line-weekly \
