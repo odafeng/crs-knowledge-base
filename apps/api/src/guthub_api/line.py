@@ -61,6 +61,9 @@ PUSH_SOURCE = "line"
 REPLY_SOURCE = "line-reply"
 NOTHING_NEW = f"今天還沒有新的整理。最新內容請看 https://guthub.tw/?src={REPLY_SOURCE}"
 WINDOW = timedelta(hours=24)
+# The morning push looks further back than a 今日 reply: outside conference season it sends one pick a day, so an item
+# that went public beside a better one would otherwise fall out of the 24-hour window unsent (#631).
+PUSH_WINDOW = timedelta(hours=72)
 
 logger = logging.getLogger("guthub_api.line")
 
@@ -162,11 +165,12 @@ def pushed_paths(conn: Any) -> set[str]:
 def compose_window(
     conn: Any, now: datetime, origin: str, *, exclude_pushed: bool = True, source: str = PUSH_SOURCE
 ) -> Roundup | None:
-    """The morning roundup from what went public in the 24 hours before `now`, minus what was already pushed.
+    """The morning roundup from what went public before `now`, minus what was already pushed.
 
-    The heading carries the Taiwan date of `now`, the morning readers receive it (H18 #394); the claim stays on
+    The push reads PUSH_WINDOW back, so what a busier morning left unsent goes out on a later one (#631); a reply that
+    keeps pushed items reads the 24-hour WINDOW. The heading carries the Taiwan date of `now`, the morning readers receive it (H18 #394); the claim stays on
     line_day(now)."""
-    picks = ranked(collect_window(conn, now - WINDOW, now))
+    picks = ranked(collect_window(conn, now - (PUSH_WINDOW if exclude_pushed else WINDOW), now))
     already: list[str] = []
     if exclude_pushed:
         done = pushed_paths(conn)

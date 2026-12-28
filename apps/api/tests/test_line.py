@@ -19,6 +19,7 @@ import pytest
 from guthub_api import maintenance
 from guthub_api.line import (
     NOTHING_NEW,
+    PUSH_WINDOW,
     Maintainer,
     broadcast_daily,
     compose,
@@ -663,6 +664,61 @@ def test_the_next_monday_is_a_new_weekly_send(line: tuple[str, MockLine], weekly
     assert [row[0] for row in rows] == [date(2026, 12, 21), date(2026, 12, 28)]
     assert rows[0][1] != rows[1][1] and all(row[3] is not None for row in rows)
     assert [push["key"] for push in _pushes(mock)] == [str(rows[0][1]), str(rows[1][1])]
+
+
+def test_an_item_a_busier_morning_left_unsent_goes_out_on_a_later_morning(line: tuple[str, MockLine]) -> None:
+    """Two stories go up the same day; the morning after sends one, the next morning the other (#631).
+
+    Outside conference season the push carries one pick, so the second story was more than 24 hours old by the next
+    morning and never went out. The push now reads PUSH_WINDOW back, still minus what was already pushed, while a
+    今日 reply keeps the 24-hour window. A story older than PUSH_WINDOW still does not go out."""
+    run = uuid.uuid4().hex[:8]
+    the_day = date(2034, 3, 1 + int(run, 16) % 20)
+    ids = [f"bl-{run}-{n}" for n in range(3)]
+    headlines = ["ZEP-41 獲 FDA 突破性療法認定", "日本更新直腸癌全直腸間膜切除指引", "韓國啟動結腸鏡篩檢年齡下修試辦"]
+    went_up = [
+        datetime(the_day.year, the_day.month, the_day.day, 7, 30, tzinfo=TAIPEI),
+        datetime(the_day.year, the_day.month, the_day.day, 8, 0, tzinfo=TAIPEI),
+        datetime(the_day.year, the_day.month, the_day.day, 6, 0, tzinfo=TAIPEI) - timedelta(days=1),
+    ]
+    first = datetime(the_day.year, the_day.month, the_day.day, 7, tzinfo=TAIPEI) + timedelta(days=1)
+    second = first + timedelta(days=1)
+    try:
+        for event_id, at, headline in zip(ids, went_up, headlines, strict=True):
+            sql(
+                "insert into app.news_events (id, dedup_key, category, geography, evidence_status, risk_tier, status,"
+                " review_status, published_at, first_published_at)"
+                " values (%s, %s, 'regulatory', 'us', 'press_release', 'low', 'published', 'reviewed', %s, %s)",
+                (event_id, f"dedup-{event_id}", at.date(), at),
+            )
+            [(rev_id,)] = sql(
+                "insert into app.news_revisions (event_id, revision_number, headline, what_happened, why_it_matters,"
+                " clinical_relevance, evidence_limitations, created_by)"
+                " values (%s, 1, %s, '用於轉移性大腸直腸癌', '早期藥物', '臨床試驗中', '尚無療效數據', 'test') returning id",
+                (event_id, headline),
+            )
+            sql("update app.news_events set current_revision_id = %s where id = %s", (rev_id, event_id))
+        paths = [f"/news/events/{event_id}/" for event_id in ids]
+
+        base, mock = line
+        sent_first = broadcast_daily(API_DB_URL, None, ORIGIN, TOKEN, base, now=first)
+        assert sent_first["status"] == "sent" and sent_first["url"] in paths[:2]
+        left = next(p for p in paths[:2] if p != sent_first["url"])
+
+        with psycopg.connect(API_DB_URL) as conn:
+            assert left not in reply_text(conn, ORIGIN, second)  # a 今日 reply still reads 24 hours
+        assert broadcast_daily(API_DB_URL, None, ORIGIN, TOKEN, base, now=second) == {"status": "sent", "url": left}
+
+        # The story that went up a day earlier is 73 hours old on the second morning: never sent.
+        sent = {row[0] for row in sql("select path from app.line_broadcast_items where path = any(%s)", (paths,))}
+        assert sent == set(paths[:2])
+        assert timedelta(hours=72) == PUSH_WINDOW
+        assert len(mock.requests) == 2
+    finally:
+        for day in (the_day, the_day + timedelta(days=1)):
+            sql("delete from app.line_broadcasts where day = %s", (day,))
+        for event_id in ids:
+            sql("delete from app.news_events where id = %s", (event_id,))
 
 
 def test_the_morning_job_reads_the_past_24_hours_and_never_pushes_an_item_twice(line: tuple[str, MockLine]) -> None:
