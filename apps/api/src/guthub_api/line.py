@@ -1,7 +1,7 @@
 """The daily LINE broadcast (G3 #114, ADR-0022) and the quota around it (ADR-0044).
 
 Runs as a Cloud Run job at 07:00 Taiwan time (maintenance line-daily) and sends the pick from what went public in the
-past 24 hours (Newsroom events by when GutHub published them), leaving out every path an earlier morning already sent
+past 72 hours (PUSH_WINDOW, #631; Newsroom events by when GutHub published them), leaving out every path an earlier morning already sent
 (app.line_broadcast_items). Only mornings with something new are sent, never a fallback to an older item, and at most once a day: the job claims the day in
 app.line_broadcasts with a retry key before sending and reuses that key on every retry, so LINE refuses a second
 delivery (it answers 409 for a key it has already accepted) even if the job died after LINE took the message but before
@@ -167,8 +167,11 @@ def compose_window(
 ) -> Roundup | None:
     """The morning roundup from what went public before `now`, minus what was already pushed.
 
-    The push reads PUSH_WINDOW back, so what a busier morning left unsent goes out on a later one (#631); a reply that
-    keeps pushed items reads the 24-hour WINDOW. The heading carries the Taiwan date of `now`, the morning readers receive it (H18 #394); the claim stays on
+    The push reads PUSH_WINDOW (72 hours) back, so what a busier morning left unsent goes out on a later one (#631); a
+    今日 reply, which keeps pushed items, reads the 24-hour WINDOW. Items dated only by day (papers, older news) are
+    matched by Taipei date, so 72 hours from 07:00 spans four dates and reaches back close to 96 hours.
+
+    The heading carries the Taiwan date of `now`, the morning readers receive it (H18 #394); the claim stays on
     line_day(now)."""
     picks = ranked(collect_window(conn, now - (PUSH_WINDOW if exclude_pushed else WINDOW), now))
     already: list[str] = []
@@ -660,8 +663,8 @@ def broadcast_daily(
 ) -> dict[str, Any]:
     """Send the morning pick. Without a token it is a dry run: it shows the text and records nothing.
 
-    With `day` None (the 07:00 job) it reads what went public in the 24 hours before `now` and leaves out every
-    path an earlier digest sent; the claim is still one per line_day. An explicit `day` sends that day's pick.
+    With `day` None (the 07:00 job) it reads what went public in the PUSH_WINDOW (72 hours) before `now` and leaves
+    out every path an earlier digest sent; the claim is still one per line_day. An explicit `day` sends that day's pick.
     Every path a send carried goes into app.line_broadcast_items so the next window does not repeat it.
 
     A live send checks the quota first. quota-short skips without claiming the day, so a later run can still send.

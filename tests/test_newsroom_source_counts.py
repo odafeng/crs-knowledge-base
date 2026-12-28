@@ -505,7 +505,7 @@ def test_a_failing_tscrs_list_page_reports_its_kind_in_the_summary_and_no_text()
     assert "leak.example" not in text and "timed out" not in text
 
 
-@pytest.mark.parametrize("kind", ["timed out at https://x", "", None, 7, "a" * 65])
+@pytest.mark.parametrize("kind", ["timed out at https://x", "", None, 7, "a" * 65, "TimeoutError\n"])
 def test_the_summary_drops_an_error_kind_that_is_not_a_bare_name(kind: Any) -> None:
     direct = {"sources": {"tw-crs-society": {"ok": False, "error_kind": kind}}}
     assert "error_kind" not in pipeline.run_summary({"direct": direct}, "partial")["sources"]["tw-crs-society"]
