@@ -862,13 +862,13 @@ def _dropped(value: Any) -> dict[str, dict[str, int]]:
     return {"dropped": {r: value[r] for r in DROP_REASONS if r in value and _is_count(value[r])}}
 
 
-_ERROR_KIND_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+_ERROR_KIND_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 
 
 def _error_kind(s: dict[str, Any]) -> dict[str, str]:
     """A failed source's `error_kind` (#632): a class name or `status_<code>`, kept only when it looks like one."""
     kind = s.get("error_kind")
-    if s.get("ok") or not isinstance(kind, str) or not _ERROR_KIND_RE.match(kind):
+    if s.get("ok") or not isinstance(kind, str) or not _ERROR_KIND_RE.fullmatch(kind):
         return {}
     return {"error_kind": kind}
 
