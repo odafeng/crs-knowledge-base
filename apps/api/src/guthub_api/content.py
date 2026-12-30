@@ -235,7 +235,11 @@ PAPER_LIST_QUERY_FULL: LiteralString = (
     " where (%(topic)s::text is null or p.topic_key = %(topic)s)"
     " and (%(domain)s::text is null or exists ("
     "   select 1 from app.paper_domains pd where pd.paper_id = p.id and pd.domain_slug = %(domain)s))"
-    " order by p.year desc, p.id limit %(limit)s offset %(offset)s"
+    " and (%(patterns)s::text[] is null or p.search_text like any(%(patterns)s::text[]))"
+    # #630: newest first, dated the way the contract says lists date a paper (review.publishedAt, else addedAt, else
+    # reviewedAt, which is never null); id breaks ties so pages neither overlap nor skip.
+    " order by coalesce(p.review_published_at, p.added_at, p.reviewed_at) desc, p.id"
+    " limit %(limit)s offset %(offset)s"
 )
 PAPER_LIST_QUERY_SLIM: LiteralString = (
     "select p.id, p.slug, p.topic_key, p.year, p.journal, p.study_type, p.n, p.regimen, p.endpoint, p.result,"
@@ -246,7 +250,11 @@ PAPER_LIST_QUERY_SLIM: LiteralString = (
     " where (%(topic)s::text is null or p.topic_key = %(topic)s)"
     " and (%(domain)s::text is null or exists ("
     "   select 1 from app.paper_domains pd where pd.paper_id = p.id and pd.domain_slug = %(domain)s))"
-    " order by p.year desc, p.id limit %(limit)s offset %(offset)s"
+    " and (%(patterns)s::text[] is null or p.search_text like any(%(patterns)s::text[]))"
+    # #630: newest first, dated the way the contract says lists date a paper (review.publishedAt, else addedAt, else
+    # reviewedAt, which is never null); id breaks ties so pages neither overlap nor skip.
+    " order by coalesce(p.review_published_at, p.added_at, p.reviewed_at) desc, p.id"
+    " limit %(limit)s offset %(offset)s"
 )
 type PaperSlug = Annotated[str, Path(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")]
 
@@ -260,10 +268,20 @@ def list_papers(
     topic: TopicKey | None = None,
     domain: DomainSlug | None = None,
     include_detail: Annotated[bool, Query(alias="includeDetail")] = True,
+    q: Annotated[str | None, Query(min_length=2, max_length=200)] = None,
 ) -> dict[str, Any]:
     offset = _offset(cursor)
     query = PAPER_LIST_QUERY_FULL if include_detail else PAPER_LIST_QUERY_SLIM
-    rows = db.execute(query, {"topic": topic, "domain": domain, "limit": limit + 1, "offset": offset}).fetchall()
+    patterns: list[str] | None = None
+    if q is not None:
+        if len(q.strip()) < 2:
+            raise HTTPException(status_code=422, detail="Search needs at least two characters")
+        # #630: the same match /search uses for papers (search_text, the query and its synonyms), so ?q= filters.
+        patterns = [_like_pattern(t) for t in alternatives(q)]
+    rows = db.execute(
+        query,
+        {"topic": topic, "domain": domain, "patterns": patterns, "limit": limit + 1, "offset": offset},
+    ).fetchall()
     return _page(response, _papers(db, rows, include_detail=include_detail), offset, limit)
 
 
@@ -278,7 +296,11 @@ def get_paper_by_slug(slug: PaperSlug, db: Db, response: Response) -> dict[str, 
 
 @router.get("/papers/{paper_id}")
 def get_paper(paper_id: str, db: Db, response: Response) -> dict[str, Any]:
-    row = db.execute("select * from app.public_papers where id = %s", (paper_id,)).fetchone()
+    # #630: an id or a slug (they differ for some papers, e.g. BEACON_2019 / beacon-2019); an exact id wins.
+    row = db.execute(
+        "select * from app.public_papers where id = %(key)s or slug = %(key)s order by (id = %(key)s) desc limit 1",
+        {"key": paper_id},
+    ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Paper not found")
     response.headers["Cache-Control"] = PUBLIC_CACHE
@@ -557,6 +579,11 @@ limit %(limit)s offset %(offset)s
 """
 
 
+def _like_pattern(term: str) -> str:
+    """A LIKE pattern that matches term anywhere, with LIKE's own wildcards and escape taken literally."""
+    return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 @router.get("/search")
 def search(
     db: Db,
@@ -569,7 +596,7 @@ def search(
     if len(q.strip()) < 2:
         raise HTTPException(status_code=422, detail="Search needs at least two characters")
     # The query and its synonyms (H13); any of them matching is a hit.
-    patterns = ["%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for t in alternatives(q)]
+    patterns = [_like_pattern(t) for t in alternatives(q)]
     rows = db.execute(SEARCH_QUERY, {"patterns": patterns, "limit": limit + 1, "offset": offset}).fetchall()
     hits = [
         {

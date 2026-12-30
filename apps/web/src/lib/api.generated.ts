@@ -28,7 +28,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** listPapers */
+        /**
+         * listPapers
+         * @description Newest first, by review.publishedAt, else addedAt, else reviewedAt; id breaks ties.
+         */
         get: operations["listPapers"];
         put?: never;
         post?: never;
@@ -62,7 +65,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** getPaper */
+        /**
+         * getPaper
+         * @description paperId is a paper id or its slug; an exact id match wins.
+         */
         get: operations["getPaper"];
         put?: never;
         post?: never;
@@ -2612,6 +2618,8 @@ export interface operations {
                 domain?: components["schemas"]["DomainSlug"];
                 /** @description When false, omits detailHtml (returned as an empty string) to keep list responses small. */
                 includeDetail?: boolean;
+                /** @description Keep only papers whose search text (id, regimen, journal, year, topic label, study type, endpoint, result, bottom line) contains the query or one of its synonyms, case-insensitively. */
+                q?: string;
             };
             header?: never;
             path?: never;
