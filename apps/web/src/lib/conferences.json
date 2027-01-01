@@ -251,7 +251,7 @@
       "place": null,
       "url": "https://clinicalrobotics.com/events/",
       "source": "https://clinicalrobotics.com/events/",
-      "checked": "2026-12-02"
+      "checked": "2027-01-01"
     },
     {
       "key": "elsa",
@@ -263,7 +263,7 @@
       "place": null,
       "url": "https://elsasociety.org/",
       "source": "https://elsasociety.org/events/list/",
-      "checked": "2026-12-02"
+      "checked": "2027-01-01"
     },
     {
       "key": "iasgo",
@@ -275,7 +275,7 @@
       "place": null,
       "url": "https://iasgo.net/",
       "source": "https://iasgo.net/",
-      "checked": "2026-12-02"
+      "checked": "2027-01-01"
     }
   ]
 }
