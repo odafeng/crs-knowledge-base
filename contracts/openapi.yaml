@@ -22,6 +22,7 @@ paths:
     get:
       operationId: listPapers
       summary: listPapers
+      description: Newest first, by review.publishedAt, else addedAt, else reviewedAt; id breaks ties.
       security: []
       responses:
         '200':
@@ -46,6 +47,11 @@ paths:
         in: query
         description: When false, omits detailHtml (returned as an empty string) to keep list responses small.
         schema: {type: boolean, default: true}
+      - name: q
+        in: query
+        description: Keep only papers whose search text (id, regimen, journal, year, topic label, study type, endpoint,
+          result, bottom line) contains the query or one of its synonyms, case-insensitively.
+        schema: {type: string, minLength: 2, maxLength: 200}
   /papers/by-slug/{slug}:
     get:
       operationId: getPaperBySlug
@@ -67,6 +73,7 @@ paths:
     get:
       operationId: getPaper
       summary: getPaper
+      description: paperId is a paper id or its slug; an exact id match wins.
       security: []
       responses:
         '200':

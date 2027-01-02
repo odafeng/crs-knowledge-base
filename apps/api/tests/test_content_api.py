@@ -125,7 +125,59 @@ def test_topic_filter_and_ordering(client: TestClient) -> None:
     papers = all_pages(client, "/papers", topic="mCRC-MSI-H", limit=100)
     expected = {pid for pid, raw in RAW_PAPERS.items() if pid in {p["id"] for p in RAW["mCRC-MSI-H"]["papers"]}}
     assert {p["id"] for p in papers} == expected
-    assert [p["year"] for p in papers] == sorted((p["year"] for p in papers), reverse=True)
+    assert [list_date(p) for p in papers] == sorted(map(list_date, papers), reverse=True)
+
+
+def list_date(paper: dict[str, Any]) -> str:
+    """The date a list shows for a paper (contract Paper.addedAt): review.publishedAt, else addedAt, else reviewedAt."""
+    return (paper.get("review") or {}).get("publishedAt") or paper.get("addedAt") or paper["reviewedAt"]
+
+
+def test_paper_list_is_newest_first_not_alphabetical(client: TestClient) -> None:
+    # #630: the default list put the newest paper wherever its year and id landed it, not on the first page.
+    for detail in ("true", "false"):
+        papers = all_pages(client, "/papers", includeDetail=detail, limit=7)
+        assert len(papers) == len(RAW_PAPERS)
+        assert len({p["id"] for p in papers}) == len(papers)  # the id tie-break keeps pages from overlapping
+        # ISO dates sort as text. Ties are broken by id in the database's collation, so only dates are compared here.
+        assert [list_date(p) for p in papers] == sorted(map(list_date, papers), reverse=True), detail
+    first = get(client, "/papers", limit=1)["items"][0]
+    assert list_date(first) == max(map(list_date, papers))
+
+
+def test_paper_list_q_filters_by_search_text(client: TestClient) -> None:
+    # #630: ?q= was accepted and ignored; it now keeps only papers whose search text matches, like /search does.
+    everything = all_pages(client, "/papers", includeDetail="false", limit=100)
+    # The id is part of search_text; one with "_" also shows the underscore is matched literally, not as a wildcard.
+    target = next((p for p in everything if "_" in p["id"]), everything[0])
+    term = target["id"]
+    hits = all_pages(client, "/papers", q=term, includeDetail="false", limit=100)
+    assert target["id"] in {p["id"] for p in hits}
+    assert 0 < len(hits) <= len(everything)
+    for paper in hits:
+        schema("Paper").validate(paper)
+    assert all_pages(client, "/papers", q="zzqq-no-such-paper-zzqq", limit=100) == []
+    # LIKE wildcards are literal: a bare "%_" matches nothing instead of everything.
+    assert all_pages(client, "/papers", q="%_", limit=100) == []
+    # Combined with topic, both filters apply.
+    by_topic = all_pages(client, "/papers", q=term, topic=target["topic"], limit=100)
+    assert {p["id"] for p in by_topic} <= {p["id"] for p in hits}
+    assert all(p["topic"] == target["topic"] for p in by_topic)
+    for bad in ("x", "  ", "a" * 201):
+        assert client.get(f"{API_PREFIX}/papers", params={"q": bad}).status_code == 422, bad
+
+
+def test_paper_detail_accepts_id_or_slug(client: TestClient) -> None:
+    # #630: /papers/{slug} returned 404 whenever the slug differed from the id (BEACON_2019 vs beacon-2019).
+    differing = [(pid, pid.lower().replace("_", "-")) for pid in RAW_PAPERS if pid.lower().replace("_", "-") != pid]
+    assert differing, "the fixture needs a paper whose slug differs from its id"
+    for pid, slug in differing:
+        by_id = get(client, f"/papers/{pid}")
+        by_slug = get(client, f"/papers/{slug}")
+        assert by_id["id"] == by_slug["id"] == pid
+        assert by_slug["slug"] == slug
+        assert by_slug == by_id
+    assert client.get(f"{API_PREFIX}/papers/no-such-paper-630").status_code == 404
 
 
 def test_both_paper_lists_carry_the_backfill_mark(client: TestClient) -> None:
